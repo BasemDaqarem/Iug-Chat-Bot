@@ -188,6 +188,7 @@ class TestDeleteLeavesNoOrphans(unittest.TestCase):
                 call("uploaded::v1::ملف"),
                 call("uploaded::v2::ملف"),
                 call("uploaded::kb2::ملف"),
+                call("uploaded::kb3::ملف"),
             ],
         )
         self.assertNotIn("ملف", store._chunks)
