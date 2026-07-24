@@ -53,6 +53,7 @@ class UploadedFilesStore:
         # مسار iug_kb_v2: نصا البحث (retrieval_text) بمحاذاة مقاطع الدليل
         # (evidence_text في self._chunks) + خرائط chunk→metadata للسجل.
         self._search_texts: dict[str, list[str]] = {}
+        self._lexical_texts: dict[str, list[str]] = {}
         self._v2_meta: dict[str, list[dict]] = {}
         self._v2_level_by_chunk: dict[str, dict[str, str]] = {}
         self._v2_canonical_by_chunk: dict[str, dict[str, str]] = {}
@@ -157,10 +158,26 @@ class UploadedFilesStore:
                 )
             chunks = [item.evidence_text for item in projection]
             search_texts = [item.retrieval_text for item in projection]
+            lexical_texts = [item.lexical_text for item in projection]
             doc_indexes = [item.doc_index for item in projection]
-            records: list[ChunkRecord] = []
+            records = [
+                ChunkRecord(
+                    text=item.evidence_text,
+                    chunk_id=item.id,
+                    parent_id=item.parent_id,
+                    source=collection_name,
+                    doc_index=item.doc_index,
+                    kind=item.kind,
+                    parent_text=item.parent_text,
+                    metadata={
+                        **item.metadata,
+                        "item_index": item.chunk_number,
+                    },
+                )
+                for item in projection
+            ]
             v2_meta = [item.metadata for item in projection]
-            index_key = _index_name(collection_name, version="kb2")
+            index_key = _index_name(collection_name, version="kb3")
         else:
             if config.HIERARCHICAL_CHUNKING_ENABLED:
                 records = build_contextual_uploaded_chunk_records(docs, collection_name)
@@ -170,6 +187,7 @@ class UploadedFilesStore:
                 chunks, doc_indexes = build_uploaded_chunks_with_doc_indexes(docs, collection_name)
                 records = []
             search_texts = chunks
+            lexical_texts = chunks
             v2_meta = []
             index_key = _index_name(collection_name)
         if not chunks:
@@ -179,7 +197,7 @@ class UploadedFilesStore:
         )
         if len(new_index) != len(chunks):
             raise RuntimeError("embedding matrix length mismatch")
-        new_bm25 = BM25(search_texts)
+        new_bm25 = BM25(lexical_texts)
         if len(new_bm25.scores("الجامعة")) != len(chunks):
             raise RuntimeError("BM25 warm-up length mismatch")
         if chunks and len(
@@ -193,6 +211,7 @@ class UploadedFilesStore:
             "doc_indexes": doc_indexes,
             "records": records,
             "search_texts": search_texts,
+            "lexical_texts": lexical_texts,
             "v2_meta": v2_meta,
         }
 
@@ -228,6 +247,7 @@ class UploadedFilesStore:
             self._chunk_doc_indexes.pop(collection_name, None)
             self._chunk_records.pop(collection_name, None)
             self._search_texts.pop(collection_name, None)
+            self._lexical_texts.pop(collection_name, None)
             self._v2_meta.pop(collection_name, None)
             self._v2_level_by_chunk.pop(collection_name, None)
             self._v2_canonical_by_chunk.pop(collection_name, None)
@@ -271,6 +291,11 @@ class UploadedFilesStore:
                 self._search_texts[collection_name] = search_texts
             else:
                 self._search_texts.pop(collection_name, None)
+            lexical_texts = generation.get("lexical_texts") or chunks
+            if lexical_texts is not chunks:
+                self._lexical_texts[collection_name] = lexical_texts
+            else:
+                self._lexical_texts.pop(collection_name, None)
             v2_meta = generation.get("v2_meta") or []
             if v2_meta:
                 self._v2_meta[collection_name] = v2_meta
@@ -359,6 +384,7 @@ class UploadedFilesStore:
             self._chunk_doc_indexes.pop(collection_name, None)
             self._chunk_records.pop(collection_name, None)
             self._search_texts.pop(collection_name, None)
+            self._lexical_texts.pop(collection_name, None)
             self._v2_meta.pop(collection_name, None)
             self._v2_level_by_chunk.pop(collection_name, None)
             self._v2_canonical_by_chunk.pop(collection_name, None)
@@ -371,6 +397,7 @@ class UploadedFilesStore:
         index_store.delete(_index_name(collection_name, version="v1"))
         index_store.delete(_index_name(collection_name, version="v2"))
         index_store.delete(_index_name(collection_name, version="kb2"))
+        index_store.delete(_index_name(collection_name, version="kb3"))
         return True
 
     def reload(self, collection_name: str) -> bool:
@@ -428,7 +455,9 @@ class UploadedFilesStore:
                 digest.update(name.encode("utf-8"))
                 digest.update(b"\x00")
                 digest.update(
-                    index_store.fingerprint(self._chunks[name]).encode("ascii")
+                    index_store.fingerprint(
+                        self._search_texts.get(name, self._chunks[name])
+                    ).encode("ascii")
                 )
             return digest.hexdigest()
 
@@ -456,13 +485,17 @@ class UploadedFilesStore:
     def _dedupe_by_canonical(
         self, candidates: List[RetrievalCandidate]
     ) -> List[RetrievalCandidate]:
-        """سجل canonical واحد لا يحتل النتائج بأكثر من مقطع: نُبقي الأعلى
-        ترتيباً لكل canonical_id. المقاطع القديمة (بلا معرّف) لا تُمس."""
+        """Cap canonical dominance without deleting useful hierarchy children."""
         with self._state_lock:
             id_maps = list(self._v2_canonical_by_chunk.values())
+            record_by_text = {
+                record.text: record
+                for records in self._chunk_records.values()
+                for record in records
+            }
         if not id_maps:
             return candidates
-        seen: set[str] = set()
+        counts: dict[str, int] = {}
         result: List[RetrievalCandidate] = []
         for candidate in candidates:
             canonical_id = None
@@ -471,9 +504,11 @@ class UploadedFilesStore:
                 if canonical_id:
                     break
             if canonical_id:
-                if canonical_id in seen:
+                record = record_by_text.get(candidate.text)
+                limit = 2 if record and record.kind.startswith("child:") else 1
+                if counts.get(canonical_id, 0) >= limit:
                     continue
-                seen.add(canonical_id)
+                counts[canonical_id] = counts.get(canonical_id, 0) + 1
             result.append(candidate)
         return result
 
@@ -501,6 +536,7 @@ class UploadedFilesStore:
                     "source": record.source,
                     "doc_index": record.doc_index,
                     "kind": record.kind,
+                    **record.metadata,
                 })
                 continue
             v2_hit = v2_lookup.get(chunk)
@@ -565,6 +601,23 @@ class UploadedFilesStore:
                 continue
             expanded_parents.add(record.parent_id)
             siblings = by_parent.get(record.parent_id, [])
+            # A v2 child carries a compact parent summary even when there is
+            # no separately indexed overview row.  Surface it only after the
+            # precise child wins retrieval; indexing the summary itself would
+            # let generic parent wording crowd atomic facts out of the top-k.
+            if (
+                record.parent_text
+                and not any(item.kind == "overview" for item in siblings)
+            ):
+                parent_context = (
+                    f"[ملف: {record.source}]\n"
+                    f"[سياق السجل الأب]\n{record.parent_text}"
+                )
+                if parent_context not in selected:
+                    result.append(parent_context)
+                    selected.add(parent_context)
+                    if len(result) - len(chunks) >= max_additions:
+                        return result, len(result) - len(chunks)
             item_index = int(record.metadata.get("item_index", 0))
             siblings = sorted(
                 siblings,
@@ -716,7 +769,10 @@ class UploadedFilesStore:
             if cached_bm25 is None or cached_bm25[1] is not all_chunks:
                 # لملفات v2 يُبنى BM25 من نص البحث المحشو لا من نص الدليل.
                 cached_bm25 = (
-                    BM25(self._search_texts.get(collection_name, all_chunks)),
+                    BM25(self._lexical_texts.get(
+                        collection_name,
+                        self._search_texts.get(collection_name, all_chunks),
+                    )),
                     all_chunks,
                 )
                 self._bm25[collection_name] = cached_bm25
@@ -767,8 +823,10 @@ class UploadedFilesStore:
         top_k: int = config.TOP_K,
         threshold: float = config.SIM_THRESHOLD,
         allowed_collections: Optional[set[str]] = None,
+        metadata_filter: Optional[dict] = None,
+        query_vector: Optional[np.ndarray] = None,
     ) -> List[RetrievalCandidate]:
-        q_vec = embed_query(question)
+        q_vec = query_vector if query_vector is not None else embed_query(question)
         pool_chunks: List[str] = []
         pool_dense: List[np.ndarray] = []
         pool_lexical: List[np.ndarray] = []
@@ -779,31 +837,50 @@ class UploadedFilesStore:
                 if cached_bm25 is None or cached_bm25[1] is not chunks:
                     # لملفات v2 يُبنى BM25 من نص البحث المحشو لا من الدليل.
                     cached_bm25 = (
-                        BM25(self._search_texts.get(name, chunks)), chunks
+                        BM25(self._lexical_texts.get(
+                            name, self._search_texts.get(name, chunks)
+                        )),
+                        chunks,
                     )
                     self._bm25[name] = cached_bm25
                 snapshot.append(
-                    (name, chunks, self._indexes.get(name), cached_bm25[0])
+                    (
+                        name,
+                        chunks,
+                        self._indexes.get(name),
+                        cached_bm25[0],
+                        list(self._v2_meta.get(name, [])),
+                    )
                 )
         permitted = (
-            {name for name, _, _, _ in snapshot}
+            {name for name, _, _, _, _ in snapshot}
             if allowed_collections is None
             else set(allowed_collections)
         )
-        for collection_name, chunks, index, lexical_index in snapshot:
+        filter_used = False
+        for collection_name, chunks, index, lexical_index, metadata in snapshot:
             if collection_name not in permitted:
                 continue
-            pool_chunks.extend(chunks)
-            pool_dense.append(
+            dense_values = (
                 (index @ q_vec).flatten()
                 if index is not None and len(index) == len(chunks)
                 else np.zeros(len(chunks), dtype=np.float32)
             )
-            pool_lexical.append(
+            lexical_values = (
                 lexical_index.scores(question)
                 if config.HYBRID_ENABLED
                 else np.zeros(len(chunks), dtype=np.float32)
             )
+            selected = list(range(len(chunks)))
+            if metadata_filter and len(metadata) == len(chunks):
+                selected = [
+                    position for position, item in enumerate(metadata)
+                    if self._metadata_matches(item, metadata_filter)
+                ]
+                filter_used = True
+            pool_chunks.extend(chunks[position] for position in selected)
+            pool_dense.append(dense_values[selected])
+            pool_lexical.append(lexical_values[selected])
 
         if pool_chunks:
             dense = np.concatenate(pool_dense)
@@ -812,11 +889,27 @@ class UploadedFilesStore:
                 pool_chunks, dense, lexical, top_k, threshold
             )
             candidates = self._dedupe_by_canonical(candidates)
+            if metadata_filter and not candidates:
+                # A conservative filter may leave a non-empty pool whose
+                # remaining rows still miss both confidence thresholds.  This
+                # is semantically the same as zero filtered matches: retry the
+                # same retrieval once over the full permitted corpus, reusing
+                # the already-computed query vector.  It preserves HEAD's
+                # anti-starvation safety net while retaining metadata speedups
+                # on confident matches.
+                return self.search_all_candidates(
+                    question,
+                    top_k,
+                    threshold,
+                    allowed_collections,
+                    metadata_filter=None,
+                    query_vector=q_vec,
+                )
             has_usable_index = any(
                 name in permitted
                 and index is not None
                 and len(index) == len(chunks)
-                for name, chunks, index, _ in snapshot
+                for name, chunks, index, _, _ in snapshot
             )
             if not candidates and not has_usable_index:
                 # Compatibility/degraded mode for injected or pre-readiness
@@ -833,7 +926,7 @@ class UploadedFilesStore:
                         source=name,
                         metadata={"degraded_fallback": True},
                     )
-                    for name, chunks, _, _ in snapshot
+                    for name, chunks, _, _, _ in snapshot
                     if name in permitted
                     for index, chunk in enumerate(chunks)
                 ][:top_k]
@@ -841,6 +934,8 @@ class UploadedFilesStore:
                 "scope": "uploaded_files_all_candidates",
                 "query": question,
                 "allowed_collection_count": len(permitted),
+                "metadata_filter": metadata_filter or {},
+                "metadata_filter_applied": filter_used,
                 "degraded_fallback": bool(
                     candidates
                     and candidates[0].metadata.get("degraded_fallback")
@@ -849,9 +944,19 @@ class UploadedFilesStore:
             })
             return candidates
 
+        if metadata_filter and not pool_chunks:
+            return self.search_all_candidates(
+                question,
+                top_k,
+                threshold,
+                allowed_collections,
+                metadata_filter=None,
+                query_vector=q_vec,
+            )
+
         visible = [
             (name, chunks)
-            for name, chunks, _, _ in snapshot
+            for name, chunks, _, _, _ in snapshot
             if name in permitted
         ]
         per_file_quota = max(1, top_k // max(1, len(visible)))
@@ -872,16 +977,62 @@ class UploadedFilesStore:
                     return result
         return result
 
+    @staticmethod
+    def _metadata_matches(metadata: dict, wanted: dict) -> bool:
+        """Conservative pre-filter; callers fall back when it selects nothing."""
+        degree = wanted.get("degree_level")
+        if degree and metadata.get("degree_level") and (
+            normalize_arabic(str(metadata["degree_level"]))
+            != normalize_arabic(str(degree))
+        ):
+            return False
+
+        record_types = {
+            normalize_arabic(str(value))
+            for value in (wanted.get("record_types") or [])
+            if value
+        }
+        if record_types and metadata.get("record_type") and (
+            normalize_arabic(str(metadata["record_type"])) not in record_types
+        ):
+            return False
+
+        entity = normalize_arabic(str(wanted.get("entity") or ""))
+        entity_terms = [
+            token[2:] if token.startswith("ال") and len(token) > 4 else token
+            for token in entity.split()
+            if len(token) >= 3
+            and token not in {
+                "كليه", "تخصص", "برنامج", "مفتاح", "قبول", "رسوم",
+                "سعر", "ساعه", "الحد", "الادنى", "ادرس", "بدي",
+            }
+        ]
+        if entity_terms:
+            haystack = normalize_arabic(" ".join(
+                str(metadata.get(key) or "")
+                for key in ("program", "faculty")
+            ))
+            if haystack and not all(term in haystack for term in entity_terms):
+                return False
+        return True
+
     def search_all(
         self,
         question: str,
         top_k: int = config.TOP_K,
         threshold: float = config.SIM_THRESHOLD,
         allowed_collections: Optional[set[str]] = None,
+        metadata_filter: Optional[dict] = None,
+        query_vector: Optional[np.ndarray] = None,
     ) -> List[str]:
         return [
             candidate.text
             for candidate in self.search_all_candidates(
-                question, top_k, threshold, allowed_collections
+                question,
+                top_k,
+                threshold,
+                allowed_collections,
+                metadata_filter,
+                query_vector,
             )
         ]

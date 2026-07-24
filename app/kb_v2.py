@@ -16,6 +16,7 @@ Projection): لكل سجل قابل للفهرسة نصان متوازيان:
 
 from dataclasses import dataclass, field
 from datetime import date
+import re
 from typing import Any, List, Optional
 
 SCHEMA_VERSION = "iug_kb_v2"
@@ -53,6 +54,23 @@ _DEGREE_LEVEL_MAP = {
 }
 
 _IGNORED_DOC_KEYS = ("_id", "__file_meta__")
+
+# Canonical rows such as programs, fees and grants are already atomic.  Long
+# regulations/procedures are not: embedding an entire article (some real IUG
+# records exceed 10k characters) loses clause precision and makes parent
+# expansion impossible.  The limits are character-based because the embedding
+# provider tokenizer is remote; the hard cap remains deliberately conservative
+# for Arabic text.
+_HIERARCHICAL_RECORD_TYPES = frozenset({
+    "academic_regulation", "admission_rule", "procedure",
+    "scholarship_policy", "program_overview",
+})
+_FAQ_RECORD_TYPES = frozenset({"faq", "elearning_faq"})
+_CHILD_SPLIT_TRIGGER_CHARS = 1800
+_CHILD_TARGET_CHARS = 1300
+_CHILD_HARD_MAX_CHARS = 1750
+_CHILD_OVERLAP_MAX_CHARS = 220
+_BOUNDARY_RE = re.compile(r"(?<=[.!؟؛:])\s+|\n{2,}")
 
 
 def _clean(doc: dict) -> dict:
@@ -155,7 +173,42 @@ def _scope_line(scope: dict) -> str:
     return "؛ ".join(parts)
 
 
-def build_retrieval_text(record: dict, collection_name: str) -> str:
+def _normalized_unique(values, *, limit: int | None = None) -> List[str]:
+    """Stable de-duplication for search bait, including Arabic variants."""
+    result: List[str] = []
+    seen = set()
+    for value in _texts(values):
+        normalized = re.sub(r"\s+", " ", value).strip().casefold()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        result.append(value)
+        if limit is not None and len(result) >= limit:
+            break
+    return result
+
+
+def _context_without_answer(record: dict) -> str:
+    """Keep document context but avoid embedding the answer twice.
+
+    The generated v2 corpus commonly stores ``answer_text`` verbatim inside
+    ``retrieval.contextual_text``.  Repeating it again biases both dense and
+    lexical ranking toward generic wording and wastes indexing tokens.
+    """
+    retrieval = record.get("retrieval") or {}
+    context = str(retrieval.get("contextual_text") or "").strip()
+    answer = str(record.get("answer_text") or "").strip()
+    if answer and answer in context:
+        context = context.replace(answer, " ").strip()
+    return re.sub(r"\s+", " ", context)
+
+
+def build_retrieval_text(
+    record: dict,
+    collection_name: str,
+    *,
+    content_override: str | None = None,
+) -> str:
     """نص البحث: institution/title/domain/subdomain/scope + aliases +
     keywords + example_queries + contextual_text + answer_text + notes.
     بلا ambiguous_queries ولا clarification_question (مخصصة لاكتشاف الغموض
@@ -176,15 +229,58 @@ def build_retrieval_text(record: dict, collection_name: str) -> str:
     add(str(record.get("domain") or ""))
     add(str(record.get("subdomain") or ""))
     add(_scope_line(record.get("scope") or {}))
-    for source in (retrieval.get("aliases"), retrieval.get("keywords"),
-                   retrieval.get("example_queries")):
-        for text in _texts(source):
+    for source, limit in (
+        (retrieval.get("aliases"), 8),
+        (retrieval.get("example_queries"), 3),
+    ):
+        for text in _normalized_unique(source, limit=limit):
             add(text)
-    add(str(retrieval.get("contextual_text") or ""))
-    add(str(record.get("answer_text") or ""))
-    for note in _texts(record.get("notes")):
-        add(note)
+    add(_context_without_answer(record))
+    add(
+        str(content_override).strip()
+        if content_override is not None
+        else str(record.get("answer_text") or "")
+    )
+    if content_override is None:
+        for note in _texts(record.get("notes")):
+            add(note)
     return "\n".join(parts)
+
+
+def build_lexical_text(
+    record: dict,
+    collection_name: str,
+    *,
+    content_override: str | None = None,
+) -> str:
+    """BM25 projection kept separate from the compact dense projection."""
+    record = _clean(record)
+    retrieval = record.get("retrieval") or {}
+    parts = [
+        f"[ملف: {collection_name}]",
+        str(record.get("title") or "").strip(),
+        _scope_line(record.get("scope") or {}),
+        *_normalized_unique(retrieval.get("aliases"), limit=8),
+        *_normalized_unique(retrieval.get("keywords"), limit=12),
+        *_normalized_unique(retrieval.get("example_queries"), limit=3),
+        (
+            str(content_override).strip()
+            if content_override is not None
+            else str(record.get("answer_text") or "").strip()
+        ),
+    ]
+    result: List[str] = []
+    seen = set()
+    for value in parts:
+        normalized = re.sub(r"\s+", " ", str(value)).strip()
+        if not normalized:
+            continue
+        key = normalized.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(normalized)
+    return "\n".join(result)
 
 
 def _source_line(record: dict) -> str:
@@ -197,7 +293,14 @@ def _source_line(record: dict) -> str:
     return "، ".join(titles)
 
 
-def build_evidence_text(record: dict, collection_name: str) -> str:
+def build_evidence_text(
+    record: dict,
+    collection_name: str,
+    *,
+    answer_override: str | None = None,
+    section_label: str | None = None,
+    include_extras: bool = True,
+) -> str:
     """دليل الإجابة النظيف: عنوان/إجابة/نطاق/شروط/ملاحظات/تواصل/مصدر/سريان.
     يبدأ بترويسة `[ملف: ...]` التي تتعرف عليها طبقات الاستبعاد/الحداثة/الخصوصية."""
     record = _clean(record)
@@ -205,18 +308,25 @@ def build_evidence_text(record: dict, collection_name: str) -> str:
     title = str(record.get("title") or "").strip()
     if title:
         lines.append(title)
-    answer = str(record.get("answer_text") or "").strip()
+    if section_label:
+        lines.append(section_label)
+    answer = (
+        str(answer_override).strip()
+        if answer_override is not None
+        else str(record.get("answer_text") or "").strip()
+    )
     if answer:
         lines.append(answer)
     scope_line = _scope_line(record.get("scope") or {})
     if scope_line:
         lines.append("النطاق: " + scope_line)
-    conditions = _texts(record.get("conditions"))
-    if conditions:
-        lines.append("الشروط: " + "؛ ".join(conditions))
-    notes = _texts(record.get("notes"))
-    if notes:
-        lines.append("ملاحظات: " + "؛ ".join(notes))
+    if include_extras:
+        conditions = _texts(record.get("conditions"))
+        if conditions:
+            lines.append("الشروط: " + "؛ ".join(conditions))
+        notes = _texts(record.get("notes"))
+        if notes:
+            lines.append("ملاحظات: " + "؛ ".join(notes))
     contact = record.get("contact") or {}
     if isinstance(contact, dict) and any(_texts(v) for v in contact.values()):
         contact_parts = [
@@ -278,9 +388,89 @@ class V2Chunk:
     record_id: str
     chunk_number: int
     retrieval_text: str
+    lexical_text: str
     evidence_text: str
     doc_index: int
+    parent_id: str
+    kind: str
+    parent_text: str
     metadata: dict = field(default_factory=dict)
+
+
+def _split_oversized_unit(value: str) -> List[str]:
+    value = value.strip()
+    if len(value) <= _CHILD_HARD_MAX_CHARS:
+        return [value] if value else []
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    if len(lines) > 1:
+        result: List[str] = []
+        for line in lines:
+            result.extend(_split_oversized_unit(line))
+        return result
+    return [
+        value[start:start + _CHILD_TARGET_CHARS].strip()
+        for start in range(0, len(value), _CHILD_TARGET_CHARS)
+        if value[start:start + _CHILD_TARGET_CHARS].strip()
+    ]
+
+
+def _semantic_units(text: str) -> List[str]:
+    units: List[str] = []
+    for part in _BOUNDARY_RE.split(text or ""):
+        units.extend(_split_oversized_unit(part))
+    return units
+
+
+def _split_semantic_sections(text: str, *, overlap: bool) -> List[str]:
+    """Boundary-aware children with bounded sentence overlap."""
+    units = _semantic_units(text)
+    if not units:
+        return []
+    chunks: List[str] = []
+    current: List[str] = []
+    current_len = 0
+    for unit in units:
+        projected = current_len + len(unit) + (1 if current else 0)
+        if current and projected > _CHILD_TARGET_CHARS:
+            chunks.append("\n".join(current).strip())
+            previous = current[-1] if overlap and len(current[-1]) <= _CHILD_OVERLAP_MAX_CHARS else ""
+            current = [previous] if previous else []
+            current_len = len(previous)
+        current.append(unit)
+        current_len += len(unit) + (1 if current_len else 0)
+    if current:
+        chunks.append("\n".join(current).strip())
+    return list(dict.fromkeys(chunk for chunk in chunks if chunk))
+
+
+def _record_content(record: dict) -> str:
+    parts = [str(record.get("answer_text") or "").strip()]
+    conditions = _texts(record.get("conditions"))
+    if conditions:
+        parts.append("الشروط: " + "؛ ".join(conditions))
+    notes = _texts(record.get("notes"))
+    if notes:
+        parts.append("ملاحظات: " + "؛ ".join(notes))
+    return "\n\n".join(part for part in parts if part)
+
+
+def _parent_context(record: dict) -> str:
+    values = [
+        str(record.get("title") or "").strip(),
+        _scope_line(record.get("scope") or {}),
+        _context_without_answer(record),
+    ]
+    return "\n".join(value for value in values if value)[:900]
+
+
+def _chunk_kind(record_type: str) -> str:
+    if record_type in {"academic_regulation", "admission_rule"}:
+        return "child:clause"
+    if record_type in {"procedure"}:
+        return "child:steps"
+    if record_type in _FAQ_RECORD_TYPES:
+        return "child:faq"
+    return "child:section"
 
 
 def build_projection(
@@ -300,15 +490,58 @@ def build_projection(
             continue
         meta = flat_metadata(record)
         version = meta.get("version") or 1
-        chunk_number = 0
-        projection.append(V2Chunk(
-            id=f"{record['canonical_id']}#v{version}#chunk{chunk_number}",
-            canonical_id=str(record["canonical_id"]),
-            record_id=str(record["record_id"]),
-            chunk_number=chunk_number,
-            retrieval_text=build_retrieval_text(record, collection_name),
-            evidence_text=build_evidence_text(record, collection_name),
-            doc_index=doc_index,
-            metadata=meta,
-        ))
+        record_type = str(record.get("record_type") or "")
+        content = _record_content(record)
+        should_split = (
+            len(content) > _CHILD_SPLIT_TRIGGER_CHARS
+            and (
+                record_type in _HIERARCHICAL_RECORD_TYPES
+                or record_type in _FAQ_RECORD_TYPES
+            )
+        )
+        sections = (
+            _split_semantic_sections(
+                content,
+                overlap=record_type in _HIERARCHICAL_RECORD_TYPES,
+            )
+            if should_split else [str(record.get("answer_text") or "").strip()]
+        )
+        sections = [section for section in sections if section] or [content]
+        parent_id = f"{record['canonical_id']}#v{version}#parent"
+        parent_text = _parent_context(record)
+        for chunk_number, section in enumerate(sections):
+            kind = _chunk_kind(record_type) if len(sections) > 1 else "overview"
+            chunk_meta = {
+                **meta,
+                "chunk_number": chunk_number,
+                "chunk_kind": kind,
+                "parent_id": parent_id,
+            }
+            projection.append(V2Chunk(
+                id=f"{record['canonical_id']}#v{version}#chunk{chunk_number}",
+                canonical_id=str(record["canonical_id"]),
+                record_id=str(record["record_id"]),
+                chunk_number=chunk_number,
+                retrieval_text=build_retrieval_text(
+                    record, collection_name, content_override=section
+                ),
+                lexical_text=build_lexical_text(
+                    record, collection_name, content_override=section
+                ),
+                evidence_text=build_evidence_text(
+                    record,
+                    collection_name,
+                    answer_override=section,
+                    section_label=(
+                        f"[المقطع {chunk_number + 1}/{len(sections)} | النوع: {kind}]"
+                        if len(sections) > 1 else None
+                    ),
+                    include_extras=not should_split,
+                ),
+                doc_index=doc_index,
+                parent_id=parent_id,
+                kind=kind,
+                parent_text=parent_text,
+                metadata=chunk_meta,
+            ))
     return projection

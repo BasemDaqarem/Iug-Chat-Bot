@@ -5,7 +5,12 @@ from unittest.mock import patch
 import numpy as np
 
 from app import config, query_rewrite, rerank
-from app.chatbot import IUGChatbot, _conflicts_relevant_to_plan
+from app.chatbot import (
+    IUGChatbot,
+    _conflicts_relevant_to_plan,
+    _is_student_introduction,
+    _pack_claim_context,
+)
 from app.chunking import build_contextual_uploaded_chunk_records
 from app.conversation_frame import (
     CONTEXT_ASSISTANT_REFERENCE,
@@ -33,6 +38,44 @@ from app.uploaded_files import UploadedFilesStore
 
 def _turn(user: str) -> dict:
     return {"user": user, "assistant": "", "at": time.time()}
+
+
+def test_context_packer_skips_oversized_filler_and_keeps_later_claim_evidence():
+    first = "دليل أول"
+    oversized = "س" * 100
+    later = "دليل الادعاء الثاني"
+    packed = _pack_claim_context(
+        [first, oversized, later],
+        [],
+        {},
+        max_chars=len(first) + len(later) + 20,
+    )
+    assert packed == [first, later]
+
+
+def test_fee_metadata_filter_defers_entity_to_head_starvation_safety_net():
+    _, plan = build_query_plan(
+        "كم سعر ساعة الهندسة ومعدل قبولها؟", []
+    )
+    fee_claim = next(
+        claim for claim in plan.claims if claim.canonical_field == "fee"
+    )
+    fee_claim.entity = "الهندسة قبولها"
+    metadata_filter = IUGChatbot._metadata_filter_for_claim(plan, fee_claim)
+    assert metadata_filter["entity"] is None
+
+
+def test_non_fee_metadata_filter_reuses_head_entity_intent_cleanup():
+    _, plan = build_query_plan("كم مفتاح قبول الهندسة؟", [])
+    cutoff_claim = next(
+        claim for claim in plan.claims
+        if claim.canonical_field == "admission_cutoff"
+    )
+    cutoff_claim.entity = "الهندسة قبولها"
+    metadata_filter = IUGChatbot._metadata_filter_for_claim(
+        plan, cutoff_claim
+    )
+    assert metadata_filter["entity"] == "الهندسه"
 
 
 def test_unified_prompt_has_ordered_priority_and_no_hard_300_limit():
@@ -305,6 +348,34 @@ def test_fact_fingerprints_dedupe_numeric_equivalents_and_resolve_newest():
     assert len(unknown_date.conflicts) == 1
 
 
+def test_student_introduction_is_not_mistaken_for_a_fact_question():
+    assert _is_student_introduction("انا طلاب توجيهي 2007")
+    assert _is_student_introduction("أنا طالب توجيهي دفعة 2007")
+    assert not _is_student_introduction(
+        "انا طالب توجيهي 2007 هل بستفيد من المنحة؟"
+    )
+
+
+def test_cutoff_typo_and_it_alias_resolve_to_the_right_claim():
+    _, typo_plan = build_query_plan("كم متفاح القبول لتخصص it", [])
+    assert typo_plan.claims[0].canonical_field == "admission_cutoff"
+    assert typo_plan.claims[0].entity == "تكنولوجيا المعلومات"
+
+    _, coordination_plan = build_query_plan(
+        "كم مفتاح التنسيق لتخصص it", []
+    )
+    assert coordination_plan.claims[0].canonical_field == "admission_cutoff"
+    assert coordination_plan.claims[0].entity == "تكنولوجيا المعلومات"
+
+
+def test_admission_eligibility_list_does_not_bind_request_words_as_entity():
+    _, plan = build_query_plan(
+        "معدلي ٦٧ وفرع علمي شو التخصصات الي بتقبلني", []
+    )
+    assert plan.claims[0].canonical_field == "admission_cutoff"
+    assert plan.claims[0].entity is None
+
+
 def test_repeated_keyword_values_are_multivalued_not_conflicting_facts():
     result = deduplicate_evidence([
         "[ملف: أ]\ndegree_or_request: بدل فاقد شهادة\n"
@@ -335,6 +406,39 @@ def test_nested_program_facts_use_program_identity_not_list_position():
         "programs[0].credit_hour_fee: 25",
     ])
     assert result.conflicts == []
+
+
+def test_v2_metadata_prevents_unrelated_compact_records_from_conflicting():
+    chunks = [
+        "[ملف: البرامج]\nرسوم الساعة\ncredit_hour_fee: 20",
+        "[ملف: البرامج]\nرسوم الساعة\ncredit_hour_fee: 30",
+    ]
+    metadata = [
+        {
+            "canonical_id": "program_a",
+            "program": "اللغة العربية",
+            "faculty": "الآداب",
+            "degree_level": "bachelor",
+            "verified_at": "2026-01-01",
+        },
+        {
+            "canonical_id": "program_b",
+            "program": "هندسة الحاسوب",
+            "faculty": "الهندسة",
+            "degree_level": "bachelor",
+            "verified_at": "2026-01-01",
+        },
+    ]
+    result = deduplicate_evidence(chunks, metadata)
+    assert result.conflicts == []
+    fee_entities = {
+        item.entity for item in result.items
+        if item.canonical_field == "fee"
+    }
+    assert fee_entities == {
+        "اللغه العربيه | الاداب",
+        "هندسه الحاسوب | الهندسه",
+    }
 
 
 def test_runtime_conflicts_are_scoped_to_claim_field_and_entity():
