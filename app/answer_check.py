@@ -684,8 +684,6 @@ def vague_admission_groups(answer: str, sources: Iterable[str]) -> List[str]:
 def _expected_admission_faculties(sources: Iterable[str]) -> List[str]:
     expected: List[str] = []
     for source in sources:
-        if not source.startswith("جدول مفاتيح القبول"):
-            continue
         for line in source.splitlines():
             if "| البرامج:" not in line:
                 continue
@@ -693,6 +691,65 @@ def _expected_admission_faculties(sources: Iterable[str]) -> List[str]:
             if faculty and faculty not in expected:
                 expected.append(faculty)
     return expected
+
+
+def ineligible_admission_options(
+    question: str,
+    answer: str,
+    sources: Iterable[str],
+) -> List[str]:
+    """Reject list items whose documented cutoff is above the student's rate."""
+    ascii_question = question.translate(_DIGIT_TRANSLATION)
+    rate_match = re.search(
+        r"معدل(?:ي|ك)?\s*(?:هو|=|:)?\s*(\d{2,3}(?:[.,]\d+)?)",
+        normalize_arabic(ascii_question),
+    )
+    if not rate_match:
+        return []
+    student_rate = float(rate_match.group(1).replace(",", "."))
+    if not 0 <= student_rate <= 100:
+        return []
+
+    ineligible: set[str] = set()
+    for source in sources:
+        for line in source.splitlines():
+            if "| البرامج:" not in line or "| الحد الأدنى:" not in line:
+                continue
+            cutoff_match = re.search(
+                r"\|\s*الحد الأدنى:\s*(\d{1,3}(?:[.,]\d+)?)\s*%",
+                line.translate(_DIGIT_TRANSLATION),
+            )
+            if not cutoff_match:
+                continue
+            cutoff = float(cutoff_match.group(1).replace(",", "."))
+            if cutoff <= student_rate:
+                continue
+            program_blob = line.split("| البرامج:", 1)[1].split("|", 1)[0]
+            ineligible.update(
+                value.strip()
+                for value in program_blob.split("،")
+                if value.strip()
+            )
+
+    offending: List[str] = []
+    rejection_marks = (
+        "لا تقبل", "غير مؤهل", "لا يمكنك", "لا يحقق", "اعلى من معدلك",
+        "أعلى من معدلك", "مستبعد",
+    )
+    for line in answer.splitlines():
+        normalized_line = normalize_arabic(line)
+        if any(normalize_arabic(mark) in normalized_line for mark in rejection_marks):
+            continue
+        # Only positive/list lines count.  A prose comparison may legitimately
+        # mention an ineligible program while explaining why it is excluded.
+        if not line.lstrip().startswith(("-", "*", "•")):
+            continue
+        for program in sorted(ineligible, key=len, reverse=True):
+            if normalize_arabic(program) in normalized_line:
+                offending.append(program)
+                if len(offending) >= 8:
+                    return offending
+    return list(dict.fromkeys(offending))
 
 
 def missing_admission_faculties(answer: str, sources: Iterable[str]) -> List[str]:
@@ -1413,6 +1470,16 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
             "أسقطتَ كليات مؤهلة ما زالت موجودة في جدول الفرع/المعدل المصفّى: "
             + "، ".join(missing_faculties)
             + " — أضف كل كلية مع برامجها، ولا تكتفِ بأول كلية."
+        )
+    ineligible_options = (
+        ineligible_admission_options(question, answer, evidence)
+        if admission_option_list else []
+    )
+    if ineligible_options:
+        found.append(
+            "أدرجتَ تخصصات يتجاوز مفتاحها معدل الطالب ضمن قائمة المؤهل له: "
+            + "، ".join(ineligible_options)
+            + " — احذفها من قائمة الخيارات المتاحة أو اذكرها صراحةً كخيارات غير مؤهل لها."
         )
     source_date_errors = mismatched_source_date(answer, evidence)
     if source_date_errors:

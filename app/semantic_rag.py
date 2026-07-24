@@ -7,6 +7,7 @@ user answer, never search the web, and cannot open an unbounded loop.
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 from typing import Any, Callable
 
@@ -265,10 +266,35 @@ def run_semantic_verifier(
 اختر accept فقط إذا كانت كل أجزاء السؤال مغطاة ولا يوجد ادعاء غير مسند.
 لا تُنشئ معرف claim_N غير موجود في claim_coverage.
 """
-    evidence_text = "\n\n---\n\n".join(
-        order_evidence_for_claims(evidence, claim_coverage)
-    )
-    evidence_text = evidence_text[:max_evidence_chars]
+    # Pack evidence by deterministic claim links before applying the budget.
+    # GitHub's order_evidence_for_claims remains the source of truth for
+    # ordering; the local addition only prevents a blind character slice from
+    # cutting evidence units or letting one oversized unit hide later claims.
+    ordered = order_evidence_for_claims(evidence, claim_coverage)
+    packed: list[str] = []
+    used = 0
+    for item in ordered:
+        remaining = max_evidence_chars - used
+        if remaining <= 0:
+            break
+        if len(item) > remaining:
+            if not packed:
+                lines = []
+                line_budget = remaining
+                for line in item.splitlines():
+                    if lines and len(line) + 1 > line_budget:
+                        break
+                    lines.append(line[:line_budget])
+                    line_budget -= len(lines[-1]) + 1
+                if lines:
+                    packed.append("\n".join(lines))
+                break
+            # A large lower-priority source must not crowd out smaller
+            # claim-linked evidence that follows it.
+            continue
+        packed.append(item)
+        used += len(item) + 7
+    evidence_text = "\n\n---\n\n".join(packed)
     payload = {
         "question": question,
         "candidate_answer": answer,
