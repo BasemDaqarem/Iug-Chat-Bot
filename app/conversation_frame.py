@@ -302,7 +302,9 @@ _CLAUSE_BREAK_RE = re.compile(
     re.IGNORECASE,
 )
 
-_KEY_RE = re.compile(r"(?:مفتاح\s+القبول|المفتاح|مفتاح(?:ه|ها)?)")
+_KEY_RE = re.compile(
+    r"(?:مفتاح\s+القبول|متفاح\s+القبول|المفتاح|مفتاح(?:ه|ها)?|متفاح)"
+)
 _NON_ADMISSION_KEY_MARKERS = (
     "حساب", "كلمه المرور", "كلمة المرور", "باسورد", "password",
     "مفتاح الدوله", "مفتاح الدولة", "مفتاح الاتصال", "لوحه المفاتيح",
@@ -332,6 +334,7 @@ _ENTITY_NOISE_TOKENS = {
     "اقدم", "تقديم", "قدم", "اعمل", "انجز", "احصل", "اعرف", "تقلي",
     "بتقدر", "طلب", "الطلب", "التسجيل", "تسجيل", "الالتحاق", "التحاق",
     "مفتاحه", "مفتاحها", "رسومه", "رسومها", "رابطه", "رابطها",
+    "التنسيق", "تنسيق", "القبول", "قبول", "متفاح",
     "شروطه", "شروطها", "موعده", "موعدها", "الان", "اليوم", "حاليا",
     "المفتوح", "المفتوحه", "علامه", "العلامه", "درجه", "الدرجه",
     "اقل", "الاقل", "الأقل",
@@ -458,7 +461,7 @@ def _academic_entity_phrase(text: str | None) -> str | None:
         elif normalized.startswith("و") and len(normalized) > 4:
             normalized = normalized[1:]
         if (
-            len(normalized) < 3
+            (len(normalized) < 3 and normalized not in {"it", "cs", "ai"})
             or normalized.isdigit()
             or normalized in _ENTITY_NOISE_TOKENS
             or normalized in values
@@ -469,11 +472,27 @@ def _academic_entity_phrase(text: str | None) -> str | None:
 
 
 def _claim_entity(clause: str, question: str, context: str | None) -> str | None:
-    return (
+    aliases = {
+        "it": "تكنولوجيا المعلومات",
+        "cs": "علم الحاسوب",
+        "ai": "الذكاء الاصطناعي",
+    }
+    for value in (clause, question):
+        normalized = normalize_arabic(value or "")
+        match = re.search(
+            r"(?:^|\s)(?:ل?تخصص|برنامج)\s+(.+?)(?:[؟?،,]|$)",
+            normalized,
+        )
+        if match:
+            entity = _academic_entity_phrase(match.group(1))
+            if entity:
+                return aliases.get(entity.casefold(), entity)
+    entity = (
         _academic_entity_phrase(clause)
         or _academic_entity_phrase(question)
         or _academic_entity_phrase(context)
     )
+    return aliases.get(entity.casefold(), entity) if entity else None
 
 
 def _resolve_key_concept(
@@ -496,7 +515,9 @@ def _resolve_key_concept(
             confidence=0.99,
             context_used=clause,
         ), False
-    if "مفتاح القبول" in norm_clause or "مفتاح قبول" in norm_clause:
+    if any(value in norm_clause for value in (
+        "مفتاح القبول", "مفتاح قبول", "متفاح القبول", "متفاح قبول",
+    )):
         return "admission_cutoff", ConceptResolution(
             surface_text=surface,
             canonical_concept="admission_cutoff",
@@ -720,6 +741,13 @@ def _build_claims(
             if field_name in {"account_access", "procedures"}
             or generic_requirement_reference
             or list_selection_reference
+            or (
+                field_name == "admission_cutoff"
+                and eligibility_comparison
+                and any(marker in norm_question for marker in (
+                    "التخصصات", "البرامج", "الكليات", "شو التخصصات",
+                ))
+            )
             else personalized_entity or _claim_entity(clause, question, context)
         )
         # In ``دفعت رسوم طلب الالتحاق؛ هل أستردها؟`` the noun lives in the
@@ -942,8 +970,14 @@ def build_query_plan(
     needs_semantic_planner = bool(
         unresolved_clauses
         or frame.ambiguous
-        or is_compound
         or any(item.source == "semantic" for item in concept_resolutions)
+        # A compound question whose clauses were all converted into explicit
+        # deterministic claims does not need an LLM merely to repeat that
+        # plan.  Missing coverage after retrieval still invokes the bounded
+        # planner below, so agentic recovery is preserved where it adds value.
+        or (is_compound and any(
+            claim.canonical_field == "general" for claim in claims
+        ))
     )
     requires_clarification = bool(unresolved_clauses and not claims)
     live_policy = (
