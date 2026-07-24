@@ -8,6 +8,30 @@ from app import answer_check, config, rerank
 
 class TestAnswerCheck(unittest.TestCase):
 
+    def test_ineligible_programs_cannot_appear_in_positive_options_list(self):
+        sources = [
+            "كلية الآداب | البرامج: اللغة العربية | الفروع: علمي، أدبي | الحد الأدنى: 65%\n"
+            "كلية الهندسة | البرامج: هندسة الحاسوب، الهندسة المدنية | الفروع: علمي | الحد الأدنى: 80%\n"
+            "كلية التمريض | البرامج: التمريض (عام) | الفروع: علمي | الحد الأدنى: 70%"
+        ]
+        bad = answer_check.problems(
+            "- اللغة العربية\n- هندسة الحاسوب\n- التمريض (عام)",
+            sources=sources,
+            excluded=[],
+            asked_level=None,
+            question="معدلي 67 وفرعي علمي، شو التخصصات التي تقبلني؟",
+        )
+        self.assertTrue(any(
+            "يتجاوز مفتاحها معدل الطالب" in issue for issue in bad
+        ))
+
+        safe = answer_check.ineligible_admission_options(
+            "معدلي 67 وفرعي علمي، شو التخصصات التي تقبلني؟",
+            "- اللغة العربية\n- هندسة الحاسوب: لا تقبلني لأن المفتاح 80%",
+            sources,
+        )
+        self.assertEqual(safe, [])
+
     def test_internal_metadata_and_invented_ui_status_are_rejected(self):
         issues = answer_check.problems(
             "افتح الصفحة (link_id: get_student_number) ثم ستظهر حالة «مُرسل».",
