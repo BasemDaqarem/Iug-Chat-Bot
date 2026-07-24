@@ -17,6 +17,9 @@ from app.http_util import error_detail, provider_label, status_hint
 from app.log import get_logger
 
 log = get_logger("llm")
+# Keep retry sleeping injectable without monkey-patching the process-wide
+# ``time.sleep`` object (which also affects background index-refresh threads).
+_sleep = time.sleep
 
 
 def _provider() -> str:
@@ -105,7 +108,8 @@ def stream_completion(
     }
     try:
         resp = requests.post(
-            config.CHAT_API_URL, headers=_headers(), json=payload, stream=True, timeout=60
+            config.CHAT_API_URL, headers=_headers(), json=payload, stream=True,
+            timeout=config.LLM_REQUEST_TIMEOUT_SECONDS,
         )
     except requests.exceptions.ConnectionError:
         raise UpstreamServiceError(
@@ -146,20 +150,29 @@ def stream_completion(
                     yield content
 
 
-def _post_with_retry(headers: dict, payload: dict, max_retries: int = 4,
+def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = None,
                      url: str | None = None) -> str:
+    max_retries = max_retries or config.LLM_MAX_RETRIES
     target = url or config.CHAT_API_URL
     provider = provider_label(target, "خدمة المحادثة")
     for attempt in range(1, max_retries + 1):
         try:
-            resp = requests.post(target, headers=headers, json=payload, timeout=60)
+            resp = requests.post(
+                target,
+                headers=headers,
+                json=payload,
+                timeout=config.LLM_REQUEST_TIMEOUT_SECONDS,
+            )
 
             if resp.status_code == 429:
                 retry_after = resp.headers.get("Retry-After")
-                wait = float(retry_after) if retry_after else (2 ** attempt)
+                wait = min(
+                    float(retry_after) if retry_after else (2 ** attempt),
+                    config.LLM_MAX_RETRY_WAIT_SECONDS,
+                )
                 log.warning("⚠️  %s 429 (طلبات كثيرة) — محاولة %d/%d، انتظار %.1fs …",
                             provider, attempt, max_retries, wait)
-                time.sleep(wait)
+                _sleep(wait)
                 continue
 
             if resp.status_code >= 400:
@@ -197,10 +210,10 @@ def _post_with_retry(headers: dict, payload: dict, max_retries: int = 4,
             )
         except requests.exceptions.Timeout:
             if attempt < max_retries:
-                wait = 2 ** attempt
+                wait = min(2 ** attempt, config.LLM_MAX_RETRY_WAIT_SECONDS)
                 log.warning("⏱️  %s Timeout — محاولة %d/%d، انتظار %ds …",
                             provider, attempt, max_retries, wait)
-                time.sleep(wait)
+                _sleep(wait)
                 continue
             raise UpstreamServiceError(f"❌ {provider} استغرق وقتاً طويلاً ولم يستجب — حاول مرة أخرى.")
         except ChatbotError:

@@ -21,13 +21,36 @@ def _fake_vectors(texts):
 
 class TestEmbedThrottle(unittest.TestCase):
 
+    def tearDown(self):
+        embeddings.reset_query_cache()
+
+    def test_query_variants_are_embedded_in_one_provider_call(self):
+        calls = []
+
+        def fake(texts, **_kwargs):
+            calls.append(list(texts))
+            return np.array([
+                [index + 1.0, 1.0] for index, _ in enumerate(texts)
+            ], dtype=np.float32)
+
+        with patch.object(config, "CACHE_ENABLED", True), \
+             patch("app.embeddings.embed_texts", side_effect=fake):
+            vectors = embeddings.embed_queries(["سؤال", "صياغة", "سؤال"])
+            again = embeddings.embed_queries(["صياغة"])
+
+        self.assertEqual(calls, [["سؤال", "صياغة"]])
+        self.assertEqual(len(vectors), 3)
+        self.assertEqual(vectors[0].shape, (2, 1))
+        self.assertTrue(np.array_equal(vectors[0], vectors[2]))
+        self.assertTrue(np.array_equal(vectors[1], again[0]))
+
     def test_budget_pauses_between_windows(self):
         chunks = ["م" * 1000] * 6            # كل دفعة (حجم 2) ≈ 1600 توكن مقدّر
         sleeps = []
         with patch.object(config, "EMBED_BATCH_SIZE", 2), \
              patch.object(config, "EMBED_TPM_BUDGET", 2000), \
              patch("app.embeddings.embed_texts", side_effect=_fake_vectors), \
-             patch("app.embeddings.time.sleep", side_effect=sleeps.append):
+             patch("app.embeddings._sleep", side_effect=sleeps.append):
             index = embeddings.build_index(chunks)
         self.assertEqual(index.shape, (6, 4))
         # الدفعة الثانية والثالثة تتجاوزان الميزانية → توقفان للنافذة التالية
@@ -40,7 +63,7 @@ class TestEmbedThrottle(unittest.TestCase):
         with patch.object(config, "EMBED_BATCH_SIZE", 2), \
              patch.object(config, "EMBED_TPM_BUDGET", 0), \
              patch("app.embeddings.embed_texts", side_effect=_fake_vectors), \
-             patch("app.embeddings.time.sleep", side_effect=sleeps.append):
+             patch("app.embeddings._sleep", side_effect=sleeps.append):
             embeddings.build_index(chunks)
         self.assertEqual(sleeps, [])
 
@@ -58,7 +81,7 @@ class TestEmbedThrottle(unittest.TestCase):
         sleeps = []
         with patch.object(config, "EMBED_BATCH_SIZE", 8), \
              patch("app.embeddings.embed_texts", side_effect=flaky), \
-             patch("app.embeddings.time.sleep", side_effect=sleeps.append):
+             patch("app.embeddings._sleep", side_effect=sleeps.append):
             index = embeddings.build_index(["نص"] * 3)
         self.assertEqual(index.shape[0], 3)
         self.assertIn(65, sleeps)            # انتظر نافذة كاملة قبل الإعادة
@@ -72,7 +95,7 @@ class TestEmbedThrottle(unittest.TestCase):
 
         with patch.object(config, "EMBED_BATCH_SIZE", 8), \
              patch("app.embeddings.embed_texts", side_effect=boom), \
-             patch("app.embeddings.time.sleep") as slept:
+             patch("app.embeddings._sleep") as slept:
             with self.assertRaises(UpstreamServiceError):
                 embeddings.build_index(["نص"] * 3)
         slept.assert_not_called()
@@ -88,7 +111,7 @@ class TestEmbedThrottle(unittest.TestCase):
 
         with patch.object(config, "EMBED_BATCH_SIZE", 8), \
              patch("app.embeddings.embed_texts", side_effect=always_limited), \
-             patch("app.embeddings.time.sleep"):
+             patch("app.embeddings._sleep"):
             with self.assertRaises(UpstreamServiceError):
                 embeddings.build_index(["نص"] * 3)
         self.assertEqual(calls["n"], 3)
