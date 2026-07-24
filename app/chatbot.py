@@ -2220,13 +2220,19 @@ class IUGChatbot:
                 # سعر ساعة الآداب 20 ديناراً قُرئ «مفتاح 20%») — نُصدّر
                 # المفاتيح الرقمية كسطور مستخلصة آلياً لا لبس فيها، وتبقى
                 # الخام للمفاتيح النصية (الطب «تنافسية») والرسوم.
+                # كيان المخطط قد يحمل كلمة نية ملتصقة («الهندسه قبولها») —
+                # تُنظَّف قبل المطابقة الكلية وإلا صفّرت الأدلة كلها.
                 specific_admission_entities = list(dict.fromkeys(
-                    claim.entity
+                    cleaned
                     for claim in plan.claims
                     if claim.entity
                     and claim.canonical_field in {
                         "fee", "branch", "admission_cutoff"
                     }
+                    for cleaned in (
+                        query_rewrite.strip_admission_intent_tail(claim.entity),
+                    )
+                    if cleaned
                 ))
                 targeted_digest = bool(
                     specific_admission_entities
@@ -2272,8 +2278,26 @@ class IUGChatbot:
                         if not line.startswith("[")
                         and _matches_specific_entity(line)
                     ]
-                    digest = [*headers, *matching_lines]
-                    if not digest:
+                    if not matching_lines:
+                        # مطابقة أي كلمة من الكيان قبل الاستسلام: كيان متعدد
+                        # الكلمات («الهندسه المدنيه») نادراً يطابق سطراً كلياً.
+                        loose_terms = [
+                            term
+                            for entity in specific_admission_entities
+                            for term in normalize_arabic(entity).split()
+                            if len(term) >= 3
+                        ]
+                        matching_lines = [
+                            line for line in digest
+                            if not line.startswith("[")
+                            and any(
+                                term in normalize_arabic(line)
+                                for term in loose_terms
+                            )
+                        ]
+                    if matching_lines:
+                        digest = [*headers, *matching_lines]
+                    else:
                         digest = [
                             "[لا يوجد مفتاح رقمي مطابق للبرنامج؛ "
                             "استخدم الشرط النصي من دليله الخام]"
@@ -2355,6 +2379,10 @@ class IUGChatbot:
                         claim.canonical_field == "fee"
                         for claim in plan.claims
                     ):
+                        _fee_markers = (
+                            "credit_hour_fee", "سعر الساعه",
+                            "رسوم الساعه", "دينار",
+                        )
                         focused_fee_evidence = [
                             chunk for chunk in relevant_chunks
                             if (
@@ -2362,13 +2390,22 @@ class IUGChatbot:
                                 and _matches_specific_entity(chunk)
                                 and any(
                                     marker in normalize_arabic(chunk)
-                                    for marker in (
-                                        "credit_hour_fee", "سعر الساعه",
-                                        "رسوم الساعه", "دينار",
-                                    )
+                                    for marker in _fee_markers
                                 )
                             )
                         ]
+                        if not focused_fee_evidence:
+                            # شبكة أمان: سؤال رسوم بلا أي دليل مطابق للكيان
+                            # يجوّع الموديل فيجيب «غير وارد» عن رسوم مسترجَعة
+                            # فعلاً — أبقِ مقاطع الرسوم المسترجعة كما هي.
+                            focused_fee_evidence = [
+                                chunk for chunk in relevant_chunks
+                                if (chunk in focused_set or not focused_set)
+                                and any(
+                                    marker in normalize_arabic(chunk)
+                                    for marker in _fee_markers
+                                )
+                            ]
                     relevant_chunks = (
                         [digest_chunk]
                         + list(dict.fromkeys(textual_support))
