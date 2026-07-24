@@ -16,6 +16,21 @@ import numpy as np
 from app import config
 from app.text_norm import tokenize
 
+_QUERY_STOPWORDS = frozenset(tokenize(
+    "ما ماذا من في على عن إلى الى هل كم كيف أين متى لماذا شو ايش بدي أريد اريد "
+    "أنا انا هو هي هذا هذه ذلك التي الذي و أو او ثم مع عند لل عن الجامعة "
+    "طالب الطلاب الطالب طالبة تخصص برنامج كلية"
+))
+
+
+def _query_tokens(query: str) -> set[str]:
+    tokens = set(tokenize(query))
+    informative = tokens - _QUERY_STOPWORDS
+    # Preserve single-term lookup behaviour (important for codes and names),
+    # but prevent generic conversational words from giving dozens of records
+    # a lexical rescue in a large corpus.
+    return informative or tokens
+
 
 class BM25:
 
@@ -49,7 +64,7 @@ class BM25:
         out = np.zeros(self.n, dtype=np.float32)
         if self.n == 0 or self._avgdl == 0:
             return out
-        for w in set(tokenize(query)):
+        for w in _query_tokens(query):
             idf = self._idf.get(w)
             if idf is None:
                 continue

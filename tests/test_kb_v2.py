@@ -231,6 +231,29 @@ class TestProjectionTexts(unittest.TestCase):
         projection = kb_v2.build_projection([_record()], "academic_programs")
         self.assertEqual(projection[0].id, "academic_program_test01#v1#chunk0")
 
+    def test_long_policy_is_split_on_boundaries_with_parent_links(self):
+        paragraphs = [
+            f"المادة {index}: هذا حكم أكاديمي مستقل يشرح الإجراء والشروط بالتفصيل. "
+            + ("تفصيل " * 55)
+            for index in range(1, 10)
+        ]
+        record = _record(
+            record_type="academic_regulation",
+            answer_text="\n\n".join(paragraphs),
+        )
+        projection = kb_v2.build_projection([record], "regulations")
+        self.assertGreater(len(projection), 1)
+        self.assertTrue(all(item.kind == "child:clause" for item in projection))
+        self.assertEqual(len({item.parent_id for item in projection}), 1)
+        self.assertTrue(all(len(item.retrieval_text) < 4000 for item in projection))
+        self.assertTrue(all(item.parent_text for item in projection))
+
+    def test_atomic_program_is_not_split_even_when_verbose(self):
+        record = _record(answer_text="برنامج ذري. " + ("تفصيل " * 500))
+        projection = kb_v2.build_projection([record], "academic_programs")
+        self.assertEqual(len(projection), 1)
+        self.assertEqual(projection[0].kind, "overview")
+
 
 # ═══ 8-9: المساران القديم والجديد، والبحث بنص البحث والدليل للإجابة ═══════
 
@@ -276,6 +299,41 @@ class TestSearchUsesRetrievalTextAndReturnsEvidence(KbV2StoreBase):
             )
         canonical_hits = [r for r in results if "هندسة الحاسوب" in r]
         self.assertEqual(len(canonical_hits), 1)   # سجل واحد رغم ملفين
+
+    def test_weak_metadata_pool_retries_unfiltered_without_new_embedding(self):
+        scholarship = _variant(
+            "scholarship",
+            record_type="scholarship",
+            title="منحة عامة",
+            scope={"faculty": "شؤون الطلبة", "program": "منحة عامة"},
+            data={
+                "program_name": "",
+                "faculty_name": "شؤون الطلبة",
+                "admission_criteria": {},
+            },
+            answer_text="توجد منحة عامة وفق شروطها المنشورة.",
+            retrieval={
+                "example_queries": ["ما المنح المتاحة؟"],
+                "aliases": ["منحة"],
+                "keywords": ["منح"],
+                "ambiguous_queries": [],
+                "clarification_question": None,
+                "contextual_text": "معلومة عن منحة جامعية.",
+            },
+        )
+        self.store.upload_json(
+            "mixed_records", [_record(), scholarship]
+        )
+        query_vector = fake_embed(["هندسة الحاسوب"])[0]
+        results = self.store.search_all_candidates(
+            "هندسة الحاسوب",
+            top_k=3,
+            threshold=2.0,
+            metadata_filter={"record_types": ["scholarship"]},
+            query_vector=query_vector,
+        )
+        self.assertTrue(results)
+        self.assertIn("هندسة الحاسوب", results[0].text)
 
 
 # ═══ 10: الحذف والتحديث لا يتركان فهارس قديمة ═════════════════════════════
