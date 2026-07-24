@@ -102,6 +102,67 @@ def _conflicts_relevant_to_plan(plan, conflicts: list[dict]) -> list[dict]:
     return list({item["conflict_id"]: item for item in relevant}.values())
 
 
+def _pack_claim_context(
+    chunks: list[str],
+    authoritative: list[str],
+    claim_coverage: dict,
+    *,
+    max_chars: int,
+) -> list[str]:
+    """Pack whole evidence units, prioritizing every claim before filler."""
+    if max_chars <= 0:
+        return list(dict.fromkeys(chunks))
+    wanted_ids: list[str] = []
+    for coverage in claim_coverage.values():
+        if not isinstance(coverage, dict):
+            continue
+        for evidence_id in coverage.get("evidence_ids") or []:
+            if evidence_id not in wanted_ids:
+                wanted_ids.append(str(evidence_id))
+    by_id = {
+        hashlib.sha256(chunk.encode("utf-8")).hexdigest(): chunk
+        for chunk in chunks
+    }
+    ordered = list(dict.fromkeys([
+        *authoritative,
+        *(by_id[evidence_id] for evidence_id in wanted_ids if evidence_id in by_id),
+        *chunks,
+    ]))
+    result: list[str] = []
+    used = 0
+    for chunk in ordered:
+        remaining = max_chars - used
+        if remaining <= 0:
+            break
+        if len(chunk) > remaining:
+            if not result:
+                lines = []
+                for line in chunk.splitlines():
+                    if lines and len("\n".join([*lines, line])) > remaining:
+                        break
+                    lines.append(line[:remaining])
+                if lines:
+                    result.append("\n".join(lines))
+                break
+            # Do not let one oversized, lower-priority evidence unit prevent
+            # smaller evidence for another claim from using the remaining
+            # budget.
+            continue
+        result.append(chunk)
+        used += len(chunk) + 7
+    return result
+
+
+def _is_student_introduction(question: str) -> bool:
+    """Recognize a conversational self-introduction, not a knowledge query."""
+    normalized = normalize_arabic(question).strip(" .،!؟?")
+    return bool(re.fullmatch(
+        r"(?:مرحبا\s+)?انا\s+(?:طالب|طالبه|طلاب)\s+توجيهي"
+        r"(?:\s+(?:دفعه\s+)?(?:19|20)\d{2})?",
+        normalized,
+    ))
+
+
 class IUGChatbot:
 
     SENSITIVE_MARKER = SENSITIVE_MARKER
@@ -590,6 +651,7 @@ class IUGChatbot:
         question: str,
         top_k: int,
         allowed_collections: set[str] | None = None,
+        metadata_filter: dict | None = None,
     ) -> List[str]:
         """Retrieve uploaded-file evidence, expanding ambiguous fee queries.
 
@@ -605,17 +667,33 @@ class IUGChatbot:
             ))
 
         per_query_k = max(2, (top_k + len(queries) - 1) // len(queries))
-        if allowed_collections is None:
-            batches = [self._uploaded.search_all(query, per_query_k) for query in queries]
-        else:
-            batches = [
-                self._uploaded.search_all(
+        query_vectors = embeddings.embed_queries(queries)
+        batches = []
+        for query, query_vector in zip(queries, query_vectors):
+            try:
+                batches.append(self._uploaded.search_all(
                     query,
                     per_query_k,
                     allowed_collections=allowed_collections,
-                )
-                for query in queries
-            ]
+                    metadata_filter=metadata_filter,
+                    query_vector=query_vector,
+                ))
+            except TypeError as exc:
+                # Backward-compatible adapter for injected stores/wrappers that
+                # still implement the pre-v4 search signature.  Never swallow
+                # an arbitrary TypeError raised by the search implementation.
+                if "unexpected keyword argument" not in str(exc):
+                    raise
+                if allowed_collections is None:
+                    batches.append(
+                        self._uploaded.search_all(query, per_query_k)
+                    )
+                else:
+                    batches.append(self._uploaded.search_all(
+                        query,
+                        per_query_k,
+                        allowed_collections=allowed_collections,
+                    ))
 
         merged: List[str] = []
         seen = set()
@@ -648,18 +726,46 @@ class IUGChatbot:
         claims = list(getattr(plan, "claims", []) or [])
         if len(claims) <= 1:
             query = claims[0].retrieval_query if claims else plan.standalone_query
-            return self._search_all_for_question(
-                query, top_k, allowed_collections
-            )
+            try:
+                return self._search_all_for_question(
+                    query,
+                    top_k,
+                    allowed_collections,
+                    self._metadata_filter_for_claim(
+                        plan, claims[0] if claims else None
+                    ),
+                )
+            except TypeError as exc:
+                if "positional argument" not in str(exc):
+                    raise
+                return self._search_all_for_question(
+                    query, top_k, allowed_collections
+                )
         quota = max(2, (top_k + len(claims) - 1) // len(claims))
         candidate_k = max(quota, min(config.RERANK_CANDIDATES, quota * 2))
+        # Warm all distinct claim-query vectors in one provider request.  Each
+        # search below then hits the in-process cache instead of making a
+        # sequential remote call.
+        embeddings.embed_queries([
+            claim.retrieval_query for claim in claims
+        ])
         batches = []
         for claim in claims:
-            values = self._search_all_for_question(
-                claim.retrieval_query,
-                candidate_k,
-                allowed_collections,
-            )
+            try:
+                values = self._search_all_for_question(
+                    claim.retrieval_query,
+                    candidate_k,
+                    allowed_collections,
+                    self._metadata_filter_for_claim(plan, claim),
+                )
+            except TypeError as exc:
+                if "positional argument" not in str(exc):
+                    raise
+                values = self._search_all_for_question(
+                    claim.retrieval_query,
+                    candidate_k,
+                    allowed_collections,
+                )
             if (
                 config.RERANK_ENABLED
                 and len(values) > quota
@@ -687,6 +793,60 @@ class IUGChatbot:
                 if len(merged) >= top_k:
                     return merged
         return merged
+
+    @staticmethod
+    def _metadata_filter_for_claim(plan, claim=None) -> dict:
+        """Translate reliable planner fields into conservative index filters."""
+        entities = getattr(plan, "entities", {}) or {}
+        if not isinstance(entities, dict):
+            entities = {
+                "degree_level": getattr(entities, "degree_level", None),
+            }
+        field_name = getattr(claim, "canonical_field", None)
+        record_types_by_field = {
+            "fee": ["fee", "academic_program", "payment_method"],
+            "admission_cutoff": [
+                "academic_program", "program_catalog",
+                "admission_knowledge", "admission_rule",
+            ],
+            "branch": ["academic_program", "program_catalog", "admission_rule"],
+            "programs": ["academic_program", "program_catalog"],
+            "scholarships": ["scholarship", "scholarship_policy"],
+            "scholarship_rate": ["scholarship", "scholarship_policy"],
+            "scholarship_retention": ["scholarship", "scholarship_policy"],
+            "procedures": ["procedure", "payment_method", "faq"],
+            "documents": ["procedure", "faq", "admission_rule"],
+        }
+        scope = getattr(claim, "scope", {}) or {}
+        raw_entity = getattr(claim, "entity", None)
+        cleaned_entity = (
+            query_rewrite.strip_admission_intent_tail(raw_entity)
+            if raw_entity else None
+        )
+        # HEAD's fee-starvation fix intentionally keeps retrieved fee rows
+        # available when entity matching fails.  A hard entity pre-filter
+        # would run before that safety net and could hide the correct row, so
+        # fee claims are narrowed only by degree/record type here.  The
+        # existing downstream cleanup + loose match + fee fallback remains
+        # authoritative.
+        filter_entity = (
+            None
+            if field_name == "fee"
+            else cleaned_entity or raw_entity
+        )
+        return {
+            "degree_level": (
+                entities.get("degree_level")
+                or (
+                    scope.get("degree_level")
+                    if isinstance(scope, dict) else None
+                )
+            ),
+            "record_types": record_types_by_field.get(field_name, []),
+            # Reuse HEAD's cleanup for non-fee claims; fee claims deliberately
+            # defer entity binding to HEAD's anti-starvation path above.
+            "entity": filter_entity,
+        }
 
     @staticmethod
     def _apply_semantic_plan(plan, frame, semantic: dict) -> None:
@@ -1431,6 +1591,10 @@ class IUGChatbot:
         resolved_as_honest_caveat = (
             uncertainty_evidence and honest_uncertainty_answer
         )
+        honest_missing_answer = bool(
+            contract_metadata.get("missing_fields")
+            and honest_uncertainty_answer
+        )
         plan_metadata = prepared.get("retrieval_metadata", {}).get(
             "query_plan", {}
         )
@@ -1440,6 +1604,7 @@ class IUGChatbot:
         if (
             not post_retry_issues
             and not resolved_as_honest_caveat
+            and not honest_missing_answer
             and config.SEMANTIC_RAG_ENABLED
             and should_run_semantic_verifier(plan_metadata, frame_metadata)
         ):
@@ -1958,6 +2123,7 @@ class IUGChatbot:
             history,
             retrieval_question=retrieval_question,
         )
+        conversation_only = _is_student_introduction(question)
         semantic_planner = {
             "called": False,
             "status": "not_needed",
@@ -2015,6 +2181,14 @@ class IUGChatbot:
             plan.unresolved_clauses = []
         domain_route = route_query(plan, frame)
         authoritative = list(authoritative_evidence or [])
+        if conversation_only:
+            authoritative.append(
+                "[سياق محادثة موثوق]\n"
+                f"قال المستخدم: {question}\n"
+                "هذه عبارة تعريفية وليست طلب معلومة جامعية. رحّب به باختصار "
+                "وادعه لطرح سؤاله عن القبول أو التخصصات أو الرسوم. لا تقل إن "
+                "المعلومة غير موجودة، ولا تستنتج أهلية أو قبولاً من سنة الثانوية."
+            )
         if plan.requires_clarification:
             authoritative.append(
                 "[حالة فهم السؤال] يوجد تعبير لا يملك مرجعاً جامعياً "
@@ -2042,10 +2216,18 @@ class IUGChatbot:
         if (
             agent_plan.use_structured_lookup
             and not safety_directive
+            and not conversation_only
             and not plan.requires_clarification
         ):
+            structured_query = " ".join(
+                claim.retrieval_query
+                for claim in plan.claims
+                if claim.canonical_field in {
+                    "admission_cutoff", "branch", "programs"
+                }
+            ).strip() or plan.standalone_query
             admission = self._uploaded.resolve_admission(
-                plan.standalone_query, allowed_collections
+                structured_query, allowed_collections
             )
             if admission is not None:
                 authoritative.append(
@@ -2117,6 +2299,8 @@ class IUGChatbot:
             else target_k
         )
         skip_general_retrieval = (
+            conversation_only
+            or
             not agent_plan.use_hybrid_retrieval
             or plan.requires_clarification
         )
@@ -2666,6 +2850,19 @@ class IUGChatbot:
             config.SEMANTIC_RAG_ENABLED
             and not semantic_planner.get("called")
             and (
+                plan.is_compound
+                or plan.is_ambiguous
+                or bool(plan.unresolved_clauses)
+                or any(
+                    resolution.source == "semantic"
+                    for resolution in plan.concept_resolutions
+                )
+                or any(
+                    claim.canonical_field == "general"
+                    for claim in plan.claims
+                )
+            )
+            and (
                 contract.missing_fields
                 or not contract.entity_supported
             )
@@ -2789,6 +2986,23 @@ class IUGChatbot:
                         authoritative_evidence=authoritative,
                         evidence_conflicts=deduplication.conflicts,
                     )
+        # Keep the complete, de-duplicated set for deterministic validation,
+        # but give the answer model a bounded claim-aware envelope.
+        validation_chunks = list(relevant_chunks)
+        if complete_list_requested or admission_table:
+            context_budget = config.LIST_CONTEXT_CHARS
+        elif plan.is_compound:
+            context_budget = config.COMPOUND_CONTEXT_CHARS
+        else:
+            context_budget = config.DIRECT_CONTEXT_CHARS
+        if config.MAX_CONTEXT_CHARS > 0:
+            context_budget = min(context_budget, config.MAX_CONTEXT_CHARS)
+        prompt_chunks = _pack_claim_context(
+            relevant_chunks,
+            authoritative,
+            contract.claim_coverage,
+            max_chars=context_budget,
+        )
         dynamic_instructions: list[str] = []
         if safety_directive:
             dynamic_instructions.extend([
@@ -2840,7 +3054,7 @@ class IUGChatbot:
             else PromptRoute.PRIVATE_STUDENT if private_context is not None
             else PromptRoute.UPLOADED_FILES
         )
-        context = "\n\n---\n\n".join(relevant_chunks)
+        context = "\n\n---\n\n".join(prompt_chunks)
         system = build_system_prompt(PromptContext(
             route=prompt_route,
             evidence=context,
@@ -2850,7 +3064,7 @@ class IUGChatbot:
             evidence_contract=contract.prompt_block(),
             dynamic_instructions=dynamic_instructions,
         ))
-        system += self._source_recency_note(relevant_chunks)
+        system += self._source_recency_note(prompt_chunks)
         if generic_engineering_fee:
             system += """
 
@@ -2951,7 +3165,7 @@ class IUGChatbot:
                        " لا تجب عن مرحلة أكاديمية أخرى إلا إن طلبها صراحة.\n")
         elif (
             not safety_directive
-            and relevant_chunks
+            and prompt_chunks
             and bool(set(plan.domains) & {"fees", "admissions", "programs"})
         ):
             system += ("\nلم يحدد السائل مرحلة أكاديمية — الافتراض أنه يسأل عن"
@@ -2991,7 +3205,10 @@ class IUGChatbot:
             "rerank_attempted": rerank_attempted,
             "rerank_status": rerank_status,
             "exact_role_focus_applied": role_focus_applied,
-            "context_chunk_count": len(relevant_chunks),
+            "context_chunk_count": len(prompt_chunks),
+            "context_chars_before_pack": sum(map(len, validation_chunks)),
+            "context_chars_after_pack": sum(map(len, prompt_chunks)),
+            "context_budget_chars": context_budget,
             "cache_hit": False,
             "answer_cache_bypassed": bool(config.LLM_ALWAYS_ANSWER),
             "llm_always_answer": True,
@@ -3017,7 +3234,7 @@ class IUGChatbot:
             "conversation_frame": frame.as_metadata(),
             "evidence_contract": contract.as_metadata(),
             "claim_coverage": contract.claim_coverage,
-            "deduplicated_evidence_count": len(relevant_chunks),
+            "deduplicated_evidence_count": len(validation_chunks),
             "deduplicated_fact_count": len(deduplication.items),
             "duplicate_evidence_removed": deduplication.duplicate_count,
             "evidence_conflicts": deduplication.conflicts,
@@ -3028,7 +3245,7 @@ class IUGChatbot:
             "coverage_retry_query": coverage_retry_query,
             "coverage_retry_added": coverage_retry_added,
             "candidate_metadata": self._uploaded.candidate_metadata_for_chunks(
-                relevant_chunks
+                prompt_chunks
             ),
             "source_metadata_extracted": source_metadata_extracted,
             "authoritative_evidence_count": len(authoritative),
@@ -3061,7 +3278,8 @@ class IUGChatbot:
         return {
             "kind": "llm",
             "system": system,
-            "chunks": relevant_chunks,
+            "chunks": prompt_chunks,
+            "validation_chunks": validation_chunks,
             "source": source,
             "cache_key": cache_key,
             "asked_level": asked_level,

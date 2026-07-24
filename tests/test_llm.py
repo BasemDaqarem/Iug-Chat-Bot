@@ -90,7 +90,7 @@ class TestChatCompletion(unittest.TestCase):
 
         with patch.object(config, "CHAT_API_KEY", "k"), \
              patch.object(llm.requests, "post", side_effect=responses), \
-             patch.object(llm.time, "sleep") as fake_sleep:
+             patch.object(llm, "_sleep") as fake_sleep:
             answer = llm.chat_completion("s", "u")
 
         self.assertEqual(answer, "تم")
@@ -101,19 +101,20 @@ class TestChatCompletion(unittest.TestCase):
 
         with patch.object(config, "CHAT_API_KEY", "k"), \
              patch.object(llm.requests, "post", side_effect=responses), \
-             patch.object(llm.time, "sleep"):
+             patch.object(llm, "_sleep"):
             with self.assertRaises(RuntimeError) as ctx:
                 llm.chat_completion("s", "u")
         self.assertIn("429", str(ctx.exception))
 
     def test_timeout_retries_then_raises(self):
         with patch.object(config, "CHAT_API_KEY", "k"), \
+             patch.object(config, "LLM_MAX_RETRIES", 3), \
              patch.object(llm.requests, "post", side_effect=requests.exceptions.Timeout()), \
-             patch.object(llm.time, "sleep") as fake_sleep:
+             patch.object(llm, "_sleep") as fake_sleep:
             with self.assertRaises(RuntimeError) as ctx:
                 llm.chat_completion("s", "u")
         self.assertIn("وقتاً طويلاً", str(ctx.exception))
-        self.assertEqual(fake_sleep.call_count, 3)  # retries between 4 attempts
+        self.assertEqual(fake_sleep.call_count, 2)  # retries between 3 attempts
 
     def test_connection_error_fails_fast(self):
         with patch.object(config, "CHAT_API_KEY", "k"), \
@@ -188,7 +189,7 @@ class TestFallbackProvider(unittest.TestCase):
              patch.object(config, "CHAT_FALLBACK_KEY", "fk"), \
              patch.object(config, "CHAT_FALLBACK_MODEL", "fallback-model"), \
              patch.object(llm.requests, "post", side_effect=fake_post), \
-             patch.object(llm.time, "sleep"):
+             patch.object(llm, "_sleep"):
             answer = llm.chat_completion("s", "u")
 
         self.assertEqual(answer, "جواب الاحتياطي")
@@ -200,6 +201,6 @@ class TestFallbackProvider(unittest.TestCase):
              patch.object(config, "CHAT_FALLBACK_URL", ""), \
              patch.object(llm.requests, "post",
                           return_value=FakeResponse(402, body='{"error":{"message":"x"}}')), \
-             patch.object(llm.time, "sleep"):
+             patch.object(llm, "_sleep"):
             with self.assertRaises(RuntimeError):
                 llm.chat_completion("s", "u")
