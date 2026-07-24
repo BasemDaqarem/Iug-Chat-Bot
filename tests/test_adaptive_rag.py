@@ -1016,3 +1016,23 @@ def test_twenty_question_client_reset_clears_history_and_reloads():
     assert 'method: "DELETE"' in script
     assert "guestHistory.length = 0" in script
     assert "window.location.reload()" in script
+
+
+def test_verifier_evidence_ordering_puts_claim_entity_first():
+    """C2: دليل كيان الادعاء يتقدم قبل قص ميزانية المدقق."""
+    from app.semantic_rag import order_evidence_for_claims
+    evidence = [
+        "سجل عام عن التقويم الأكاديمي.",
+        "رسوم بطاقة الطالب 5 دنانير.",
+        "برنامج الهندسة المدنية رسوم الساعة 28 ديناراً.",
+    ]
+    coverage = {"claim_1": {"entity": "الهندسة المدنية"}}
+    ordered = order_evidence_for_claims(evidence, coverage)
+    assert "الهندسة المدنية" in ordered[0]
+    assert ordered[-1] != ordered[0]
+
+
+def test_verifier_evidence_ordering_no_entities_keeps_order():
+    from app.semantic_rag import order_evidence_for_claims
+    evidence = ["أ", "ب"]
+    assert order_evidence_for_claims(evidence, {}) == evidence
