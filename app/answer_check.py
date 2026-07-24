@@ -328,6 +328,9 @@ def contradicted_requested_count(
 _ABSENCE_MARKS = (
     "لا يوجد", "لا توجد", "غير موجود", "غير موجوده", "غير متوفر",
     "غير متوفره", "لا تتوفر", "لم اجد",
+    # «غير وارد في الأدلة» — صيغة الإنكار الأكثر وروداً حياً وكانت غائبة
+    # عن القائمة فتعطّل حارسا الغياب معاً.
+    "غير وارد", "غير وارده",
 )
 
 
@@ -346,6 +349,35 @@ def false_absence_claim(
     norm_sources = normalize_arabic("\n".join(sources))
     # An explicit negative statement in the evidence may itself be the fact.
     return not any(mark in norm_sources for mark in _ABSENCE_MARKS)
+
+
+def digest_contradicted_absence(
+    question: str, answer: str, sources: Iterable[str]
+) -> bool:
+    """جواب «المفتاح غير وارد» بينما كتلة المستخلص المحقونة تحمل سطر كليةٍ
+    مذكورة في السؤال — عمى قراءة لا غيابَ دليل (ثبت حياً: «كم مفتاح التنسيق
+    لتخصص الهندسة» رُدّ بغير وارد وسطر «كلية الهندسة | … | الحد الأدنى: 80%»
+    أمام الموديل). لا يعتمد على حكم كفاية الأدلة لأن فشل ربط الكيان نفسه
+    هو ما يعطّل ذلك الحكم."""
+    norm_answer = normalize_arabic(answer)
+    if not any(mark in norm_answer for mark in _ABSENCE_MARKS):
+        return False
+    digest_lines = [
+        line
+        for source in sources
+        if "مفاتيح القبول" in source or "مفتاح القبول المرتبط" in source
+        for line in source.splitlines()
+        if "|" in line and "الحد الادني" in normalize_arabic(line)
+    ]
+    if not digest_lines:
+        return False
+    norm_question = normalize_arabic(question)
+    for line in digest_lines:
+        faculty_part = normalize_arabic(line).split("|", 1)[0]
+        for token in faculty_part.replace("كليه", " ").split():
+            if len(token) >= 4 and token in norm_question:
+                return True
+    return False
 
 
 def violated_exclusions(answer: str, excluded: Iterable[str]) -> List[str]:
@@ -1178,6 +1210,28 @@ def question_echo_answer(question: str, answer: str) -> bool:
     return interrogative and overlap >= 0.6 and len(novel) < 3
 
 
+_INTERNAL_META_MARKS = (
+    "المقاطع المسترجع",      # «المقاطع المسترجعة» — مفردة داخلية لا يراها المستخدم
+    "المقاطع المعطاه",
+    "يجب التصريح بعدم",
+    "عدم تخمين رابط",
+    "حسب التعليمات اعلاه",
+    "وفق البرومت",
+    "يجب الامتناع",
+    "الامتناع عن تخمين",
+    "يجب عدم التخمين",
+)
+
+
+def internal_meta_echo(answer: str) -> bool:
+    """الموديل أحياناً يردّد تعليمة تصحيحية داخلية كأنها الجواب — ثبت حياً:
+    «المعلومة أو المسار الدقيق المطلوب غير وارد بوضوح في المقاطع المسترجعة؛
+    يجب التصريح بعدم القدرة على تأكيده…» وصلت زائراً حرفياً. مفردات البرومت
+    الداخلية لا مكان لها في جواب مستخدم."""
+    norm = normalize_arabic(answer)
+    return any(mark in norm for mark in _INTERNAL_META_MARKS)
+
+
 def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
              asked_level: str | None, question: str = "",
              entity_terms: Iterable[str] = (),
@@ -1195,6 +1249,18 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
     # أو تاريخاً جامعياً جديداً. أزل نسخة السؤال من فحوص الحقائق الدقيقة.
     evidence = [source for source in source_list if not question or source != question]
     found: List[str] = []
+    if digest_contradicted_absence(question, answer, source_list):
+        found.append(
+            "ادّعيتَ أن المفتاح غير وارد بينما كتلة مفاتيح القبول أعلاه تحوي "
+            "سطر الكلية المسؤول عنها — اقرأ سطرها وأجب بالحد الأدنى المذكور "
+            "فيه مباشرة (مفتاح التنسيق ومفتاح القبول والحد الأدنى اسم واحد)."
+        )
+    if internal_meta_echo(answer):
+        found.append(
+            "جوابك ردّد تعليمات داخلية (مثل «المقاطع المسترجعة» أو «يجب "
+            "التصريح») — خاطِب المستخدم مباشرة بلغته: أجب من الأدلة إن وُجدت، "
+            "وإلا فقل بأسلوب طبيعي إن المعلومة غير متوفرة لديك."
+        )
     percentage_sources = list(source_list)
     if question and question not in percentage_sources:
         percentage_sources.append(question)
