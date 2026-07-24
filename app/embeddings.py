@@ -7,6 +7,7 @@ cosine similarity against a normalized query reduces to a dot product.
 
 import hashlib
 import time
+from contextvars import ContextVar
 from typing import List
 
 import numpy as np
@@ -19,6 +20,9 @@ from app.http_util import error_detail, provider_label, status_hint
 from app.log import get_logger
 
 log = get_logger("embeddings")
+# Test and retry hook scoped to this module; patching ``time.sleep`` mutates
+# the shared stdlib module and makes concurrent tests count unrelated sleeps.
+_sleep = time.sleep
 
 
 def _provider() -> str:
@@ -28,6 +32,9 @@ def _provider() -> str:
 # embedding model, and the value is a vector (never an answer or a record), so
 # this is safe to reuse across users. Keyed by a hash so raw text is not stored.
 _query_cache = TTLCache("query_embeddings", config.CACHE_EMBED_MAXSIZE, config.CACHE_EMBED_TTL)
+_timeout_override: ContextVar[float | None] = ContextVar(
+    "embedding_timeout_override", default=None
+)
 
 
 def query_cache_stats() -> dict:
@@ -38,7 +45,11 @@ def reset_query_cache() -> None:
     _query_cache.clear()
 
 
-def embed_texts(texts: List[str]) -> np.ndarray:
+def embed_texts(
+    texts: List[str],
+    *,
+    timeout: float | None = None,
+) -> np.ndarray:
     provider = _provider()
     if not config.EMBED_API_KEY:
         raise ConfigurationError("❌ EMBED_API_KEY غير موجود في ملف .env — أضف مفتاح خدمة التضمين (embeddings).")
@@ -51,7 +62,19 @@ def embed_texts(texts: List[str]) -> np.ndarray:
     }
     data = {"model": config.EMBED_MODEL, "input": texts}
     try:
-        resp = requests.post(config.EMBED_API_URL, headers=headers, json=data, timeout=120)
+        resp = requests.post(
+            config.EMBED_API_URL,
+            headers=headers,
+            json=data,
+            timeout=(
+                config.EMBED_INDEX_TIMEOUT_SECONDS
+                if timeout is None and _timeout_override.get() is None
+                else (
+                    _timeout_override.get()
+                    if timeout is None else timeout
+                )
+            ),
+        )
     except requests.exceptions.ConnectionError:
         raise UpstreamServiceError(
             f"❌ تعذّر الاتصال بـ {provider} — تحقّق من الإنترنت ومن EMBED_API_URL في .env."
@@ -110,7 +133,7 @@ def build_index(chunks: List[str]) -> np.ndarray:
                     window_tokens, wait, i // batch_size + 1,
                     (len(chunks) + batch_size - 1) // batch_size,
                 )
-                time.sleep(wait)
+            _sleep(wait)
             window_start = time.monotonic()
             window_tokens = 0
         window_tokens += estimated
@@ -125,7 +148,7 @@ def build_index(chunks: List[str]) -> np.ndarray:
                         "⚠️ حدّ معدل التضمين (429) — انتظار 65 ثانية ثم إعادة "
                         "الدفعة (محاولة %d/3).", attempt + 2,
                     )
-                    time.sleep(65)
+                    _sleep(65)
                     window_start = time.monotonic()
                     window_tokens = estimated
                 else:
@@ -140,17 +163,71 @@ def embed_query(question: str) -> np.ndarray:
     """Embed a single query and L2-normalize it into a column vector.
     Result is cached per (model, question) so repeated questions skip the
     Jina API call entirely."""
-    key = None
-    if config.CACHE_ENABLED:
-        key = hashlib.sha256(f"{config.EMBED_MODEL}\x00{question}".encode("utf-8")).hexdigest()
-        cached = _query_cache.get(key)
+    return embed_queries([question])[0]
+
+
+def _query_cache_key(question: str) -> str:
+    return hashlib.sha256(
+        f"{config.EMBED_MODEL}\x00{question}".encode("utf-8")
+    ).hexdigest()
+
+
+def embed_queries(questions: List[str]) -> List[np.ndarray]:
+    """Embed distinct query variants in one provider request.
+
+    Claim-aware retrieval used to call the remote embedding endpoint once per
+    claim and once again for a retry.  This preserves the public column-vector
+    contract while batching cache misses into a single network round trip.
+    """
+    if not questions:
+        return []
+    unique = list(dict.fromkeys(str(value) for value in questions))
+    resolved: dict[str, np.ndarray] = {}
+    missing: List[str] = []
+    for question in unique:
+        cached = (
+            _query_cache.get(_query_cache_key(question))
+            if config.CACHE_ENABLED else None
+        )
         if cached is not None:
-            return cached
+            resolved[question] = cached
+        else:
+            missing.append(question)
 
-    q_arr = embed_texts([question])
-    norm = np.linalg.norm(q_arr)
-    vec = (q_arr / norm if norm != 0 else q_arr).T
+    if missing:
+        started = time.perf_counter()
+        timeout_token = _timeout_override.set(config.EMBED_QUERY_TIMEOUT_SECONDS)
+        try:
+            # Keep the historical one-argument call contract so tests and
+            # deployments that wrap ``embed_texts`` remain compatible.
+            matrix = embed_texts(missing)
+        finally:
+            _timeout_override.reset(timeout_token)
+        latency_ms = round((time.perf_counter() - started) * 1000)
+        try:
+            # Lazy import avoids making the embedding client depend on the
+            # retrieval module during initialization.
+            from app.retrieval import record_trace
+            record_trace({
+                "scope": "query_embeddings",
+                "query_count": len(questions),
+                "distinct_count": len(unique),
+                "cache_miss_count": len(missing),
+                "provider_call_count": 1,
+                "latency_ms": latency_ms,
+            })
+        except Exception:
+            pass
+        if len(matrix) != len(missing):
+            raise UpstreamServiceError(
+                "❌ خدمة التضمين أعادت عدداً غير مطابق من المتجهات."
+            )
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        normalized = matrix / np.where(norms == 0, 1, norms)
+        for question, row in zip(missing, normalized):
+            vector = row.reshape(-1, 1)
+            resolved[question] = vector
+            if config.CACHE_ENABLED:
+                _query_cache.set(_query_cache_key(question), vector)
 
-    if key is not None:
-        _query_cache.set(key, vec)
-    return vec
+    return [resolved[str(question)] for question in questions]

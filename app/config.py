@@ -17,6 +17,13 @@ CHAT_API_URL = os.getenv("CHAT_API_URL", "")
 # OpenRouter وحده: ترتيب مزوّدي النموذج نفسه حسب throughput يقلل زمن القوائم
 # الطويلة من دون تغيير model slug أو السماح بموديل آخر.
 CHAT_PROVIDER_SORT = os.getenv("CHAT_PROVIDER_SORT", "")
+LLM_REQUEST_TIMEOUT_SECONDS = float(
+    os.getenv("LLM_REQUEST_TIMEOUT_SECONDS", "35")
+)
+LLM_MAX_RETRIES = max(1, int(os.getenv("LLM_MAX_RETRIES", "3")))
+LLM_MAX_RETRY_WAIT_SECONDS = float(
+    os.getenv("LLM_MAX_RETRY_WAIT_SECONDS", "8")
+)
 
 # مزوّد محادثة احتياطي (اختياري): يُستخدم تلقائياً حين يفشل الأساسي بخطأ
 # مزوّد (402 تجاوز الحد / 429 / 5xx). في اختبار 440 يجب أن يبقى نموذج
@@ -29,6 +36,12 @@ CHAT_FALLBACK_MODEL = os.getenv("CHAT_FALLBACK_MODEL", "")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "jina-embeddings-v3")
 EMBED_API_KEY = os.getenv("EMBED_API_KEY", "")
 EMBED_API_URL = os.getenv("EMBED_API_URL", "")
+EMBED_QUERY_TIMEOUT_SECONDS = float(
+    os.getenv("EMBED_QUERY_TIMEOUT_SECONDS", "30")
+)
+EMBED_INDEX_TIMEOUT_SECONDS = float(
+    os.getenv("EMBED_INDEX_TIMEOUT_SECONDS", "120")
+)
 
 # ── Caching (in-process TTL + LRU) ────────────────────────────────────────
 # Only the query-embedding cache is used: question hash → its deterministic
@@ -133,6 +146,11 @@ ADMISSION_TABLE_MAX_CHUNKS = int(os.getenv("ADMISSION_TABLE_MAX_CHUNKS", "150"))
 # كانت 0 (معطلة) — سياق إجابة وصل حياً إلى 44 ألف حرف بينما ميزانية المدقق
 # 14 ألفاً، ففاض على الموديل وقُصّ على المدقق (تدقيق 2026-07-24، C2).
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "28000"))
+# حدود أدق حسب شكل السؤال. يبقى MAX_CONTEXT_CHARS سقف GitHub العام،
+# وهذه الحدود تقلل الكلفة للأسئلة المباشرة من دون خفض سقف القوائم الكبيرة.
+DIRECT_CONTEXT_CHARS = int(os.getenv("DIRECT_CONTEXT_CHARS", "6000"))
+COMPOUND_CONTEXT_CHARS = int(os.getenv("COMPOUND_CONTEXT_CHARS", "12000"))
+LIST_CONTEXT_CHARS = int(os.getenv("LIST_CONTEXT_CHARS", "18000"))
 
 # ── Reranker (خطة التحسين م2 — خلف فلاغ حتى يثبت القياس جدواه) ────────────
 # القوائم والأسئلة المركبة تحتاج تغطية أوسع بلا reranker؛ أما البحث الدقيق

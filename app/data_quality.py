@@ -254,8 +254,30 @@ def extract_document_facts(
     *,
     source: str,
     doc_index: int,
+    metadata: Mapping[str, Any] | None = None,
 ) -> list[EvidenceItem]:
     entity, scope, verified_at = _identity_and_scope(doc)
+    metadata = metadata or {}
+    # v2 projection deliberately keeps answer evidence compact, so parsing the
+    # rendered lines alone can turn many unrelated records into one ``global``
+    # entity.  Prefer the canonical metadata carried beside the chunk.  The
+    # canonical id is the stable namespace for successive versions; a human
+    # program/faculty name remains useful for claim binding and diagnostics.
+    metadata_entity = " | ".join(dict.fromkeys(
+        normalize_fact_value(metadata.get(key))
+        for key in ("program", "faculty")
+        if metadata.get(key) not in (None, "", [], {})
+    ))
+    canonical_id = str(metadata.get("canonical_id") or "").strip()
+    if metadata_entity:
+        entity = metadata_entity
+    elif entity == "global" and canonical_id:
+        entity = f"canonical:{canonical_id}"
+    for key in ("degree_level", "campus", "student_status"):
+        value = metadata.get(key)
+        if value not in (None, "", [], {}):
+            scope.setdefault(key, normalize_fact_value(value))
+    verified_at = str(metadata.get("verified_at") or verified_at or "").strip() or None
     result = []
     flat_values = list(_flatten(doc))
     scope_json = json.dumps(scope, ensure_ascii=False, sort_keys=True)
@@ -377,6 +399,7 @@ def evidence_items_from_chunks(
                     doc_index=(
                         int(doc_index) if isinstance(doc_index, int) else index
                     ),
+                    metadata=item_meta,
                 )
             for fact in section_facts:
                 fact.chunk_id = item_meta.get("chunk_id") or _stable_hash(section)
