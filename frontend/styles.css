@@ -313,13 +313,7 @@ textarea:focus-visible,
   letter-spacing: .05em;
 }
 
-.brand__eyebrow::before {
-  content: "";
-  width: 22px;
-  height: 2px;
-  background: var(--brand-mint-source);
-  border-radius: 999px;
-}
+
 
 .brand__title {
   max-width: 420px;
