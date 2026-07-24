@@ -729,3 +729,31 @@ def with_history_context(question: str, history: list) -> str:
     if not parts:
         return question
     return " — ".join(parts + [question])
+
+
+# ─── تنظيف كيانات القبول من كلمات النية ─────────────────────────────────────
+
+_ENTITY_INTENT_TAILS = frozenset({
+    "قبول", "القبول", "قبولها", "قبوله", "قبولهم", "قبولك",
+    "معدل", "المعدل", "معدلها", "معدله", "معدلي",
+    "نسبه", "النسبه", "نسبتها", "نسبته",
+    "مفتاح", "المفتاح", "تنسيق", "التنسيق",
+    "سعر", "السعر", "رسوم", "الرسوم", "ساعه", "الساعه",
+})
+
+
+def strip_admission_intent_tail(entity: str) -> str:
+    """يزيل كلمات النية الملتصقة بكيان المخطط («الهندسه قبولها» → «الهندسه»).
+
+    المخطط يدمج أحياناً ضمير/كلمة نية القبول أو الرسوم في الكيان نفسه،
+    وفلتر المطابقة الكلي (_matches_specific_entity يشترط كل الكلمات)
+    يجعل الكلمة الدخيلة تصفّر كل الأدلة — فيجيب الموديل «غير وارد»
+    عن رسوم موجودة فعلاً (ثبت حياً بسؤال «كم سعر ساعة الهندسة ومعدل قبولها»).
+    """
+    tokens = []
+    for token in normalize_arabic(str(entity or "")).split():
+        bare = token[1:] if token.startswith("و") and len(token) > 3 else token
+        if bare in _ENTITY_INTENT_TAILS:
+            continue
+        tokens.append(token)
+    return " ".join(tokens)
