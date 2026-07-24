@@ -514,3 +514,20 @@ class TestDigestWithoutArabicFileNames(ChatV2Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestV2CandidateMetadata(KbV2StoreBase):
+    """C5 جزئياً: مرشحو v2 كانت ميتاداتاهم فارغة فسقط ربط الكيان للنص."""
+
+    def test_v2_chunks_carry_canonical_identity(self):
+        self.store.upload_json("academic_programs", [_record()])
+        chunk = self.store.chunks_of("academic_programs")[0]
+        meta = self.store.candidate_metadata_for_chunks([chunk])[0]
+        self.assertEqual(meta["canonical_id"], "academic_program_test01")
+        self.assertEqual(meta["source"], "academic_programs")
+        self.assertEqual(meta["degree_level"], "bachelor")
+        self.assertEqual(meta["faculty"], "الهندسة")
+
+    def test_unknown_chunk_still_returns_empty_shape(self):
+        meta = self.store.candidate_metadata_for_chunks(["نص غريب"])[0]
+        self.assertIsNone(meta["chunk_id"])
