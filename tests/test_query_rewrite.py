@@ -487,3 +487,18 @@ def test_strip_admission_tail_pure_intent_becomes_empty():
 
 def test_strip_admission_tail_keeps_clean_entity():
     assert qr.strip_admission_intent_tail("التمريض") == "التمريض"
+
+
+def test_cutoff_word_alone_with_major_triggers_admission_intent():
+    """«كم مفتاح التنسيق لتخصص الهندسة» — بلا «معدل» وبلا فعل قبول (ثبت حياً)."""
+    assert qr.has_admission_intent("كم مفتاح التنسيق لتخصص الهندسة")
+    assert qr.has_admission_intent("كم متفاح القبول لتخصص it")
+
+
+def test_it_alias_resolves_to_information_technology():
+    assert qr.strip_admission_intent_tail("it قبولها") == "تكنولوجيا المعلومات"
+
+
+def test_tanseeq_gets_canonical_admission_terms():
+    out = qr.add_canonical_terms("كم مفتاح التنسيق لتخصص الهندسة")
+    assert "معدل القبول" in out or "مفتاح القبول" in out
