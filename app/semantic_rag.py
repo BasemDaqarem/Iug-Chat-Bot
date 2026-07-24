@@ -10,6 +10,8 @@ import json
 import re
 from typing import Any, Callable
 
+from app.text_norm import normalize_arabic
+
 
 Completion = Callable[..., str]
 
@@ -204,6 +206,32 @@ def should_run_semantic_verifier(
     )
 
 
+def order_evidence_for_claims(
+    evidence: list[str], claim_coverage: dict[str, Any]
+) -> list[str]:
+    """يقدّم أدلة كيانات الادعاءات قبل قص ميزانية المدقق.
+
+    القص الأعمى `[:max_evidence_chars]` كان يُسقط دليل الكيان المطلوب إن وقع
+    بعد موضع القص، فيرفض المدقق جواباً صحيحاً رآه نموذج الإجابة (تدقيق
+    2026-07-24، C2). الترتيب مستقر: أدلة مطابقة لكيانات الادعاءات أولاً،
+    والبقية بترتيبها الأصلي.
+    """
+    entities = []
+    for value in (claim_coverage or {}).values():
+        entity = str((value or {}).get("entity") or "").strip()
+        if entity:
+            for token in normalize_arabic(entity).split():
+                if len(token) >= 3 and token not in entities:
+                    entities.append(token)
+    if not entities:
+        return list(evidence)
+    matched, rest = [], []
+    for piece in evidence:
+        norm_piece = normalize_arabic(piece)
+        (matched if any(t in norm_piece for t in entities) else rest).append(piece)
+    return matched + rest
+
+
 def run_semantic_verifier(
     *,
     question: str,
@@ -237,7 +265,9 @@ def run_semantic_verifier(
 اختر accept فقط إذا كانت كل أجزاء السؤال مغطاة ولا يوجد ادعاء غير مسند.
 لا تُنشئ معرف claim_N غير موجود في claim_coverage.
 """
-    evidence_text = "\n\n---\n\n".join(evidence)
+    evidence_text = "\n\n---\n\n".join(
+        order_evidence_for_claims(evidence, claim_coverage)
+    )
     evidence_text = evidence_text[:max_evidence_chars]
     payload = {
         "question": question,

@@ -484,15 +484,46 @@ class UploadedFilesStore:
                 for records in self._chunk_records.values()
                 for record in records
             }
+            # مسار v2 لا يملك ChunkRecord — هويته القانونية في _v2_meta.
+            # بدونها كانت ميتاداتا مرشحي v2 تصل الطبقات العليا فارغةً كلياً
+            # فيسقط ربط الكيان إلى مطابقة نصية (تدقيق 2026-07-24، C5).
+            v2_lookup = {}
+            for name, metas in self._v2_meta.items():
+                for chunk_text, meta in zip(self._chunks.get(name, []), metas):
+                    v2_lookup[chunk_text] = (name, meta)
         result = []
         for chunk in chunks:
             record = lookup.get(chunk)
+            if record is not None:
+                result.append({
+                    "chunk_id": record.chunk_id,
+                    "parent_id": record.parent_id,
+                    "source": record.source,
+                    "doc_index": record.doc_index,
+                    "kind": record.kind,
+                })
+                continue
+            v2_hit = v2_lookup.get(chunk)
+            if v2_hit is not None:
+                name, meta = v2_hit
+                result.append({
+                    "chunk_id": f"{meta.get('canonical_id')}#chunk0",
+                    "parent_id": meta.get("canonical_id"),
+                    "source": name,
+                    "doc_index": None,
+                    "kind": meta.get("record_type"),
+                    "canonical_id": meta.get("canonical_id"),
+                    "record_type": meta.get("record_type"),
+                    "domain": meta.get("domain"),
+                    "faculty": meta.get("faculty"),
+                    "program": meta.get("program"),
+                    "degree_level": meta.get("degree_level"),
+                    "verified_at": meta.get("verified_at"),
+                })
+                continue
             result.append({
-                "chunk_id": record.chunk_id if record else None,
-                "parent_id": record.parent_id if record else None,
-                "source": record.source if record else None,
-                "doc_index": record.doc_index if record else None,
-                "kind": record.kind if record else None,
+                "chunk_id": None, "parent_id": None, "source": None,
+                "doc_index": None, "kind": None,
             })
         return result
 
