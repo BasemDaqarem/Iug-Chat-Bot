@@ -469,3 +469,21 @@ class TestRetrievalCostRouting:
         assert applied
         assert len(selected) == 3
         assert all("degree_or_request: عميد كلية" in chunk for chunk in selected)
+
+
+def test_strip_admission_tail_removes_attached_pronoun():
+    """كيان المخطط الملوث بكلمة نية («الهندسه قبولها») صفّر أدلة الرسوم حياً."""
+    assert qr.strip_admission_intent_tail("الهندسه قبولها") == "الهندسه"
+
+
+def test_strip_admission_tail_removes_fee_words():
+    assert qr.strip_admission_intent_tail("سعر ساعه الطب") == "الطب"
+
+
+def test_strip_admission_tail_pure_intent_becomes_empty():
+    # كيان كله كلمات نية → فارغ → يسقط الاستهداف ويبقى الدليل كاملاً
+    assert qr.strip_admission_intent_tail("معدل القبول") == ""
+
+
+def test_strip_admission_tail_keeps_clean_entity():
+    assert qr.strip_admission_intent_tail("التمريض") == "التمريض"
