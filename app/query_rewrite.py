@@ -106,6 +106,14 @@ _CANONICAL_TERMS = {
     "عميد كلية عمداء الكليات": {
         "عمداء", "عمداءهم", "العمداء", "عميد", "العميد",
     },
+    # «مفتاح التنسيق» هي التسمية الوزارية الدارجة لمعدل القبول — السجلات
+    # تقول «الحد الأدنى/معدل القبول» فلا تطابق معجمياً؛ والخطأ الإملائي
+    # «متفاح» شائع على الجوال (ثبت حياً في اختبار الضغط 2026-07-24).
+    "مفتاح القبول الحد الادنى لمعدل القبول": {
+        "التنسيق", "تنسيق", "متفاح", "المتفاح",
+    },
+    # الطلبة يسمّونها IT — السجلات تقول «تكنولوجيا المعلومات».
+    "تكنولوجيا المعلومات": {"it", "اي تي", "آي تي"},
 }
 
 # نية القبول قد تأتي بلا فعل «يقبلني»: «التخصصات المتاحة لمعدلي 85» —
@@ -151,7 +159,14 @@ def has_admission_intent(query: str) -> bool:
         any(branch in norm for branch in _BRANCH_MARKS)
         and any(mark in norm for mark in _MAJOR_MARKS + ("متاح", "يقبل"))
     )
-    return grade_admission or branch_admission
+    # «كم مفتاح التنسيق لتخصص الهندسة؟» — لا «معدل» ولا فعل قبول، لكن
+    # (مفتاح/تنسيق + تخصص أو اسم كلية) نية مفاتيح قبول صريحة (ثبت حياً:
+    # كانت تُجاب «غير وارد» رغم وجود المفتاح في الجدول).
+    cutoff_admission = (
+        any(mark in norm for mark in ("مفتاح", "متفاح", "تنسيق"))
+        and any(m in norm for m in _MAJOR_MARKS + _FACULTY_MARKS)
+    )
+    return grade_admission or branch_admission or cutoff_admission
 
 
 def inherits_admission_intent(raw_question: str, base: str, expanded: str) -> bool:
@@ -737,7 +752,7 @@ _ENTITY_INTENT_TAILS = frozenset({
     "قبول", "القبول", "قبولها", "قبوله", "قبولهم", "قبولك",
     "معدل", "المعدل", "معدلها", "معدله", "معدلي",
     "نسبه", "النسبه", "نسبتها", "نسبته",
-    "مفتاح", "المفتاح", "تنسيق", "التنسيق",
+    "مفتاح", "المفتاح", "متفاح", "المتفاح", "تنسيق", "التنسيق",
     "سعر", "السعر", "رسوم", "الرسوم", "ساعه", "الساعه",
 })
 
@@ -751,9 +766,17 @@ def strip_admission_intent_tail(entity: str) -> str:
     عن رسوم موجودة فعلاً (ثبت حياً بسؤال «كم سعر ساعة الهندسة ومعدل قبولها»).
     """
     tokens = []
-    for token in normalize_arabic(str(entity or "")).split():
+    for token in normalize_arabic(str(entity or "")).lower().split():
         bare = token[1:] if token.startswith("و") and len(token) > 3 else token
         if bare in _ENTITY_INTENT_TAILS:
             continue
-        tokens.append(token)
+        tokens.append(_ENTITY_ALIASES.get(bare, token))
     return " ".join(tokens)
+
+
+# كنى الكيانات الدارجة → التسمية المؤسسية في السجلات (مطابقة الأدلة كلية
+# الكلمات، فالكنية غير المحلولة تصفّر الأدلة كما فعلت «it»).
+_ENTITY_ALIASES = {
+    "it": "تكنولوجيا المعلومات",
+    "تقنيه المعلومات": "تكنولوجيا المعلومات",
+}

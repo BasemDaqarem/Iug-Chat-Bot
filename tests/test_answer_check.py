@@ -692,3 +692,43 @@ class TestQuestionEchoAnswer(unittest.TestCase):
         )
         self.assertTrue(issues)
         self.assertIn("إعادة صياغة", issues[0])
+
+
+class TestInternalMetaEcho(unittest.TestCase):
+    """ترديد التعليمات الداخلية كجواب — ثبت حياً مع «انا طلاب توجيهي 2007»."""
+
+    def test_echoed_instruction_is_flagged(self):
+        leaked = ("المعلومة أو المسار الدقيق المطلوب غير وارد بوضوح في "
+                  "المقاطع المسترجعة؛ يجب التصريح بعدم القدرة على تأكيده.")
+        self.assertTrue(answer_check.internal_meta_echo(leaked))
+        issues = answer_check.problems(
+            leaked, sources=["دليل"], excluded=[], asked_level=None)
+        self.assertTrue(any("تعليمات داخلية" in i for i in issues))
+
+    def test_normal_answer_not_flagged(self):
+        self.assertFalse(answer_check.internal_meta_echo(
+            "رسوم الساعة 28 ديناراً أردنياً لبرامج الهندسة."))
+
+
+class TestDigestContradictedAbsence(unittest.TestCase):
+    DIGEST = ("جدول مفاتيح القبول (مستخلص آلياً من ملفات الجامعة):\n"
+              "[المصدر: academic_programs]\n"
+              "كلية الهندسة | البرامج: الهندسة المدنية | الفروع: علمي | الحد الأدنى: 80%")
+
+    def test_absence_over_present_faculty_flagged(self):
+        self.assertTrue(answer_check.digest_contradicted_absence(
+            "كم مفتاح التنسيق لتخصص الهندسة",
+            "مفتاح التنسيق لتخصص الهندسة غير وارد في الأدلة.",
+            [self.DIGEST]))
+
+    def test_absence_for_missing_faculty_not_flagged(self):
+        self.assertFalse(answer_check.digest_contradicted_absence(
+            "كم مفتاح قبول الصيدلة",
+            "مفتاح قبول الصيدلة غير وارد في الأدلة.",
+            [self.DIGEST]))
+
+    def test_real_answer_not_flagged(self):
+        self.assertFalse(answer_check.digest_contradicted_absence(
+            "كم مفتاح التنسيق لتخصص الهندسة",
+            "الحد الأدنى 80% للفرع العلمي.",
+            [self.DIGEST]))
