@@ -747,60 +747,102 @@ textarea:focus-visible,
   opacity: 1;
 }
 
-.guest-entry {
-  width: 100%;
-  min-height: 56px;
-  display: grid;
-  grid-template-columns: auto 1fr;
-  align-items: center;
-  column-gap: 11px;
-  margin-block-start: 14px;
-  padding: 11px 14px;
-  color: var(--brand-green-active);
-  background: #fff;
-  border: 1.5px solid var(--border-strong);
-  border-radius: var(--radius-md);
-  cursor: pointer;
-  text-align: start;
-  font-size: 13px;
-  font-weight: 850;
-  transition: border-color .2s ease, background .2s ease, transform .2s ease;
+/* ---------- Guest-only access card ---------- */
+.guest-card {
+  padding: clamp(22px, 3vw, 28px);
+  background: linear-gradient(180deg, var(--brand-mint-soft), var(--surface) 65%);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-lg);
 }
 
-.guest-entry:hover {
-  background: var(--brand-mint-soft);
-  border-color: var(--brand-green);
-  transform: translateY(-1px);
-}
-
-.guest-entry__icon {
-  width: 34px;
-  height: 34px;
-  grid-row: 1 / 3;
+.guest-card__icon {
+  width: 46px;
+  height: 46px;
   display: grid;
   place-items: center;
-  color: var(--brand-blue);
-  background: var(--brand-blue-soft);
-  border-radius: 10px;
+  margin-block-end: 16px;
+  background: var(--brand-green);
+  border-radius: var(--radius-sm);
 }
 
-.guest-entry small {
-  color: var(--text-muted);
-  font-size: 10.5px;
-  font-weight: 600;
+.guest-card__icon svg {
+  width: 22px;
+  height: 22px;
+  fill: #fff;
 }
 
-.foot {
-  margin-block-start: 18px;
-  color: var(--text-muted);
-  font-size: 12.5px;
-  text-align: center;
-}
-
-.foot a {
-  color: var(--brand-green);
+.guest-card__title {
+  margin-block-end: 8px;
+  color: var(--text);
+  font-size: 18px;
   font-weight: 900;
-  text-underline-offset: 3px;
+}
+
+.guest-card__desc {
+  margin-block-end: 20px;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.85;
+}
+
+.guest-card__list {
+  display: grid;
+  gap: 10px;
+  margin-block-end: 22px;
+  list-style: none;
+}
+
+.guest-card__list li {
+  position: relative;
+  padding-inline-start: 30px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.guest-card__list li::before {
+  content: "✓";
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  background: var(--brand-green);
+  border-radius: 50%;
+  font-size: 10px;
+  font-weight: 900;
+}
+
+.guest-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-block-start: 18px;
+  padding: 13px 15px;
+  background: var(--brand-blue-soft);
+  border-radius: var(--radius-sm);
+}
+
+.guest-note svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  margin-block-start: 2px;
+  fill: none;
+  stroke: var(--brand-blue);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.guest-note span {
+  color: var(--brand-blue);
+  font-size: 12px;
+  line-height: 1.8;
+  font-weight: 650;
 }
 
 .reveal {

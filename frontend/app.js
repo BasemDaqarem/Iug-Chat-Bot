@@ -1,9 +1,43 @@
 /* ============================================================
    بوابة الطالب — auth flow interactions
-   Vanilla JS, no dependencies. Small focused helpers.
+   Vanilla JS, no dependencies.
+   حالياً: الدخول للزائر فقط. منطق تسجيل الدخول/الحساب
+   موجود تحت بكومنت جاهز لإعادة التفعيل لاحقاً.
    ============================================================ */
 (() => {
   "use strict";
+
+  // ---------- Guest entry (active) ----------
+  const guestBtn = document.getElementById("guestEntry");
+  if (guestBtn) {
+    guestBtn.addEventListener("click", () => {
+      guestBtn.classList.add("is-loading");
+      guestBtn.disabled = true;
+
+      try {
+        sessionStorage.setItem("iug_auth", JSON.stringify({
+          user_id: "guest",
+          student_id: "guest",
+          name: "زائر",
+          role: "guest",
+          token: "",
+        }));
+      } catch (_) {
+        // Storage unavailable (private browsing) — still proceed to chat,
+        // the chat page will re-prompt if it truly needs the session.
+      }
+
+      window.location.href = "chat.html";
+    });
+  }
+
+  /* ============================================================
+     TODO: تسجيل الدخول / إنشاء حساب — معطّل مؤقتاً.
+     لإعادة التفعيل: احذف تعليق /* * / هذا بالكامل، وفعّل الماركب
+     المقابل بـ index.html (نفس التعليق هناك)، وتأكد إن العناصر
+     التالية موجودة بالـ DOM: #card #thumb .switch__opt #authForm
+     #name #major #gpa #rank #academic_status #student_id
+     #identifierLabel #password #eye #submit #formMsg [data-foot] [data-goto]
 
   const $ = (sel, root = document) => root.querySelector(sel);
   const API = ""; // same origin (served by FastAPI at /app/)
@@ -29,7 +63,6 @@
     foots:   document.querySelectorAll("[data-foot]"),
     registerSections: document.querySelectorAll(".only-register"),
     registerControls: document.querySelectorAll(".only-register input, .only-register select"),
-    guest:   $("#guestEntry"),
   };
 
   let mode = "login"; // 'login' | 'register'
@@ -96,7 +129,6 @@
   );
 
   // ---------- input polish ----------
-  // Student registration stays numeric; employee/admin login accepts IDs.
   el.id.addEventListener("input", () => {
     if (mode === "register") {
       const clean = el.id.value.replace(/\D+/g, "");
@@ -111,7 +143,6 @@
   el.status.addEventListener("change", () => clearFieldError(el.status));
   el.pass.addEventListener("input", () => clearFieldError(el.pass));
 
-  // Password show/hide.
   el.eye.addEventListener("click", () => {
     const show = el.pass.type === "password";
     el.pass.type = show ? "text" : "password";
@@ -212,7 +243,6 @@
     try {
       const res = await postJSON(API + path, payload);
       const started = performance.now();
-      // keep the loading morph visible a beat for a premium feel
       await minDelay(started, 550);
 
       if (res.ok) {
@@ -232,9 +262,6 @@
     el.submit.classList.remove("is-loading");
     const name = (data && data.profile && data.profile.name) || "";
 
-    // Persist the identity FIRST, and only redirect if it truly stuck —
-    // otherwise the chat page (which guards on this key) would just bounce
-    // back here, looking like "login worked but nothing happened".
     let stored = false;
     try {
       sessionStorage.setItem("iug_auth", JSON.stringify({
@@ -267,7 +294,6 @@
 
   function onFailure(status, data) {
     resetButton();
-    // Unified error envelope: { success:false, error:{ code, message, details } }
     const error = (data && data.error) || {};
     if (status === 422 && Array.isArray(error.details)) {
       error.details.forEach((d) => {
@@ -299,7 +325,6 @@
     el.form.removeAttribute("aria-busy");
   }
 
-  // ---------- tiny fetch + timing helpers ----------
   async function postJSON(url, body) {
     const res = await fetch(url, {
       method: "POST",
@@ -316,10 +341,6 @@
   }
 
   el.form.addEventListener("submit", onSubmit);
-  el.guest.addEventListener("click", () => {
-    sessionStorage.setItem("iug_auth", JSON.stringify({
-      user_id: "guest", student_id: "guest", name: "زائر", role: "guest", token: "",
-    }));
-    window.location.href = "chat.html";
-  });
+
+  ============================================================ */
 })();

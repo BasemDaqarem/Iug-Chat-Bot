@@ -7,7 +7,7 @@
   <meta name="description" content="بوابة المساعد الجامعي للجامعة الإسلامية بغزة" />
   <title>بوابة المساعد الجامعي — الجامعة الإسلامية بغزة</title>
   <link rel="icon" type="image/png" href="assets/iug-logo.png" />
-  <link rel="stylesheet" href="styles.css?v=10" />
+  <link rel="stylesheet" href="styles.css?v=11" />
 </head>
 <body>
   <a class="skip-link" href="#main-content">تخطي إلى المحتوى الرئيسي</a>
@@ -50,8 +50,38 @@
         <header class="auth-head reveal" style="--i:0">
           <p class="auth-head__eyebrow">الدخول إلى البوابة</p>
           <h2 id="authPanelTitle">أهلاً وسهلاً بك</h2>
-          <p>أدخل بياناتك للمتابعة إلى المساعد الجامعي.</p>
+          <p>المساعد الجامعي متاح حالياً للتصفح كزائر، للاطلاع على المعلومات العامة للجامعة.</p>
         </header>
+
+        <div class="guest-card reveal" style="--i:1">
+          <span class="guest-card__icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" focusable="false"><path d="M12 12a5 5 0 1 0 0-10 5 5 0 0 0 0 10Zm0 2c-5 0-9 2.7-9 6v1h18v-1c0-3.3-4-6-9-6Z"/></svg>
+          </span>
+          <h3 class="guest-card__title">المتابعة كزائر</h3>
+          <p class="guest-card__desc">يمكنك تصفح المعلومات العامة للجامعة دون الحاجة لإنشاء حساب أو تسجيل الدخول.</p>
+
+          <ul class="guest-card__list">
+            <li>الاطلاع على المعلومات العامة للجامعة</li>
+            <li>تصفح الخدمات المتاحة للزوار</li>
+            <li>بدون الحاجة لبيانات دخول</li>
+          </ul>
+
+          <button class="submit" id="guestEntry" type="button">
+            <span class="submit__label">الدخول كزائر</span>
+            <span class="submit__spinner" aria-hidden="true"></span>
+            <svg class="submit__check" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 6 9 17l-5-5"/></svg>
+          </button>
+
+          <p class="guest-note">
+            <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+            <span>الوصول لبيانات الحساب الجامعي متاح فقط لمنتسبي الجامعة.</span>
+          </p>
+        </div>
+
+        <!--
+          TODO: تسجيل الدخول / إنشاء حساب — معطّل مؤقتاً، الدخول حالياً للزائر فقط.
+          لإعادة التفعيل: احذف هذا التعليق، واحذف/أخفِ .guest-card فوق،
+          وفعّل قسم auth login/register المقابل في app.js (نفس التعليق هناك).
 
         <div class="switch reveal" style="--i:1" role="tablist" aria-label="نوع الدخول">
           <span class="switch__thumb" id="thumb" aria-hidden="true"></span>
@@ -213,20 +243,15 @@
           </button>
         </form>
 
-        <button class="guest-entry" id="guestEntry" type="button">
-          <span class="guest-entry__icon" aria-hidden="true">؟</span>
-          المتابعة كزائر
-          <small>الوصول إلى معلومات الجامعة العامة فقط</small>
-        </button>
-
         <p class="foot">
           <span data-foot="login">ليس لديك حساب؟ <a href="#" data-goto="register">أنشئ حساباً</a></span>
           <span data-foot="register" hidden>لديك حساب بالفعل؟ <a href="#" data-goto="login">سجّل الدخول</a></span>
         </p>
+        -->
       </section>
     </section>
   </main>
 
-  <script src="app.js?v=10"></script>
+  <script src="app.js?v=11"></script>
 </body>
 </html>
