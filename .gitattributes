@@ -1,0 +1,9 @@
+# Files consumed by Linux and Docker must keep LF endings. A CRLF checkout
+# on Windows would otherwise be committed and break the build or the shell
+# scripts on the server.
+Dockerfile        text eol=lf
+.dockerignore     text eol=lf
+*.yml             text eol=lf
+*.yaml            text eol=lf
+*.sh              text eol=lf
+.env.server.example text eol=lf
