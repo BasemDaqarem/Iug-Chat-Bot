@@ -423,9 +423,8 @@ class TestStaticFrontend(ApiBase):
         self.assertEqual(r.headers["location"], "/app/")
 
     def test_frontend_served_with_no_store(self):
-        # Guards the root cause of "login works but doesn't redirect": the
-        # frontend must never be cached, so a JS update is always picked up.
-        r = self.client.get("/app/index.html")
+        # HTML stays fresh while versioned CSS/JS can be cached immutably.
+        r = self.client.get("/app/")
         self.assertEqual(r.status_code, 200)
         self.assertIn("no-store", r.headers.get("cache-control", ""))
 
@@ -446,8 +445,8 @@ class TestStaticFrontend(ApiBase):
 
     def test_admin_page_redirects_unauthenticated_users_to_admin_login(self):
         script = self.client.get("/app/admin.js").text
-        self.assertIn('location.replace("admin-login.html")', script)
-        self.assertIn('location.replace("change-password.html")', script)
+        self.assertIn('location.replace("/app/admin-login.html")', script)
+        self.assertIn('location.replace("/app/change-password.html")', script)
 
 
 class TestRateLimit(ApiBase):

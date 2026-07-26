@@ -74,7 +74,9 @@
     const existing = await verifyAdminSession(readSession());
     if (existing) {
       location.replace(
-        existing.must_change_password ? "change-password.html" : "admin.html"
+        existing.must_change_password
+          ? "/app/change-password.html"
+          : "/app/admin.html"
       );
       return;
     }
@@ -111,7 +113,9 @@
 
         const session = saveSession(data);
         location.replace(
-          session.must_change_password ? "change-password.html" : "admin.html"
+          session.must_change_password
+            ? "/app/change-password.html"
+            : "/app/admin.html"
         );
       } catch (_) {
         showMessage("تعذّر الاتصال بالخادم. حاول مجدداً.");
@@ -125,17 +129,17 @@
     const session = await verifyAdminSession(readSession());
     if (!session) {
       clearSession("سجّل الدخول إلى حساب الأدمن أولاً.");
-      location.replace("admin-login.html");
+      location.replace("/app/admin-login.html");
       return;
     }
     if (!session.must_change_password) {
-      location.replace("admin.html");
+      location.replace("/app/admin.html");
       return;
     }
 
     document.getElementById("logout").addEventListener("click", () => {
       clearSession();
-      location.replace("admin-login.html");
+      location.replace("/app/admin-login.html");
     });
 
     const form = document.getElementById("changePasswordForm");
@@ -175,7 +179,7 @@
         if (!response.ok) {
           if (response.status === 401 && data?.error?.code !== "CURRENT_PASSWORD_INVALID") {
             clearSession("انتهت صلاحية الجلسة. سجّل الدخول مجدداً.");
-            location.replace("admin-login.html");
+            location.replace("/app/admin-login.html");
             return;
           }
           showMessage(errorMessage(data, "تعذّر تغيير كلمة المرور."));
@@ -183,7 +187,7 @@
         }
 
         saveSession(data, session);
-        location.replace("admin.html");
+        location.replace("/app/admin.html");
       } catch (_) {
         showMessage("تعذّر الاتصال بالخادم. حاول مجدداً.");
       } finally {

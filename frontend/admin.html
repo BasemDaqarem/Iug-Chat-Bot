@@ -6,9 +6,10 @@
   <meta name="theme-color" content="#2f6f50" />
   <meta name="description" content="لوحة إدارة المساعد الجامعي للجامعة الإسلامية بغزة" />
   <title>لوحة الإدارة — المساعد الجامعي</title>
-  <link rel="icon" type="image/png" href="assets/iug-logo.png" />
-  <link rel="stylesheet" href="styles.css?v=10" />
-  <link rel="stylesheet" href="portal.css?v=10" />
+  <link rel="icon" type="image/png" href="/app/assets/iug-logo.png?v=1" />
+  <link rel="preload" as="image" href="/app/assets/iug-logo.png?v=1" fetchpriority="high" />
+  <link rel="stylesheet" href="/app/styles.css?v=14" />
+  <link rel="stylesheet" href="/app/portal.css?v=14" />
 </head>
 <body class="portal-body">
   <a class="skip-link" href="#main-content">تخطي إلى المحتوى الرئيسي</a>
@@ -17,7 +18,7 @@
     <aside class="side" id="side" aria-label="قائمة مركز الإدارة">
       <div class="side__brand">
         <span class="side__brand-logo">
-          <img src="assets/iug-logo.png" alt="شعار الجامعة الإسلامية بغزة" width="233" height="233" />
+          <img src="/app/assets/iug-logo.png?v=1" alt="شعار الجامعة الإسلامية بغزة" width="233" height="233" fetchpriority="high" />
         </span>
         <div>
           <strong>المساعد الجامعي</strong>
@@ -53,7 +54,7 @@
       </nav>
 
       <div class="side__foot">
-        <a href="chat.html">الانتقال إلى شات الأدمن</a>
+        <a href="/app/chat.html">الانتقال إلى شات الأدمن</a>
         <button id="logout" type="button">تسجيل الخروج</button>
       </div>
     </aside>
@@ -399,6 +400,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
-  <script src="admin.js?v=10"></script>
+  <script src="/app/admin.js?v=14"></script>
 </body>
 </html>
