@@ -27,7 +27,7 @@
         // the chat page will re-prompt if it truly needs the session.
       }
 
-      window.location.href = "chat.html";
+      window.location.href = "/app/chat.html";
     });
   }
 
@@ -288,7 +288,11 @@
     const greet = mode === "login" ? "مرحباً بعودتك" : "تم إنشاء حسابك";
     showMessage(name ? `${greet}، ${name} — جارٍ التحويل…` : "جارٍ التحويل…", "ok");
     const role = (data && data.role) || "student";
-    const destination = role === "admin" ? "admin.html" : role === "employee" ? "employee.html" : "chat.html";
+    const destination = role === "admin"
+      ? "/app/admin.html"
+      : role === "employee"
+        ? "/app/employee.html"
+        : "/app/chat.html";
     setTimeout(() => { window.location.href = destination; }, 900);
   }
 

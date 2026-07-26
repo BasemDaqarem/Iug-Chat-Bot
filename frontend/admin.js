@@ -4,8 +4,8 @@
   const $$ = (s, r = document) => [...r.querySelectorAll(s)];
   let session;
   try { session = JSON.parse(sessionStorage.getItem("iug_auth") || "null"); } catch (_) {}
-  if (!session || !session.token || session.role !== "admin") { location.replace("admin-login.html"); return; }
-  if (session.must_change_password) { location.replace("change-password.html"); return; }
+  if (!session || !session.token || session.role !== "admin") { location.replace("/app/admin-login.html"); return; }
+  if (session.must_change_password) { location.replace("/app/change-password.html"); return; }
 
   const state = { files: [], employees: [], audit: [] };
   const titles = { overview: "نظرة عامة", files: "إدارة الملفات", employees: "حسابات الموظفين", audit: "سجل التدقيق" };
@@ -51,13 +51,13 @@
     if (res.status === 403 && data?.error?.code === "PASSWORD_CHANGE_REQUIRED") {
       session.must_change_password = true;
       sessionStorage.setItem("iug_auth", JSON.stringify(session));
-      location.replace("change-password.html");
+      location.replace("/app/change-password.html");
       throw new Error("password-change-required");
     }
     if (!res.ok) throw new Error(data?.error?.message || "تعذّر إتمام العملية.");
     return data;
   }
-  function endSession(message = "") { sessionStorage.removeItem("iug_auth"); sessionStorage.setItem("iug_flash", message); location.replace("admin-login.html"); }
+  function endSession(message = "") { sessionStorage.removeItem("iug_auth"); sessionStorage.setItem("iug_flash", message); location.replace("/app/admin-login.html"); }
   let toastTimer;
   function toast(message, error = false) {
     const el = $("#toast");
