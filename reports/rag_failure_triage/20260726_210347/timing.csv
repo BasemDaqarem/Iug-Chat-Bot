@@ -1,0 +1,5 @@
+run,success,total,avg_total_ms,avg_retrieval_ms,avg_answer_pipeline_ms,avg_llm_calls
+run_fixed_v4,5,5,6789,1381,5401,2.2
+run_fixed_v5,5,5,7922,1699,6215,2.2
+run_fixed_v6_t003,1,1,12843,,,3
+run_fixed_v7_t002,1,1,2981,,,1

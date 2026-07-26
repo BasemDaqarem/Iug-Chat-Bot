@@ -1012,6 +1012,8 @@ class UploadedFilesStore:
                 str(metadata.get(key) or "")
                 for key in ("program", "faculty")
             ))
+            if wanted.get("strict_entity") and not haystack:
+                return False
             if haystack and not all(term in haystack for term in entity_terms):
                 return False
         return True

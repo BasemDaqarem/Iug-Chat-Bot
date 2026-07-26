@@ -257,7 +257,7 @@ LLM_MULTIPART_MAX_TOKENS = int(os.getenv("LLM_MULTIPART_MAX_TOKENS", "1200"))
 # not change sensitive values.
 LLM_TEMPERATURE = 0.0
 LLM_TOP_P = 1.0
-_LLM_SEED_RAW = os.getenv("LLM_SEED", "").strip()
+_LLM_SEED_RAW = os.getenv("LLM_SEED", "42").strip()
 LLM_SEED = int(_LLM_SEED_RAW) if _LLM_SEED_RAW else None
 # Reasoning models (e.g. gpt-oss) spend part of max_tokens on hidden
 # "reasoning" before any visible answer. استخراج حقائق RAG مهمة مقيدة لا
@@ -281,3 +281,17 @@ _ALWAYS_EXCLUDE_FROM_RAG = {
 RAG_EXCLUDE_COLLECTIONS = _ALWAYS_EXCLUDE_FROM_RAG | {
     c.strip() for c in os.getenv("RAG_EXCLUDE_COLLECTIONS", "").split(",") if c.strip()
 }
+
+# Mongo-backed file governance is read on startup/admin mutations, never on the
+# latency-sensitive chat path.  The TTL is soft: an expired snapshot is still
+# served while one daemon refresh runs in the background.
+FILE_GOVERNANCE_CACHE_TTL_SECONDS = int(
+    os.getenv("FILE_GOVERNANCE_CACHE_TTL_SECONDS", "60")
+)
+FILE_GOVERNANCE_RETRY_SECONDS = int(
+    os.getenv("FILE_GOVERNANCE_RETRY_SECONDS", "60")
+)
+FILE_GOVERNANCE_SNAPSHOT_PATH = os.getenv(
+    "FILE_GOVERNANCE_SNAPSHOT_PATH",
+    os.path.join(INDEX_CACHE_DIR, "file_governance_snapshot.json"),
+)

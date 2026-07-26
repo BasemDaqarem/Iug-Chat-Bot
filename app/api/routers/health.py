@@ -40,10 +40,13 @@ def health(bot: IUGChatbot = Depends(get_bot)) -> HealthResponse:
             "failed_sources": [],
             "failed_refresh_sources": [],
             "initialization_error": None,
+            "mongo_governance": {},
         }
     source_hash = lambda value: hashlib.sha256(
         str(value).encode("utf-8")
     ).hexdigest()[:12]
+    mongo_governance = state.get("mongo_governance") or {}
+    mongo_error = mongo_governance.get("last_error") or {}
     return HealthResponse(
         status=state["status"],
         index_ready=state["index_ready"],
@@ -59,6 +62,14 @@ def health(bot: IUGChatbot = Depends(get_bot)) -> HealthResponse:
             source_hash(item) for item in state["failed_refresh_sources"]
         ],
         initialization_error=state["initialization_error"],
+        mongo_governance_status=mongo_governance.get("status"),
+        mongo_governance_cache_age_ms=mongo_governance.get(
+            "cache_age_ms"
+        ),
+        mongo_governance_last_refresh_ms=int(
+            mongo_governance.get("last_refresh_ms") or 0
+        ),
+        mongo_governance_last_error_category=mongo_error.get("category"),
         model=config.CHAT_API_MODEL,
         embed_model=config.EMBED_MODEL,
     )

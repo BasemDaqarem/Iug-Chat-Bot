@@ -65,6 +65,7 @@ class TestChatCompletion(unittest.TestCase):
         self.assertEqual(p["model"], config.CHAT_API_MODEL)
         self.assertEqual(p["temperature"], 0.0)
         self.assertEqual(p["top_p"], 1.0)
+        self.assertEqual(p["seed"], config.LLM_SEED)
         self.assertEqual(p["max_tokens"], 450)
         self.assertEqual(p["messages"], [
             {"role": "system", "content": "النظام"},

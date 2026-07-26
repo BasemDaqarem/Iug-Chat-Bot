@@ -275,6 +275,10 @@ def _requested_fields(question: str, domains: list[str]) -> list[str]:
     norm = normalize_arabic(question)
     fields = []
     mapping = {
+        "institution_type": (
+            "حكوميه", "حكومية", "خاصه", "خاصة", "اهليه", "أهلية",
+            "مؤسسه مستقله", "مؤسسة مستقلة",
+        ),
         "fee": ("رسوم", "سعر", "تكلف", "ادفع"),
         "requirements": ("شرط", "شروط", "متطلبات"),
         "link": ("رابط", "بوابه", "صفحه", "نموذج"),
@@ -346,6 +350,8 @@ _ENTITY_NOISE_TOKENS = {
     "مبديي", "مبدئي", "مبدييا", "مبدئيا", "مضمون", "مضمونه",
     "موكد", "مؤكد", "قبولي", "تسمح", "يسمح", "لي",
     "البيانات", "الحاليه", "الحالية",
+    "لا", "يوجد", "امتحان", "الامتحان", "اختبار", "الاختبار",
+    "خاص", "خاصه", "قبل",
     "منحه", "منحة", "المنحه", "المنحة", "استمرار", "استمرارها",
     "استمراره", "الاستمرار",
 }
@@ -355,6 +361,10 @@ _LIVE_MARKERS = (
 )
 
 _CLAIM_MARKERS: tuple[tuple[str, tuple[str, ...], str], ...] = (
+    ("institution_type", (
+        "حكوميه", "حكومية", "جامعه خاصه", "جامعة خاصة",
+        "جامعه اهليه", "جامعة أهلية", "مؤسسه مستقله", "مؤسسة مستقلة",
+    ), "institution_type"),
     ("fee", ("رسم", "رسوم", "سعر", "تكلف", "دينار", "ثوابت"), "numeric_fee"),
     ("branch", ("اي فرع", "أي فرع", "الفرع", "الفروع"), "branch_or_scope"),
     ("link", ("رابط", "بوابه", "بوابة", "صفحه", "صفحة", "نموذج"), "exact_link"),
@@ -363,6 +373,7 @@ _CLAIM_MARKERS: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("documents", ("وثائق", "اوراق", "أوراق", "مستندات"), "document_list"),
     ("requirements", (
         "شرط", "شروط", "متطلبات", "اهليه", "أهلية",
+        "امتحان", "الامتحان", "اختبار", "الاختبار",
         "تحتاج ترجمه", "تحتاج ترجمة", "مطلوب ترجمه", "مطلوب ترجمة",
         "هل تقبل", "تقبلونه", "تقبلها", "حد ", "اقل علامه",
         "أقل علامة", "علامه للمساق", "علامة للمساق",
@@ -387,6 +398,10 @@ _CLAIM_MARKERS: tuple[tuple[str, tuple[str, ...], str], ...] = (
 )
 
 _FIELD_QUERY_EXPANSIONS = {
+    "institution_type": (
+        "نوع الجامعة مؤسسة أكاديمية مستقلة حكومية خاصة أهلية "
+        "الإشراف والاعتماد"
+    ),
     "fee": "رسوم سعر الساعة والثوابت والعملة",
     "admission_cutoff": "مفتاح القبول الحد الأدنى لمعدل الثانوية النسبة والفرع",
     "branch": "فرع الثانوية المسموح للبرنامج",
@@ -736,9 +751,22 @@ def _build_claims(
                 "اي واحد", "اي وحده", "مين فيهم", "من فيهم",
             ))
         )
+        if (
+            field_name == "programs"
+            and query_rewrite.asks_if_prior_list_is_complete(question)
+        ):
+            # This asks about the scope of the previous response, not for the
+            # university catalogue itself.  Requiring ``programs`` made a
+            # correct "those were examples" reply look insufficient because
+            # no full programme list was (or should be) retrieved.
+            field_name = "list_scope"
+            answer_type = "scope"
         entity = (
             None
-            if field_name in {"account_access", "procedures"}
+            if field_name in {
+                "account_access", "procedures", "institution_type",
+                "list_scope",
+            }
             or generic_requirement_reference
             or list_selection_reference
             or (
@@ -798,6 +826,10 @@ def build_conversation_frame(question: str, history: list) -> ConversationFrame:
         question, contextual_history
     )
     domains = _domains(positive)
+    requested_fields = _requested_fields(positive, domains)
+    if "institution_type" in requested_fields:
+        # «أهلية» هنا نوع المؤسسة، وليست أهلية الطالب للقبول.
+        domains = ["general"]
     reference = _reference(question, contextual_history)
     has_reference = query_rewrite.has_reference_tokens(question)
     followup = context_mode in {
@@ -826,7 +858,7 @@ def build_conversation_frame(question: str, history: list) -> ConversationFrame:
         rate=constraints.get("rate"),
         rate_type=_rate_type(positive, domains),
         transfer_scope=_transfer_scope(positive),
-        requested_fields=_requested_fields(positive, domains),
+        requested_fields=requested_fields,
         exclusions=query_rewrite.extract_exclusions(question),
         domains=domains,
         ambiguous=ambiguous,
@@ -860,6 +892,12 @@ def build_query_plan(
         frame,
         retrieval_context=seed,
     )
+    if (
+        query_rewrite.registration_stage(standalone_base)
+        == "ambiguous_registration"
+    ):
+        claims = []
+        unresolved_clauses = [question.strip()]
     # «كم ساعة الهندسة؟» has two common, materially different meanings:
     # credit-hour price and total plan hours.  With neither price nor plan
     # stated, retrieving either number is a guess; ask one short clarification.
@@ -892,6 +930,7 @@ def build_query_plan(
     if claim_fields:
         frame.requested_fields = claim_fields
     field_domains = {
+        "institution_type": "general",
         "fee": "fees",
         "admission_cutoff": "admissions",
         "branch": "admissions",
@@ -933,6 +972,16 @@ def build_query_plan(
             canonical_additions.append(expansion)
     if canonical_additions:
         standalone += " (" + "؛ ".join(canonical_additions) + ")"
+    registration_stage = query_rewrite.registration_stage(standalone_base)
+    if registration_stage == "new_student_application":
+        registration_anchor = "تقديم طلب الالتحاق للطالب الجديد"
+        for claim in claims:
+            if (
+                claim.canonical_field == "procedures"
+                and normalize_arabic(registration_anchor)
+                not in normalize_arabic(claim.retrieval_query)
+            ):
+                claim.retrieval_query += f" ({registration_anchor})"
     constraints = []
     # Only inherited constraints are appended.  Constraints stated in the
     # current question are already present and appending them caused a needless

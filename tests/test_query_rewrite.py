@@ -91,6 +91,65 @@ class TestAddCanonicalTerms:
     def test_registration_verb(self):
         assert "تسجيل المساقات" in qr.add_canonical_terms("كيف اسجل المواد؟")
 
+    def test_register_at_university_means_new_application(self):
+        out = qr.add_canonical_terms("كيف بدي أسجل بالجامعة؟")
+        assert "طلب الالتحاق للطالب الجديد" in out
+        assert "تسجيل المساقات" not in out
+
+    def test_bare_registration_stays_ambiguous(self):
+        assert qr.registration_stage("كيف أسجل؟") == "ambiguous_registration"
+        assert qr.add_canonical_terms("كيف أسجل؟") == "كيف أسجل؟"
+
+    def test_new_student_stage_drops_current_student_and_special_study_chunks(self):
+        chunks = [
+            "تبدأ عملية الالتحاق بالحصول على الرقم الجامعي ثم تعبئة طلب الالتحاق.",
+            "دفع الرسوم عبر خدمة تسجيل فصلي ثم تسجيل المواد وسحب جدول.",
+            "قبول الدراسة الخاصة على مسئوليته ثم تسجيل المواد.",
+        ]
+        filtered, applied = qr.prefer_registration_stage_chunks(
+            "كيف أسجل بالجامعة؟", chunks
+        )
+        assert applied is True
+        assert filtered == [chunks[0]]
+
+    def test_application_steps_exclude_post_acceptance_payment_unless_asked(self):
+        chunks = [
+            "طالب جديد: تبدأ عملية طلب الالتحاق بتعبئة البيانات واختيار التخصص.",
+            "خطوات دفع المستحقات بعد تقديم طلب الالتحاق: بعد القبول يظهر المبلغ المطلوب.",
+        ]
+        filtered, applied = qr.prefer_registration_stage_chunks(
+            "كيف بدي أسجل بالجامعة؟", chunks
+        )
+        assert applied is True
+        assert filtered == [chunks[0]]
+
+        with_payment, applied = qr.prefer_registration_stage_chunks(
+            "كيف بدي أسجل بالجامعة وأدفع المستحقات؟", chunks
+        )
+        assert applied is True
+        assert with_payment == chunks
+
+    def test_unrequested_exact_resources_are_removed_but_steps_remain(self):
+        chunks = [
+            "احصل على الرقم الجامعي من https:/srs.iugaza.edu.ps ثم عبئ الطلب.\n"
+            "للتواصل: regist@iugaza.edu.ps"
+        ]
+        projected, removed = qr.project_requested_exact_resources(
+            chunks, {"procedures"}
+        )
+        assert removed == 2
+        assert "احصل على الرقم الجامعي" in projected[0]
+        assert "srs.iugaza" not in projected[0]
+        assert "regist@" not in projected[0]
+
+    def test_list_scope_reference_is_detected_from_user_words(self):
+        assert qr.asks_if_prior_list_is_complete(
+            "هل اللي ذكرتهم هم كل البرامج ولا بس أمثلة؟"
+        )
+        assert qr.is_bounded_list_request(
+            "اذكر لي برنامجين من برامج البكالوريوس."
+        )
+
     def test_already_canonical_untouched(self):
         q = "كم رسوم تأجيل الدراسة؟"
         assert qr.add_canonical_terms(q) == q
@@ -159,6 +218,10 @@ class TestNeedsHistoryContext:
         assert qr.needs_history_context(
             "أنا بسأل عن تخصصات، مش منح؛ اعطيني خيارات أكاديمية."
         )
+
+    def test_degree_only_reply_and_before_specialization_repair_inherit(self):
+        assert qr.needs_history_context("بكالوريوس")
+        assert qr.is_correction("لا، قبل التخصص هل يوجد امتحان؟")
 
 
 class TestWithHistoryContext:
@@ -252,6 +315,18 @@ class TestWithHistoryContext:
         assert "ما هي التخصصات المتاحة" in out
         assert "فرعي أدبي" in out
         assert out.endswith("اسم التخصص.")
+
+    def test_medical_exam_correction_keeps_medicine_anchor(self):
+        history = [{
+            "user": "هل يوجد امتحان خاص بالطب؟",
+            "assistant": "إجابة سابقة",
+            **NOW,
+        }]
+        out = qr.with_history_context(
+            "لا، قبل التخصص هل يوجد امتحان قبل التخصص؟", history
+        )
+        assert "الطب" in out
+        assert out.endswith("قبل التخصص؟")
 
 
 class TestDegreeLevelAwareness:
@@ -437,6 +512,32 @@ class TestRetrievalCostRouting:
         question = "كيف أعرف وصف المساقات اللي رح أدرسها بالتخصص؟"
         assert qr.requires_direct_evidence(question)
         assert not qr.should_use_reranker(question, question)
+
+    def test_new_student_stage_filter_drops_course_registration_and_moodle(self):
+        chunks = [
+            "طالب جديد: تبدأ عملية طلب الالتحاق بالحصول على رقم الطالب.",
+            "بعد القبول واعتماد الطلب يظهر المبلغ المطلوب دفعه.",
+            "اختيار التسجيل الفصلي ثم تفعيل المساقات على Moodle.",
+            "التجسير يحتاج النجاح في امتحان الشامل.",
+        ]
+        filtered, applied = qr.prefer_registration_stage_chunks(
+            "كيف بدي أسجل بالجامعة؟", chunks
+        )
+        assert applied
+        assert len(filtered) == 2
+        assert all("Moodle" not in chunk for chunk in filtered)
+        assert all("الشامل" not in chunk for chunk in filtered)
+
+    def test_new_student_stage_filter_accepts_one_strong_current_record(self):
+        chunks = [
+            "طالب جديد: تبدأ عملية طلب الالتحاق بالحصول على رقم الطالب.",
+            "اختيار التسجيل الفصلي ثم تفعيل المساقات على Moodle.",
+        ]
+        filtered, applied = qr.prefer_registration_stage_chunks(
+            "كيف بدي أسجل بالجامعة؟", chunks
+        )
+        assert applied
+        assert filtered == [chunks[0]]
 
     def test_candidate_guard_requires_two_semantic_stems_in_one_chunk(self):
         query = "ما رابط بوابة الطالب؟"

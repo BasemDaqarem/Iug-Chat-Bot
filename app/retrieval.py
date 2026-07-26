@@ -10,6 +10,7 @@ Two strategies live here:
 
 import hashlib
 import re
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from typing import Any, List, Optional
 
@@ -19,6 +20,9 @@ from app import config
 
 _TRACE: ContextVar[Optional[list[dict[str, Any]]]] = ContextVar(
     "retrieval_trace", default=None
+)
+_TRACE_PHASE: ContextVar[Optional[str]] = ContextVar(
+    "retrieval_trace_phase", default=None
 )
 _FILE_RE = re.compile(r"^\[ملف:\s*([^\]]+)\]")
 
@@ -38,11 +42,25 @@ def end_trace(token: Token) -> list[dict[str, Any]]:
     return events
 
 
+@contextmanager
+def trace_phase(name: str):
+    """Label timing events with their coarse request phase."""
+    token = _TRACE_PHASE.set(str(name))
+    try:
+        yield
+    finally:
+        _TRACE_PHASE.reset(token)
+
+
 def record_trace(event: dict[str, Any]) -> None:
     """Append non-secret diagnostics to the active request trace, if any."""
     sink = _TRACE.get()
     if sink is not None:
-        sink.append(event)
+        value = dict(event)
+        phase = _TRACE_PHASE.get()
+        if phase and "phase" not in value:
+            value["phase"] = phase
+        sink.append(value)
 
 
 def _trace_hybrid_rank(

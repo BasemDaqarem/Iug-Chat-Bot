@@ -1,0 +1,13 @@
+{
+  "baseline": [
+    "eval/iug_dialogue_regression_2026-07-26/run_local/responses.jsonl"
+  ],
+  "verification_runs": [
+    "eval/iug_dialogue_regression_2026-07-26/run_fixed_v4/responses.jsonl",
+    "eval/iug_dialogue_regression_2026-07-26/run_fixed_v5/responses.jsonl",
+    "eval/iug_dialogue_regression_2026-07-26/run_fixed_v6_t003/responses.jsonl",
+    "eval/iug_dialogue_regression_2026-07-26/run_fixed_v7_t002/responses.jsonl"
+  ],
+  "unit_test_command": "python -m pytest -q tests/test_answer_check.py tests/test_query_rewrite.py tests/test_adaptive_rag.py tests/test_rag_reliability.py tests/test_llm.py",
+  "unit_test_result": "255 passed"
+}

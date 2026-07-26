@@ -297,6 +297,13 @@ class HealthResponse(BaseModel):
         description="بصمات تحديثات فاشلة مع بقاء النسخة السابقة فعالة.",
     )
     initialization_error: Optional[str] = None
+    mongo_governance_status: Optional[str] = Field(
+        default=None,
+        description="ready | stale | unavailable | testing",
+    )
+    mongo_governance_cache_age_ms: Optional[int] = None
+    mongo_governance_last_refresh_ms: int = 0
+    mongo_governance_last_error_category: Optional[str] = None
     model: str = Field(description="نموذج الـ LLM المستخدم للإجابات.")
     embed_model: str = Field(description="نموذج الـ embeddings المستخدم للبحث.")
 

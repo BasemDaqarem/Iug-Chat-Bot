@@ -194,6 +194,9 @@ def embed_queries(questions: List[str]) -> List[np.ndarray]:
         else:
             missing.append(question)
 
+    provider_latency_ms = 0
+    provider_call_count = 0
+    event_status = "cache_hit"
     if missing:
         started = time.perf_counter()
         timeout_token = _timeout_override.set(config.EMBED_QUERY_TIMEOUT_SECONDS)
@@ -201,23 +204,33 @@ def embed_queries(questions: List[str]) -> List[np.ndarray]:
             # Keep the historical one-argument call contract so tests and
             # deployments that wrap ``embed_texts`` remain compatible.
             matrix = embed_texts(missing)
+            event_status = "applied"
+            provider_call_count = 1
+        except Exception as exc:
+            provider_latency_ms = round(
+                (time.perf_counter() - started) * 1000
+            )
+            try:
+                from app.retrieval import record_trace
+                record_trace({
+                    "scope": "query_embeddings",
+                    "status": "error",
+                    "query_count": len(questions),
+                    "distinct_count": len(unique),
+                    "cache_hit_count": len(unique) - len(missing),
+                    "cache_miss_count": len(missing),
+                    "provider_call_count": 1,
+                    "latency_ms": provider_latency_ms,
+                    "error_type": type(exc).__name__,
+                })
+            except Exception:
+                pass
+            raise
         finally:
             _timeout_override.reset(timeout_token)
-        latency_ms = round((time.perf_counter() - started) * 1000)
-        try:
-            # Lazy import avoids making the embedding client depend on the
-            # retrieval module during initialization.
-            from app.retrieval import record_trace
-            record_trace({
-                "scope": "query_embeddings",
-                "query_count": len(questions),
-                "distinct_count": len(unique),
-                "cache_miss_count": len(missing),
-                "provider_call_count": 1,
-                "latency_ms": latency_ms,
-            })
-        except Exception:
-            pass
+        provider_latency_ms = round(
+            (time.perf_counter() - started) * 1000
+        )
         if len(matrix) != len(missing):
             raise UpstreamServiceError(
                 "❌ خدمة التضمين أعادت عدداً غير مطابق من المتجهات."
@@ -229,5 +242,22 @@ def embed_queries(questions: List[str]) -> List[np.ndarray]:
             resolved[question] = vector
             if config.CACHE_ENABLED:
                 _query_cache.set(_query_cache_key(question), vector)
+
+    try:
+        # Record cache hits too, otherwise a zero-provider-call turn is
+        # indistinguishable from missing instrumentation.
+        from app.retrieval import record_trace
+        record_trace({
+            "scope": "query_embeddings",
+            "status": event_status,
+            "query_count": len(questions),
+            "distinct_count": len(unique),
+            "cache_hit_count": len(unique) - len(missing),
+            "cache_miss_count": len(missing),
+            "provider_call_count": provider_call_count,
+            "latency_ms": provider_latency_ms,
+        })
+    except Exception:
+        pass
 
     return [resolved[str(question)] for question in questions]

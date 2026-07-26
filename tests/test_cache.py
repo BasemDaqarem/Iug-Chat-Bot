@@ -156,7 +156,10 @@ class TestQueryEmbeddingCache(CacheBotBase):
             calls.append(texts)
             return fake_embed(texts)
 
-        with patch("app.embeddings.embed_texts", side_effect=counting_embed):
+        # Keep this unit test independent from environment/config mutations
+        # made by earlier modules in a full-suite run.
+        with patch.object(config, "CACHE_ENABLED", True), \
+             patch("app.embeddings.embed_texts", side_effect=counting_embed):
             embeddings.embed_query("سؤال متكرر")
             embeddings.embed_query("سؤال متكرر")
 

@@ -61,6 +61,87 @@ class TestTurnReliability(ChatBase):
         assert trace["selected_evidence_ids"]
         assert trace["answer_validation"]["final_answer_origin"] == "llm"
         assert trace["latency_ms"]["total"] >= 0
+        timing = trace["timing_breakdown"]
+        assert result["retrieval_metadata"]["timing_breakdown"] == timing
+        assert timing["total_ms"] == trace["latency_ms"]["total"]
+        assert timing["embedding"]["events"] >= 1
+        assert timing["llm"]["calls"] >= 1
+        assert "answer_generation" in timing["llm"]["components"]
+        assert (
+            timing["external_services_total_ms"]
+            + timing["local_and_uninstrumented_total_ms"]
+            == timing["total_ms"]
+        )
+
+    def test_timing_breakdown_separates_external_components_and_phases(self):
+        events = [
+            {
+                "scope": "query_embeddings",
+                "phase": "retrieval",
+                "latency_ms": 120,
+                "provider_call_count": 1,
+                "query_count": 3,
+                "cache_hit_count": 1,
+                "cache_miss_count": 2,
+            },
+            {
+                "scope": "reranker",
+                "phase": "retrieval",
+                "status": "applied",
+                "latency_ms": 30,
+            },
+            {
+                "scope": "llm_completion",
+                "phase": "retrieval",
+                "component": "semantic_planner",
+                "status": "applied",
+                "latency_ms": 50,
+            },
+            {
+                "scope": "llm_completion",
+                "phase": "answer_pipeline",
+                "component": "answer_generation",
+                "status": "applied",
+                "latency_ms": 80,
+            },
+            {
+                "scope": "llm_completion",
+                "phase": "answer_pipeline",
+                "component": "semantic_verifier",
+                "status": "applied",
+                "latency_ms": 40,
+            },
+        ]
+        timing = self.bot._timing_breakdown(
+            events,
+            retrieval_latency_ms=250,
+            total_latency_ms=400,
+        )
+        assert timing["embedding"] == {
+            "events": 1,
+            "provider_calls": 1,
+            "query_count": 3,
+            "cache_hits": 1,
+            "cache_misses": 2,
+            "total_ms": 120,
+            "by_phase_ms": {"retrieval": 120},
+            "error_count": 0,
+        }
+        assert timing["reranker"]["total_ms"] == 30
+        assert timing["llm"]["total_ms"] == 170
+        assert timing["llm"]["components"]["semantic_planner"]["total_ms"] == 50
+        assert timing["llm"]["components"]["answer_generation"]["total_ms"] == 80
+        assert timing["llm"]["components"]["semantic_verifier"]["total_ms"] == 40
+        assert timing["phases"]["retrieval"] == {
+            "wall_ms": 250,
+            "external_services_ms": 200,
+            "local_and_uninstrumented_ms": 50,
+        }
+        assert timing["phases"]["answer_pipeline"] == {
+            "wall_ms": 150,
+            "external_services_ms": 120,
+            "local_and_uninstrumented_ms": 30,
+        }
 
     def test_same_session_retry_after_weak_turn_forces_fresh_wide_search(self):
         question = "كم علامة الفيزياء؟"
@@ -102,8 +183,16 @@ class TestTurnReliability(ChatBase):
                     "أعطني رابط النموذج نفسه", "generation-budget"
                 )
 
-        assert len(calls) == 3
+        assert len(calls) == 2
         assert rejected.value.details["verification_outcome"] == "rejected"
+        rejected_timing = rejected.value.details["timing_breakdown"]
+        assert rejected_timing["llm"]["calls"] == 2
+        assert rejected_timing["llm"]["components"]["answer_generation"][
+            "calls"
+        ] == 1
+        assert rejected_timing["llm"]["components"]["answer_repair"][
+            "calls"
+        ] == 1
         assert self.bot.get_history("generation-budget") == []
 
     def test_stream_and_blocking_use_identical_validated_pipeline(self):

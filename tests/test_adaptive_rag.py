@@ -78,6 +78,25 @@ def test_non_fee_metadata_filter_reuses_head_entity_intent_cleanup():
     assert metadata_filter["entity"] == "الهندسه"
 
 
+def test_requirement_metadata_filter_is_strict_for_named_program():
+    _, plan = build_query_plan("هل يوجد امتحان خاص بالطب؟", [])
+    claim = plan.claims[0]
+    metadata_filter = IUGChatbot._metadata_filter_for_claim(plan, claim)
+    assert claim.canonical_field == "requirements"
+    assert claim.entity == "الطب"
+    assert metadata_filter["strict_entity"] is True
+    assert "fee" not in metadata_filter["record_types"]
+    assert not UploadedFilesStore._metadata_matches(
+        {"record_type": "faq", "program": None, "faculty": None},
+        metadata_filter,
+    )
+    assert UploadedFilesStore._metadata_matches(
+        {"record_type": "academic_program", "program": "الطب البشري",
+         "faculty": "كلية الطب"},
+        metadata_filter,
+    )
+
+
 def test_unified_prompt_has_ordered_priority_and_no_hard_300_limit():
     prompt = build_system_prompt(PromptContext(
         route=PromptRoute.UPLOADED_FILES,
@@ -87,6 +106,16 @@ def test_unified_prompt_has_ordered_priority_and_no_hard_300_limit():
     assert "الأمان والخصوصية" in prompt
     assert "الإجابة موجزة افتراضياً" in prompt
     assert "300 حرف" not in prompt
+
+
+def test_unified_prompt_never_mirrors_user_abuse():
+    prompt = build_system_prompt(PromptContext(
+        route=PromptRoute.UPLOADED_FILES,
+        evidence="دليل جامعي",
+    ))
+    assert "لا تكرر" in prompt
+    assert "شتيمة" in prompt
+    assert "نبرة محايدة" in prompt
 
 
 def test_latest_user_correction_wins_for_branch_and_rate():
@@ -874,6 +903,84 @@ def test_context_modes_cover_followup_correction_and_missing_anchor():
     assert followup.context_mode == CONTEXT_FOLLOWUP
     assert correction.context_mode == CONTEXT_CORRECTION
     assert ambiguous.context_mode == CONTEXT_AMBIGUOUS
+
+
+def test_bare_registration_requires_clarification():
+    frame, plan = build_query_plan("كيف أسجل؟", [])
+    assert frame.context_mode == CONTEXT_INDEPENDENT
+    assert plan.requires_clarification is True
+    assert plan.claims == []
+
+
+def test_university_type_is_not_misread_as_admission_eligibility():
+    frame, plan = build_query_plan(
+        "هي الجامعة حكومية ولا خاصة ولا أهلية؟", []
+    )
+    assert frame.domains == ["general"]
+    assert [claim.canonical_field for claim in plan.claims] == [
+        "institution_type"
+    ]
+    unrelated = build_evidence_contract(
+        plan,
+        frame,
+        ["شروط قبول الطالب ومعدل الثانوية العامة."],
+    )
+    assert unrelated.sufficient is False
+    supported = build_evidence_contract(
+        plan,
+        frame,
+        ["الجامعة مؤسسة أكاديمية مستقلة بإشراف وزارة التعليم العالي."],
+    )
+    assert supported.sufficient is True
+
+
+def test_program_examples_scope_question_inherits_previous_user_request():
+    history = [_turn("اذكر لي برنامجين من برامج البكالوريوس.")]
+    frame, plan = build_query_plan(
+        "هل اللي ذكرتهم هم كل البرامج الأكاديمية ولا بس أمثلة؟",
+        history,
+    )
+    assert frame.context_mode == CONTEXT_FOLLOWUP
+    assert frame.degree_level == "bachelor"
+    assert plan.claims[0].canonical_field == "list_scope"
+    assert plan.claims[0].entity is None
+
+
+def test_new_student_claim_query_keeps_registration_stage_anchor():
+    _frame, plan = build_query_plan("كيف أسجل بالجامعة؟", [])
+    assert plan.claims[0].canonical_field == "procedures"
+    assert "طلب الالتحاق للطالب الجديد" in plan.claims[0].retrieval_query
+
+
+def test_agent_allows_only_one_generation_repair():
+    frame, plan = build_query_plan("كيف أسجل بالجامعة؟", [])
+    action = plan_rag_actions(
+        plan,
+        frame,
+        route_query(plan, frame),
+        has_authoritative_evidence=False,
+        safety_directive=False,
+    )
+    assert action.max_generation_attempts == 2
+
+
+def test_medical_exam_correction_and_degree_reply_keep_original_entity():
+    first = _turn("هل يوجد امتحان خاص بالطب؟")
+    correction_frame, correction_plan = build_query_plan(
+        "لا، قبل التخصص هل يوجد امتحان قبل التخصص؟", [first]
+    )
+    assert correction_frame.context_mode == CONTEXT_CORRECTION
+    assert "الطب" in correction_plan.standalone_query
+    assert correction_plan.claims[0].entity == "الطب"
+
+    history = [
+        first,
+        _turn("لا، قبل التخصص هل يوجد امتحان قبل التخصص؟"),
+    ]
+    degree_frame, degree_plan = build_query_plan("بكالوريوس", history)
+    assert degree_frame.context_mode == CONTEXT_FOLLOWUP
+    assert "الطب" in degree_plan.standalone_query
+    assert degree_frame.degree_level == "bachelor"
 
 
 def test_explicit_previous_answer_reference_has_its_own_context_mode():

@@ -40,6 +40,9 @@ _STRUCTURED_ENTITY_LEAVES = (
 )
 _GRAD_TERMS = ("ماجستير", "الماجستير", "دكتوراه", "الدكتوراه", "اطروحه", "أطروحة")
 _URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>{}\[\]\"'`]+", re.IGNORECASE)
+_MALFORMED_URL_RE = re.compile(
+    r"\bhttps?:/(?!/)[^\s<>{}\[\]\"'`]+", re.IGNORECASE
+)
 _EMAIL_RE = re.compile(
     r"(?<![\w.+-])[\w.%+-]+@[\w.-]+\.[A-Za-z\u0600-\u06ff]{2,}",
     re.IGNORECASE,
@@ -414,6 +417,49 @@ def unsupported_urls(answer: str, sources: Iterable[str]) -> List[str]:
     ]
 
 
+def malformed_urls(answer: str) -> List[str]:
+    """URL-like text with one slash is never a usable link, even if copied."""
+    return [
+        match.group(0).rstrip(".,،؛;:!?؟)]}»\"'")
+        for match in _MALFORMED_URL_RE.finditer(answer)
+    ]
+
+
+def unsupported_medicine_exam_claim(
+    question: str, answer: str, sources: Iterable[str]
+) -> bool:
+    """Do not turn the diploma comprehensive exam into a medicine exam."""
+    norm_question = normalize_arabic(question)
+    if (
+        "طب" not in norm_question
+        or not any(mark in norm_question for mark in ("امتحان", "اختبار"))
+    ):
+        return False
+    norm_answer = normalize_arabic(answer)
+    asserts_exam = (
+        norm_answer.startswith("نعم")
+        or any(
+            mark in norm_answer
+            for mark in (
+                "يوجد امتحان خاص", "يوجد اختبار خاص",
+                "يتطلب امتحان", "يتطلب اختبار",
+            )
+        )
+    )
+    if not asserts_exam:
+        return False
+    direct_marks = (
+        "امتحان قبول الطب", "اختبار قبول الطب",
+        "امتحان خاص بالطب", "اختبار خاص بالطب",
+        "امتحان قبل تخصص الطب", "اختبار قبل تخصص الطب",
+    )
+    return not any(
+        "طب" in normalize_arabic(source)
+        and any(mark in normalize_arabic(source) for mark in direct_marks)
+        for source in sources
+    )
+
+
 def unsupported_emails(answer: str, sources: Iterable[str]) -> List[str]:
     source_blob = " ".join(sources) + " " + _TRUSTED_CONTACT_EVIDENCE
     supported = {m.group(0).lower() for m in _EMAIL_RE.finditer(source_blob)}
@@ -564,6 +610,7 @@ def unsupported_workflow_status_claims(
     """Do not invent a success/status signal for an uncertain web workflow."""
     norm_question = normalize_arabic(question)
     if not any(mark in norm_question for mark in (
+        "كيف", "خطوه", "خطوات", "طلب", "بوابه", "تسجيل", "دفع",
         "انحفظ", "حفظ الطلب", "انرسل", "ارسل الطلب", "تاكيد واضح",
         "تأكيد واضح", "حاله الطلب", "حالة الطلب",
     )):
@@ -589,6 +636,31 @@ def unsupported_workflow_status_claims(
             continue
         unsupported.append(marker)
     return unsupported
+
+
+def unsupported_procedure_form_fields(
+    question: str, answer: str, sources: Iterable[str]
+) -> List[str]:
+    """Reject ordinary-looking form fields that were filled in from memory."""
+    norm_question = normalize_arabic(question)
+    if not any(mark in norm_question for mark in (
+        "كيف", "خطوه", "خطوات", "طلب", "بوابه", "تسجيل", "دفع",
+    )):
+        return []
+    evidence = normalize_arabic("\n".join(sources))
+    norm_answer = normalize_arabic(answer)
+    fields = (
+        "الاسم الكامل",
+        "تاريخ الميلاد",
+        "مكان الميلاد",
+        "الجنسية",
+        "عنوان السكن",
+        "العنوان الشخصي",
+    )
+    return [
+        field for field in fields
+        if field in norm_answer and field not in evidence
+    ]
 
 
 def unresolved_external_entry_claim(
@@ -1386,6 +1458,20 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
             "السائل يسأل عن البكالوريوس وجوابك تمحور حول الدراسات العليا — "
             "أجب عن البكالوريوس."
         )
+    malformed = malformed_urls(answer)
+    if malformed:
+        found.append(
+            "قدّمتَ رابطاً بصيغة غير قابلة للفتح: "
+            + "، ".join(malformed)
+            + " — لا تنسخ رابطاً ناقص الشرطة المائلة؛ استخدم رابط https:// "
+            "كاملاً من دليل آخر أو صرّح بأن الرابط المباشر غير متوفر."
+        )
+    if unsupported_medicine_exam_claim(question, answer, evidence):
+        found.append(
+            "حوّلتَ امتحاناً عاماً أو «الامتحان الشامل» الخاص بالتجسير إلى "
+            "امتحان للطب بلا دليل يربط الامتحان بقبول الطب صراحةً — احذف "
+            "هذا الادعاء واذكر أن وجود امتحان خاص قبل التخصص غير موثق."
+        )
     if evidence:
         urls = unsupported_urls(answer, evidence)
         emails = unsupported_emails(answer, evidence)
@@ -1432,6 +1518,16 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
             + "، ".join(unsupported_statuses)
             + " — لا تفترض رسالة نجاح أو حالة طلب؛ وجّه للتحقق من الطلب "
             "في البوابة أو من القبول والتسجيل."
+        )
+    unsupported_form_fields = unsupported_procedure_form_fields(
+        question, answer, evidence
+    )
+    if unsupported_form_fields:
+        found.append(
+            "أضفتَ حقول نموذج إجرائية غير واردة في الدليل: "
+            + "، ".join(unsupported_form_fields)
+            + " — احذف الحقول المعتادة التي استنتجتها من الذاكرة، "
+            "واكتفِ بالحقول والوثائق المذكورة صراحةً."
         )
     mislabelled_guides = mislabelled_guide_as_direct_link(
         question, answer, evidence
