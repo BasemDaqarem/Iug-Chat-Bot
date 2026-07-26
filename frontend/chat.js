@@ -9,14 +9,14 @@
   let auth;
   try { auth = JSON.parse(sessionStorage.getItem("iug_auth") || "null"); } catch (_) {}
   if (!auth || (!auth.token && auth.role !== "guest")) {
-    window.location.replace("index.html");
+    window.location.replace("/app/");
     return;
   }
 
   function endSession(message) {
     try { sessionStorage.removeItem("iug_auth"); } catch (_) {}
     try { sessionStorage.setItem("iug_flash", message || ""); } catch (_) {}
-    window.location.replace("index.html");
+    window.location.replace("/app/");
   }
 
   const el = {
@@ -51,7 +51,7 @@
   el.welcome.textContent = `أهلاً ${firstName} 👋\nأنا مساعد الجامعة الإسلامية بغزة. سأجيبك ضمن صلاحية ${roleNames[role]} فقط.`;
   if (role === "employee" || role === "admin") {
     el.portal.hidden = false;
-    el.portal.href = role === "admin" ? "admin.html" : "employee.html";
+    el.portal.href = role === "admin" ? "/app/admin.html" : "/app/employee.html";
     el.portal.textContent = role === "admin" ? "لوحة الإدارة" : "لوحة العمل";
   }
   const roleChips = document.querySelectorAll(".chip");
@@ -321,7 +321,7 @@
   // ---------- logout ----------
   el.logout.addEventListener("click", () => {
     sessionStorage.removeItem("iug_auth");
-    window.location.replace("index.html");
+    window.location.replace("/app/");
   });
 
   el.input.focus();
