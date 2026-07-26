@@ -63,17 +63,70 @@ class RoutingContractTests(unittest.TestCase):
         self.assertEqual(app_slash.status_code, 307)
         self.assertEqual(app_slash.headers["location"], "/app/")
 
-    def test_browser_and_static_404s_are_html(self):
-        for path in ("/missing-page", "/app/missing-page"):
+    def test_unknown_browser_route_outside_app_uses_html_404(self):
+        response = self.client.get(
+            "/missing-page",
+            headers={"Accept": "text/html"},
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertIn("text/html", response.headers["content-type"])
+        self.assertIn("الصفحة غير موجودة", response.text)
+        self.assertIn("no-store", response.headers["cache-control"])
+
+    def test_valid_app_pages_are_served_without_fallback(self):
+        for path in ("/app/", "/app/chat.html"):
             with self.subTest(path=path):
                 response = self.client.get(
                     path,
                     headers={"Accept": "text/html"},
+                    follow_redirects=False,
                 )
-                self.assertEqual(response.status_code, 404)
+                self.assertEqual(response.status_code, 200)
                 self.assertIn("text/html", response.headers["content-type"])
-                self.assertIn("الصفحة غير موجودة", response.text)
+
+    def test_unknown_app_document_routes_fall_back_to_portal(self):
+        paths = (
+            "/app/!@#3",
+            "/app/dfgdfg8d",
+            "/app/chat.htmlظبييبل",
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                response = self.client.get(
+                    path,
+                    headers={"Accept": "text/html"},
+                    follow_redirects=False,
+                )
+                self.assertEqual(response.status_code, 307)
+                self.assertEqual(response.headers["location"], "/app/")
                 self.assertIn("no-store", response.headers["cache-control"])
+
+    def test_document_fallback_supports_fetch_metadata_and_query_strings(self):
+        response = self.client.get(
+            "/app/not-a-page?source=bookmark",
+            headers={
+                "Accept": "*/*",
+                "Sec-Fetch-Dest": "document",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(response.status_code, 307)
+        self.assertEqual(
+            response.headers["location"],
+            "/app/?source=bookmark",
+        )
+
+    def test_missing_static_asset_does_not_redirect_to_html(self):
+        response = self.client.get(
+            "/app/missing.js",
+            headers={
+                "Accept": "*/*",
+                "Sec-Fetch-Dest": "script",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn("location", response.headers)
 
     def test_api_404_and_405_keep_json_error_contract(self):
         missing = self.client.get(

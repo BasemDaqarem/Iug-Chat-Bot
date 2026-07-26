@@ -1,7 +1,8 @@
 """Frontend routing and static-asset cache policy.
 
-Human-friendly aliases redirect to the existing static pages. Unknown browser
-routes get an HTML 404, while API paths remain under the JSON error contract.
+Human-friendly aliases redirect to the existing static pages. Unknown page
+routes below /app return to the portal, while API paths remain under the JSON
+error contract.
 """
 
 from pathlib import Path
@@ -10,6 +11,8 @@ from urllib.parse import parse_qs
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 
 _CANONICAL_ALIASES = {
@@ -40,10 +43,19 @@ FRONTEND_ALIASES = {
 
 
 class FrontendStaticFiles(StaticFiles):
-    """Keep HTML fresh and cache explicitly versioned assets aggressively."""
+    """Serve frontend files with a browser-only fallback to the portal."""
 
     async def get_response(self, path, scope):
-        response = await super().get_response(path, scope)
+        try:
+            response = await super().get_response(path, scope)
+        except StarletteHTTPException as exc:
+            if exc.status_code == 404 and _is_document_request(scope):
+                return _portal_fallback(scope)
+            raise
+
+        if response.status_code == 404 and _is_document_request(scope):
+            return _portal_fallback(scope)
+
         content_type = response.headers.get("content-type", "")
         query = parse_qs(scope.get("query_string", b"").decode("ascii", "ignore"))
 
@@ -56,6 +68,30 @@ class FrontendStaticFiles(StaticFiles):
         else:
             response.headers["Cache-Control"] = "public, max-age=3600, must-revalidate"
         return response
+
+
+def _is_document_request(scope) -> bool:
+    headers = Headers(scope=scope)
+    return (
+        headers.get("sec-fetch-dest", "").lower() == "document"
+        or "text/html" in headers.get("accept", "").lower()
+    )
+
+
+def _portal_fallback(scope) -> RedirectResponse:
+    target = "/app/"
+    query = scope.get("query_string", b"").decode("ascii", "ignore")
+    if query:
+        target = f"{target}?{query}"
+    return RedirectResponse(
+        url=target,
+        status_code=307,
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 def _is_api_path(path: str) -> bool:
