@@ -15,6 +15,7 @@ from contextlib import asynccontextmanager
 from typing import Optional
 
 from fastapi import FastAPI
+from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import auth as auth_service, config
@@ -119,6 +120,10 @@ def create_app(bot: Optional[IUGChatbot] = None) -> FastAPI:
     app.include_router(cache.router, prefix="/api")
     app.include_router(admin.router, prefix="/api")
     app.include_router(portal.router, prefix="/api")
+
+    @app.get("/", include_in_schema=False)
+    async def frontend_root() -> RedirectResponse:
+        return RedirectResponse(url="/app/", status_code=307)
 
     # Premium auth UI (static, offline) — served at /app/ (mounted last so it
     # never shadows the /api and /health routes above). No-cache so a frontend

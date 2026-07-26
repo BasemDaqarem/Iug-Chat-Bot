@@ -400,6 +400,11 @@ class TestErrorEnvelope(ApiBase):
 
 class TestStaticFrontend(ApiBase):
 
+    def test_root_redirects_to_frontend(self):
+        r = self.client.get("/", follow_redirects=False)
+        self.assertEqual(r.status_code, 307)
+        self.assertEqual(r.headers["location"], "/app/")
+
     def test_frontend_served_with_no_store(self):
         # Guards the root cause of "login works but doesn't redirect": the
         # frontend must never be cached, so a JS update is always picked up.
