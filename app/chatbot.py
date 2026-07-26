@@ -202,6 +202,10 @@ class IUGChatbot:
         try:
             self._kb.load()
             self._uploaded.load_all()
+            # Load the last trusted policy immediately, then refresh Mongo
+            # in the background. Chat/startup never wait for this database.
+            file_catalog.load_persisted_runtime_governance()
+            file_catalog.schedule_runtime_governance_refresh()
             if not self._kb.index_ready or not self._uploaded.index_ready:
                 failed = ", ".join(self._uploaded.failed_sources) or "unknown"
                 raise RuntimeError(
@@ -235,6 +239,9 @@ class IUGChatbot:
             and self._kb.index_ready
             and self._uploaded.index_ready
         )
+        mongo_governance = file_catalog.runtime_governance_snapshot(
+            schedule_refresh=False
+        )["diagnostics"]
         return {
             "status": "ready" if index_ready else (
                 "failed" if self._readiness_state == "failed" else "starting"
@@ -251,6 +258,7 @@ class IUGChatbot:
             "initialization_error": self._initialization_error,
             "initialization_started_at": self._initialization_started_at,
             "ready_at": self._ready_at,
+            "mongo_governance": mongo_governance,
         }
 
     def ensure_ready(self) -> None:
@@ -423,11 +431,34 @@ class IUGChatbot:
         user_message: str,
         *,
         max_tokens: int | None = None,
+        component: str = "answer_generation",
     ) -> str:
         """Generate and normalize an answer without mutating chat history."""
-        return self._strip_markdown_tables(
-            chat_completion(system, user_message, max_tokens=max_tokens)
-        )
+        started = time.perf_counter()
+        try:
+            answer = self._strip_markdown_tables(
+                chat_completion(system, user_message, max_tokens=max_tokens)
+            )
+        except Exception as exc:
+            retrieval.record_trace({
+                "scope": "llm_completion",
+                "component": component,
+                "status": "error",
+                "latency_ms": round(
+                    (time.perf_counter() - started) * 1000
+                ),
+                "error_type": type(exc).__name__,
+                "max_tokens": max_tokens or config.LLM_MAX_TOKENS,
+            })
+            raise
+        retrieval.record_trace({
+            "scope": "llm_completion",
+            "component": component,
+            "status": "applied",
+            "latency_ms": round((time.perf_counter() - started) * 1000),
+            "max_tokens": max_tokens or config.LLM_MAX_TOKENS,
+        })
+        return answer
 
     def _memory_block(
         self,
@@ -816,6 +847,10 @@ class IUGChatbot:
             "scholarship_retention": ["scholarship", "scholarship_policy"],
             "procedures": ["procedure", "payment_method", "faq"],
             "documents": ["procedure", "faq", "admission_rule"],
+            "requirements": [
+                "academic_program", "program_catalog", "admission_rule",
+                "admission_knowledge", "faq", "procedure",
+            ],
         }
         scope = getattr(claim, "scope", {}) or {}
         raw_entity = getattr(claim, "entity", None)
@@ -846,6 +881,9 @@ class IUGChatbot:
             # Reuse HEAD's cleanup for non-fee claims; fee claims deliberately
             # defer entity binding to HEAD's anti-starvation path above.
             "entity": filter_entity,
+            "strict_entity": bool(
+                filter_entity and field_name == "requirements"
+            ),
         }
 
     @staticmethod
@@ -1192,6 +1230,7 @@ class IUGChatbot:
             system,
             user_message,
             max_tokens=max_tokens,
+            component="answer_repair",
         )
 
     def _generate_validated_answer(
@@ -1226,6 +1265,7 @@ class IUGChatbot:
             prepared["system"],
             user_message,
             max_tokens=generation_max_tokens,
+            component="answer_generation",
         )
         generation_count = 1
         max_generation_attempts = int(
@@ -1339,6 +1379,17 @@ class IUGChatbot:
         issues = answer_issues(answer)
         post_retry_issues: list[str] = []
         safe_llm_fallback = False
+
+        def _is_workflow_status_issue(issue: str) -> bool:
+            """Distinguish a fabricated save/submission status from a UI label.
+
+            Both diagnostics contain the words ``حالة واجهة``.  Treating a
+            harmless invented label as a missing save-status signal discarded
+            the otherwise grounded registration steps and replaced the whole
+            answer with a generic "review your request" fallback.
+            """
+            return "لإثبات حفظ أو إرسال الطلب" in issue
+
         if issues:
             unresolved_external_policy = any(
                 "سياسة دخول/تأشيرة" in issue for issue in issues
@@ -1362,7 +1413,19 @@ class IUGChatbot:
                 for issue in issues
             )
             workflow_status_gap = any(
-                "حالة واجهة" in issue for issue in issues
+                _is_workflow_status_issue(issue) for issue in issues
+            )
+            normalized_question = normalize_arabic(question)
+            workflow_status_question = any(
+                marker in normalized_question
+                for marker in (
+                    "انحفظ", "حفظ الطلب", "انرسل", "ارسل الطلب",
+                    "تاكيد واضح", "تأكيد واضح", "حاله الطلب", "حالة الطلب",
+                )
+            )
+            ui_label_gap = any(
+                "تسمية أو حالة واجهة غير موجودة حرفياً" in issue
+                for issue in issues
             )
             if unresolved_refund_policy:
                 safe_evidence = (
@@ -1410,11 +1473,40 @@ class IUGChatbot:
                 post_retry_issues = answer_issues(answer)
             elif workflow_status_gap:
                 safe_evidence = (
-                    "لا تعرض الأدلة المسترجعة علامة واجهة محددة تثبت حفظ "
-                    "أو إرسال الطلب. أجب عن هذه الفجوة فقط: يراجع المستخدم "
-                    "طلبه في البوابة، وإذا بقي الأمر غير واضح يتواصل مع "
-                    "عمادة القبول والتسجيل لتأكيد الاستلام. لا تذكر رسالة "
-                    "نجاح أو زرًا أو حالة طلب بعينها."
+                    (
+                        "لا تعرض الأدلة المسترجعة علامة واجهة محددة تثبت حفظ "
+                        "أو إرسال الطلب. أجب عن هذه الفجوة فقط: يراجع المستخدم "
+                        "طلبه في البوابة، وإذا بقي الأمر غير واضح يتواصل مع "
+                        "عمادة القبول والتسجيل لتأكيد الاستلام. لا تذكر رسالة "
+                        "نجاح أو زرًا أو حالة طلب بعينها."
+                    )
+                    if workflow_status_question
+                    else (
+                        "أجب بالخطوات المسندة أدناه واحذف فقط أي رسالة نجاح "
+                        "أو إشعار أو حالة طلب لم يذكرها الدليل. لا تستبدل "
+                        "الخطوات بجواب عام عن التحقق من الطلب.\n\n"
+                        + "\n\n".join(prepared["chunks"])
+                    )
+                )
+                answer = self._safe_llm_answer(
+                    question,
+                    safe_evidence,
+                    max_tokens=generation_max_tokens,
+                    strict=True,
+                )
+                generation_count += 1
+                safe_llm_fallback = True
+                post_retry_issues = answer_issues(answer)
+            elif ui_label_gap:
+                safe_evidence = (
+                    "أجب بالخطوات الإجرائية المسندة أدناه، لكن لا تحوّل وصف "
+                    "الإجراء إلى اسم زر أو شاشة، ولا تضع أسماء واجهة بين "
+                    "علامات اقتباس إلا إذا وصفها الدليل صراحةً كزر أو صفحة. "
+                    "يمكنك صياغة الأفعال مباشرةً مثل: عبّئ البيانات، اختر "
+                    "التخصص، وأرفق الوثائق. لا تفصّل «البيانات المطلوبة» "
+                    "إلى الاسم أو تاريخ الميلاد أو أي حقول معتادة لم يسمها "
+                    "الدليل.\n\n"
+                    + "\n\n".join(prepared["chunks"])
                 )
                 answer = self._safe_llm_answer(
                     question,
@@ -1461,6 +1553,7 @@ class IUGChatbot:
                     corrective,
                     user_message,
                     max_tokens=generation_max_tokens,
+                    component="answer_repair",
                 )
                 generation_count += 1
                 post_retry_issues = answer_issues(answer)
@@ -1470,7 +1563,7 @@ class IUGChatbot:
                 or "ليس رابطاً" in issue
                 or "رابط دليل/خطوات" in issue
                 or "ادعيتَ أن المعلومة غير موجودة" in issue
-                or "حالة واجهة" in issue
+                or _is_workflow_status_issue(issue)
                 for issue in post_retry_issues
             )
             if (
@@ -1480,7 +1573,8 @@ class IUGChatbot:
                 and generation_count < max_generation_attempts
             ):
                 post_workflow_status_gap = any(
-                    "حالة واجهة" in issue for issue in post_retry_issues
+                    _is_workflow_status_issue(issue)
+                    for issue in post_retry_issues
                 )
                 safe_evidence = (
                     self._source_metadata_fallback(prepared["chunks"])
@@ -1521,7 +1615,8 @@ class IUGChatbot:
                 and generation_count < max_generation_attempts
             ):
                 strict_workflow_gap = workflow_status_gap or any(
-                    "حالة واجهة" in issue for issue in post_retry_issues
+                    _is_workflow_status_issue(issue)
+                    for issue in post_retry_issues
                 )
                 safe_evidence = (
                     self._source_metadata_fallback(prepared["chunks"])
@@ -1619,7 +1714,10 @@ class IUGChatbot:
                     )
                 ),
                 completion=lambda system, user, max_tokens=None: self._complete_llm(
-                    system, user, max_tokens=max_tokens
+                    system,
+                    user,
+                    max_tokens=max_tokens,
+                    component="semantic_verifier",
                 ),
                 max_tokens=config.SEMANTIC_VERIFIER_MAX_TOKENS,
                 max_evidence_chars=(
@@ -1674,6 +1772,7 @@ class IUGChatbot:
                         corrective,
                         user_message,
                         max_tokens=generation_max_tokens,
+                        component="answer_repair",
                     )
                     generation_count += 1
                     semantic_repair = True
@@ -1699,7 +1798,10 @@ class IUGChatbot:
                                 )
                             ),
                             completion=lambda system, user, max_tokens=None: self._complete_llm(
-                                system, user, max_tokens=max_tokens
+                                system,
+                                user,
+                                max_tokens=max_tokens,
+                                component="semantic_verifier",
                             ),
                             max_tokens=config.SEMANTIC_VERIFIER_MAX_TOKENS,
                             max_evidence_chars=(
@@ -1821,6 +1923,169 @@ class IUGChatbot:
             "generation_latency_ms": generation_latency_ms,
         }
 
+    @staticmethod
+    def _timing_breakdown(
+        events: list[dict],
+        *,
+        retrieval_latency_ms: int,
+        total_latency_ms: int,
+    ) -> dict:
+        """Aggregate non-overlapping provider timings from trace events."""
+        external_scopes = {
+            "query_embeddings", "reranker", "llm_completion"
+        }
+        external_events = [
+            event for event in events
+            if event.get("scope") in external_scopes
+        ]
+
+        def event_ms(event: dict) -> int:
+            value = event.get("latency_ms")
+            return int(value) if isinstance(value, (int, float)) else 0
+
+        def by_phase(values: list[dict]) -> dict[str, int]:
+            result: dict[str, int] = {}
+            for event in values:
+                phase = str(event.get("phase") or "unattributed")
+                result[phase] = result.get(phase, 0) + event_ms(event)
+            return result
+
+        embedding_events = [
+            event for event in events
+            if event.get("scope") == "query_embeddings"
+        ]
+        reranker_events = [
+            event for event in events
+            if event.get("scope") == "reranker"
+        ]
+        llm_events = [
+            event for event in events
+            if event.get("scope") == "llm_completion"
+        ]
+        mongo_events = [
+            event for event in events
+            if event.get("scope") == "mongo_governance_cache"
+        ]
+        llm_components: dict[str, dict] = {}
+        for event in llm_events:
+            component = str(event.get("component") or "unspecified")
+            item = llm_components.setdefault(component, {
+                "calls": 0,
+                "total_ms": 0,
+                "error_count": 0,
+            })
+            item["calls"] += 1
+            item["total_ms"] += event_ms(event)
+            item["error_count"] += int(event.get("status") == "error")
+
+        phase_external = by_phase(external_events)
+        retrieval_external_ms = phase_external.get("retrieval", 0)
+        answer_external_ms = phase_external.get("answer_pipeline", 0)
+        answer_pipeline_ms = max(0, total_latency_ms - retrieval_latency_ms)
+        external_total_ms = sum(event_ms(event) for event in external_events)
+        return {
+            "total_ms": total_latency_ms,
+            "phases": {
+                "retrieval": {
+                    "wall_ms": retrieval_latency_ms,
+                    "external_services_ms": retrieval_external_ms,
+                    "local_and_uninstrumented_ms": max(
+                        0, retrieval_latency_ms - retrieval_external_ms
+                    ),
+                },
+                "answer_pipeline": {
+                    "wall_ms": answer_pipeline_ms,
+                    "external_services_ms": answer_external_ms,
+                    "local_and_uninstrumented_ms": max(
+                        0, answer_pipeline_ms - answer_external_ms
+                    ),
+                },
+            },
+            "embedding": {
+                "events": len(embedding_events),
+                "provider_calls": sum(
+                    int(event.get("provider_call_count") or 0)
+                    for event in embedding_events
+                ),
+                "query_count": sum(
+                    int(event.get("query_count") or 0)
+                    for event in embedding_events
+                ),
+                "cache_hits": sum(
+                    int(event.get("cache_hit_count") or 0)
+                    for event in embedding_events
+                ),
+                "cache_misses": sum(
+                    int(event.get("cache_miss_count") or 0)
+                    for event in embedding_events
+                ),
+                "total_ms": sum(event_ms(event) for event in embedding_events),
+                "by_phase_ms": by_phase(embedding_events),
+                "error_count": sum(
+                    int(event.get("status") == "error")
+                    for event in embedding_events
+                ),
+            },
+            "reranker": {
+                "calls": sum(
+                    int(isinstance(event.get("latency_ms"), (int, float)))
+                    for event in reranker_events
+                ),
+                "total_ms": sum(event_ms(event) for event in reranker_events),
+                "by_phase_ms": by_phase(reranker_events),
+                "error_count": sum(
+                    int(event.get("status") in {
+                        "error_fallback", "empty_fallback"
+                    })
+                    for event in reranker_events
+                ),
+            },
+            "llm": {
+                "calls": len(llm_events),
+                "total_ms": sum(event_ms(event) for event in llm_events),
+                "by_phase_ms": by_phase(llm_events),
+                "components": llm_components,
+                "error_count": sum(
+                    int(event.get("status") == "error")
+                    for event in llm_events
+                ),
+            },
+            "mongo_governance": {
+                "lookups": len(mongo_events),
+                "lookup_total_ms": sum(
+                    event_ms(event) for event in mongo_events
+                ),
+                "by_phase_ms": by_phase(mongo_events),
+                "cache_hits": sum(
+                    int(bool(event.get("cache_hit")))
+                    for event in mongo_events
+                ),
+                "statuses": [
+                    event.get("status") for event in mongo_events
+                ],
+                "last_refresh_ms": max(
+                    (
+                        int(event.get("last_refresh_ms") or 0)
+                        for event in mongo_events
+                    ),
+                    default=0,
+                ),
+                "last_error": next(
+                    (
+                        event.get("last_error")
+                        for event in reversed(mongo_events)
+                        if event.get("last_error")
+                    ),
+                    None,
+                ),
+            },
+            "external_services_total_ms": external_total_ms,
+            "local_and_uninstrumented_total_ms": max(
+                0, total_latency_ms - external_total_ms
+            ),
+            "trace_event_count": len(events),
+        }
+
     def _build_trace_summary(
         self,
         *,
@@ -1900,6 +2165,11 @@ class IUGChatbot:
             "*" if allowed_collections is None
             else "\x00".join(sorted(allowed_collections))
         )
+        timing_breakdown = self._timing_breakdown(
+            events,
+            retrieval_latency_ms=retrieval_latency_ms,
+            total_latency_ms=total_latency_ms,
+        )
         return {
             "trace_id": trace_id,
             "pipeline_version": config.RAG_PIPELINE_VERSION,
@@ -1954,6 +2224,7 @@ class IUGChatbot:
                 "generation": validation.get("generation_latency_ms", 0),
                 "total": total_latency_ms,
             },
+            "timing_breakdown": timing_breakdown,
             "error_type": error_type,
         }
 
@@ -1985,49 +2256,57 @@ class IUGChatbot:
         trace_token = retrieval.begin_trace()
         turn_started = time.perf_counter()
         retrieval_started = time.perf_counter()
+        retrieval_latency_ms: int | None = None
         prepared = None
         validation_metadata = None
         try:
             # A publication can complete while retrieval is in progress.  If
             # the generation changed, discard the mixed preparation and retry
             # once before any LLM call; a second change yields a clean 503.
-            for preparation_attempt in range(2):
-                version_before = self.index_version
-                prepared = self._prepare_all_files(
-                    question, session_id, top_k,
-                    private_context=private_context,
-                    allowed_collections=allowed_collections,
-                    role_prompt=role_prompt,
-                    retrieval_question=retrieval_question,
-                    client_history=client_history,
-                    safety_directive=safety_directive,
-                    authoritative_evidence=authoritative_evidence,
-                )
-                version_after = self.index_version
-                if version_before == version_after:
-                    prepared["retrieval_metadata"]["index_version"] = version_after
-                    prepared["retrieval_metadata"]["index_refresh_retry"] = bool(
-                        preparation_attempt
+            with retrieval.trace_phase("retrieval"):
+                for preparation_attempt in range(2):
+                    version_before = self.index_version
+                    prepared = self._prepare_all_files(
+                        question, session_id, top_k,
+                        private_context=private_context,
+                        allowed_collections=allowed_collections,
+                        role_prompt=role_prompt,
+                        retrieval_question=retrieval_question,
+                        client_history=client_history,
+                        safety_directive=safety_directive,
+                        authoritative_evidence=authoritative_evidence,
                     )
-                    break
-                retrieval.record_trace({
-                    "scope": "index_consistency",
-                    "status": "version_changed_retry",
-                    "attempt": preparation_attempt + 1,
-                })
-            else:
-                raise ServiceNotReadyError(
-                    "تزامن السؤال مع تحديث متكرر للفهرس؛ أعد المحاولة بعد لحظة."
-                )
+                    version_after = self.index_version
+                    if version_before == version_after:
+                        prepared["retrieval_metadata"][
+                            "index_version"
+                        ] = version_after
+                        prepared["retrieval_metadata"][
+                            "index_refresh_retry"
+                        ] = bool(preparation_attempt)
+                        break
+                    retrieval.record_trace({
+                        "scope": "index_consistency",
+                        "status": "version_changed_retry",
+                        "attempt": preparation_attempt + 1,
+                    })
+                else:
+                    raise ServiceNotReadyError(
+                        "تزامن السؤال مع تحديث متكرر للفهرس؛ "
+                        "أعد المحاولة بعد لحظة."
+                    )
             retrieval_latency_ms = round(
                 (time.perf_counter() - retrieval_started) * 1000
             )
-            answer, q_vec, validation_metadata = self._generate_validated_answer(
-                prepared,
-                question,
-                session_id,
-                client_history=client_history,
-            )
+            with retrieval.trace_phase("answer_pipeline"):
+                answer, q_vec, validation_metadata = (
+                    self._generate_validated_answer(
+                        prepared,
+                        question,
+                        session_id,
+                        client_history=client_history,
+                    )
+                )
         except Exception as exc:
             events = retrieval.end_trace(trace_token)
             trace_summary = self._build_trace_summary(
@@ -2038,8 +2317,12 @@ class IUGChatbot:
                 prepared=prepared,
                 validation_metadata=validation_metadata,
                 events=events,
-                retrieval_latency_ms=round(
-                    (time.perf_counter() - retrieval_started) * 1000
+                retrieval_latency_ms=(
+                    retrieval_latency_ms
+                    if retrieval_latency_ms is not None
+                    else round(
+                        (time.perf_counter() - retrieval_started) * 1000
+                    )
                 ),
                 total_latency_ms=round(
                     (time.perf_counter() - turn_started) * 1000
@@ -2049,6 +2332,37 @@ class IUGChatbot:
             log.info("RAG_TRACE %s", json.dumps(
                 trace_summary, ensure_ascii=False, sort_keys=True
             ))
+            details = getattr(exc, "details", None)
+            if isinstance(details, dict):
+                details.setdefault("trace_id", trace_id)
+                details.setdefault(
+                    "timing_breakdown",
+                    trace_summary["timing_breakdown"],
+                )
+                # Rejected answers need the same safe, redacted retrieval
+                # diagnostics as accepted answers; otherwise a benchmark can
+                # report only "ERROR" and cannot identify the earliest layer.
+                details.setdefault("diagnostic_trace", trace_summary)
+                prepared_metadata = (
+                    (prepared or {}).get("retrieval_metadata", {})
+                )
+                details.setdefault("retrieval_metadata", {
+                    key: prepared_metadata.get(key)
+                    for key in (
+                        "registration_stage",
+                        "registration_stage_filter_applied",
+                        "list_scope_followup",
+                        "exact_resources_removed",
+                        "query_plan",
+                        "conversation_frame",
+                        "evidence_contract",
+                        "claim_coverage",
+                        "retrieval_attempts",
+                        "semantic_planner",
+                        "rerank_status",
+                    )
+                    if key in prepared_metadata
+                })
             raise
 
         events = retrieval.end_trace(trace_token)
@@ -2086,6 +2400,10 @@ class IUGChatbot:
         retrieval_metadata = dict(prepared.get("retrieval_metadata", {}))
         retrieval_metadata.update(validation_metadata)
         retrieval_metadata["trace_id"] = trace_id
+        retrieval_metadata["latency_ms"] = trace_summary["latency_ms"]
+        retrieval_metadata["timing_breakdown"] = trace_summary[
+            "timing_breakdown"
+        ]
         retrieval_metadata["diagnostic_trace"] = trace_summary
         result = {
             "answer": answer,
@@ -2115,6 +2433,24 @@ class IUGChatbot:
         the two can never drift. Deterministic services prepare evidence only;
         the returned plan always has kind="llm" so every user turn reaches the LLM."""
         self.ensure_ready()
+        mongo_lookup_started = time.perf_counter()
+        governance_snapshot = file_catalog.runtime_governance_snapshot()
+        mongo_lookup_ms = round(
+            (time.perf_counter() - mongo_lookup_started) * 1000
+        )
+        mongo_diagnostics = dict(
+            governance_snapshot.get("diagnostics") or {}
+        )
+        mongo_diagnostics["lookup_ms"] = mongo_lookup_ms
+        retrieval.record_trace({
+            "scope": "mongo_governance_cache",
+            "status": mongo_diagnostics.get("status"),
+            "latency_ms": mongo_lookup_ms,
+            "cache_hit": mongo_diagnostics.get("cache_hit", False),
+            "cache_age_ms": mongo_diagnostics.get("cache_age_ms"),
+            "last_refresh_ms": mongo_diagnostics.get("last_refresh_ms", 0),
+            "last_error": mongo_diagnostics.get("last_error"),
+        })
         # Every route ends in one LLM generation.  Deterministic components
         # may prepare authoritative evidence, but never return the final answer.
         history = client_history if client_history is not None else self.get_history(session_id)
@@ -2150,7 +2486,10 @@ class IUGChatbot:
                 recent_user_turns=recent_user_turns,
                 evidence_gaps=evidence_gaps,
                 completion=lambda system, user, max_tokens=None: self._complete_llm(
-                    system, user, max_tokens=max_tokens
+                    system,
+                    user,
+                    max_tokens=max_tokens,
+                    component="semantic_planner",
                 ),
                 max_tokens=config.SEMANTIC_PLANNER_MAX_TOKENS,
             )
@@ -2181,6 +2520,25 @@ class IUGChatbot:
             plan.unresolved_clauses = []
         domain_route = route_query(plan, frame)
         authoritative = list(authoritative_evidence or [])
+        list_scope_followup = False
+        if (
+            query_rewrite.asks_if_prior_list_is_complete(question)
+            and history
+        ):
+            latest_user_turn = next((
+                str(turn.get("user") or "").strip()
+                for turn in reversed(history[-5:])
+                if sessions_mod.is_fresh(turn)
+                and str(turn.get("user") or "").strip()
+            ), "")
+            if query_rewrite.is_bounded_list_request(latest_user_turn):
+                list_scope_followup = True
+                authoritative.append(
+                    "[نطاق طلب سابق موثوق من كلام المستخدم]\n"
+                    "طلب المستخدم في دوره السابق عدداً محدوداً من البرامج/العناصر؛ "
+                    "لذلك ما عُرض كان أمثلةً بعدد طلبه، وليس قائمة الجامعة الكاملة. "
+                    "لا تعتبر أسماء جواب المساعد السابق دليلاً على حقائق البرامج."
+                )
         if conversation_only:
             authoritative.append(
                 "[سياق محادثة موثوق]\n"
@@ -2217,6 +2575,7 @@ class IUGChatbot:
             agent_plan.use_structured_lookup
             and not safety_directive
             and not conversation_only
+            and not list_scope_followup
             and not plan.requires_clarification
         ):
             structured_query = " ".join(
@@ -2607,6 +2966,21 @@ class IUGChatbot:
                         + [c for c in relevant_chunks if c not in seen]
                     )
 
+        registration_stage_filter_applied = False
+        exact_resources_removed = 0
+
+        def _filter_registration_stage(values: list[str]) -> list[str]:
+            nonlocal registration_stage_filter_applied
+            filtered, applied = query_rewrite.prefer_registration_stage_chunks(
+                search_question, values
+            )
+            registration_stage_filter_applied = (
+                registration_stage_filter_applied or applied
+            )
+            return filtered
+
+        relevant_chunks = _filter_registration_stage(relevant_chunks)
+
         # ── وعي المرحلة الأكاديمية ──
         # سجلات رسوم الدراسات العليا (65 سجلاً غنياً بكلمات «برامج/تخصصات»)
         # كانت تبتلع أسئلة البكالوريوس: «ما برامج كلية العلوم؟» أجاب بماجستير،
@@ -2616,6 +2990,11 @@ class IUGChatbot:
         asked_level = (query_rewrite.detect_degree_level(base_question)
                        or active_constraints.get("degree")
                        or query_rewrite.detect_degree_level(search_question))
+        if (
+            asked_level is None
+            and query_rewrite.is_study_plan_query(base_question)
+        ):
+            asked_level = "bachelor"
 
         def _chunk_level(chunk: str) -> str | None:
             # مسار iug_kb_v2 أولاً: الملف الواحد يخلط البكالوريوس بالدراسات
@@ -2750,6 +3129,17 @@ class IUGChatbot:
                 relevant_chunks, _ = query_rewrite.prefer_exact_role_chunks(
                     search_question, relevant_chunks
                 )
+            relevant_chunks = _filter_registration_stage(relevant_chunks)
+
+        # Exact identifiers are projected by claim.  A procedural question
+        # that did not request a link/contact must not expose malformed or
+        # unrelated identifiers to either generation or validation.
+        relevant_chunks, exact_resources_removed = (
+            query_rewrite.project_requested_exact_resources(
+                relevant_chunks,
+                frame.requested_fields,
+            )
+        )
 
         structured_projection = project_structured_evidence(
             domain_route, relevant_chunks
@@ -2783,11 +3173,11 @@ class IUGChatbot:
             metadata = self._uploaded.candidate_metadata_for_chunks(values)
             source_recency = (
                 {} if config.API_ENV == "testing"
-                else file_catalog.recency_map()
+                else governance_snapshot["recency"]
             )
             conflict_overrides = (
                 {} if config.API_ENV == "testing"
-                else file_catalog.fact_resolution_map()
+                else governance_snapshot["fact_resolutions"]
             )
             result = deduplicate_evidence(
                 values,
@@ -2955,6 +3345,14 @@ class IUGChatbot:
                         allowed_collections,
                     )
                 extra_chunks = _filter_excluded_chunks(extra_chunks)
+                extra_chunks = _filter_registration_stage(extra_chunks)
+                extra_chunks, retry_resources_removed = (
+                    query_rewrite.project_requested_exact_resources(
+                        extra_chunks,
+                        frame.requested_fields,
+                    )
+                )
+                exact_resources_removed += retry_resources_removed
                 known = set(relevant_chunks)
                 additions = [chunk for chunk in extra_chunks if chunk not in known]
                 if additions:
@@ -3047,6 +3445,29 @@ class IUGChatbot:
                 "مباشرة. اذكر فقط آخر معلومة واردة وتاريخ تحققها إن وُجد، "
                 "وقل إنها لا تثبت الحالة الحالية، ثم وجّه إلى الرابط الرسمي "
                 "الموجود في الدليل. غياب تحديث ليس نفياً ولا إثباتاً."
+            )
+        if (
+            query_rewrite.registration_stage(search_question)
+            == "new_student_application"
+        ):
+            dynamic_instructions.append(
+                "المقصود تقديم طلب التحاق لطالب جديد، لا التسجيل الفصلي "
+                "للمساقات ولا تفعيل Moodle. اشرح مرحلة الطالب الجديد فقط، "
+                "ولا تعرض روابط أو خطوات أنظمة الطالب الحالي."
+            )
+        norm_exam_question = normalize_arabic(search_question)
+        if (
+            "طب" in norm_exam_question
+            and any(
+                marker in norm_exam_question
+                for marker in ("امتحان", "اختبار")
+            )
+        ):
+            dynamic_instructions.append(
+                "لا تعتبر «الامتحان الشامل» امتحان قبول للطب؛ الشامل في "
+                "الأدلة مرتبط بالتجسير/الدبلوم، والطب مستثنى من ذلك المسار. "
+                "لا تثبت وجود امتحان قبل تخصص الطب إلا بدليل يربط الامتحان "
+                "بالطب ومرحلة القبول نفسها صراحةً."
             )
 
         prompt_route = (
@@ -3205,6 +3626,14 @@ class IUGChatbot:
             "rerank_attempted": rerank_attempted,
             "rerank_status": rerank_status,
             "exact_role_focus_applied": role_focus_applied,
+            "registration_stage": query_rewrite.registration_stage(
+                search_question
+            ),
+            "registration_stage_filter_applied": (
+                registration_stage_filter_applied
+            ),
+            "list_scope_followup": list_scope_followup,
+            "exact_resources_removed": exact_resources_removed,
             "context_chunk_count": len(prompt_chunks),
             "context_chars_before_pack": sum(map(len, validation_chunks)),
             "context_chars_after_pack": sum(map(len, prompt_chunks)),
@@ -3217,8 +3646,11 @@ class IUGChatbot:
             "previous_turn_status": previous_turn.get("status"),
             "index_refresh_failures": self._uploaded.failed_refresh_sources,
             "retrieval_degraded": bool(
-                reranker_failed or self._uploaded.failed_refresh_sources
+                reranker_failed
+                or self._uploaded.failed_refresh_sources
+                or mongo_diagnostics.get("status") == "unavailable"
             ),
+            "mongo_governance": mongo_diagnostics,
             "active_academic_constraints": active_constraints,
             "query_plan": plan.as_metadata(),
             "claim_plan": [claim.as_metadata() for claim in plan.claims],

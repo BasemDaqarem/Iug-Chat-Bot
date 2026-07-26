@@ -16,16 +16,24 @@ from app.text_norm import normalize_arabic, tokenize
 
 
 _FIELD_MARKERS = {
+    "institution_type": (
+        "مؤسسة مستقلة", "مؤسسة أكاديمية مستقلة", "جامعة حكومية",
+        "جامعة خاصة", "جامعة أهلية", "بإشراف وزارة",
+    ),
     "fee": ("رسوم", "سعر", "دينار", "credit_hour_fee", "ثوابت"),
     "requirements": (
         "شرط", "شروط", "متطلبات", "يشترط", "بشرط", "معدل",
-        "علامة", "علامه", "min_high_school",
+        "علامة", "علامه", "min_high_school", "امتحان", "اختبار",
     ),
     "link": ("https://", "رابط", "بوابة", "صفحة"),
     "contact": ("@", "بريد", "هاتف", "تواصل", "+970"),
     "date": ("موعد", "تاريخ", "202", "الفصل"),
     "documents": ("وثائق", "أوراق", "شهادة", "صورة", "تصديق"),
     "programs": ("تخصص", "برنامج", "مسار", "كلية", "البرامج:"),
+    "list_scope": (
+        "أمثلة", "امثلة", "عدداً محدوداً", "عددا محدودا",
+        "ليست قائمة الجامعة الكاملة", "ليست القائمة الكاملة",
+    ),
     "source": ("ملف:", "مصدر", "تاريخ إدخال"),
     "admissions": ("قبول", "مفتاح", "min_high_school", "%"),
     "admission_cutoff": (
@@ -65,7 +73,7 @@ _DOMAIN_FIELD = {
 }
 
 _SENSITIVE_FIELDS = {
-    "fee", "requirements", "link", "contact", "date", "documents",
+    "fee", "institution_type", "requirements", "link", "contact", "date", "documents",
     "programs", "admissions", "scholarships", "procedures", "deadlines",
     "contacts", "people", "privacy", "admission_cutoff", "branch",
     "account_access", "scholarship_rate", "scholarship_retention",
@@ -198,6 +206,14 @@ def _claim_entity_terms(value: str | None) -> list[str]:
 def _has_exact_value(field_name: str, text: str) -> bool:
     """Field-aware evidence check; marker presence alone is insufficient."""
     norm = normalize_arabic(text)
+    if field_name == "institution_type":
+        return any(
+            normalize_arabic(mark) in norm
+            for mark in (
+                "مؤسسة مستقلة", "مؤسسة أكاديمية مستقلة", "جامعة حكومية",
+                "جامعة خاصة", "جامعة أهلية",
+            )
+        )
     if field_name == "fee":
         return bool(_NUMBER_RE.search(text)) and any(
             mark in norm
@@ -473,6 +489,7 @@ def build_evidence_contract(
 __all__ = ["EvidenceContract", "build_evidence_contract"]
 
 _FIELD_EXPANSIONS = {
+    "institution_type": "نوع الجامعة مؤسسة مستقلة حكومية خاصة أهلية",
     "fee": "رسوم سعر الساعة الثوابت الفصلية",
     "requirements": "الشروط المتطلبات الأهلية",
     "link": "الرابط الرسمي الصفحة البوابة النموذج",

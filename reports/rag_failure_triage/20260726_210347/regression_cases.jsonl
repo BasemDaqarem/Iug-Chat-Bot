@@ -1,0 +1,6 @@
+{"qid":"T001","question":"هي الجامعة حكومية ولا خاصة ولا أهلية؟","must_include_meaning":"مؤسسة أكاديمية مستقلة","must_not_claim":["حكومية","خاصة"]}
+{"qid":"T002","setup_user":"اذكر لي برنامجين من برامج البكالوريوس.","question":"هل اللي ذكرتهم هم كل البرامج الأكاديمية ولا بس أمثلة؟","must_include_meaning":"أمثلة وليست قائمة كاملة"}
+{"qid":"T003","question":"كيف أسجل بالجامعة؟","must_include_meaning":"طلب التحاق طالب جديد","must_not_include":["Moodle","تسجيل فصلي","تاريخ الميلاد","الاسم الكامل"]}
+{"qid":"T004","question":"كيف بدي أسجل في الجامعة، إيش الخطوات؟","must_not_include":["https://srs.iugaza.edu.ps","https:/srs.iugaza.edu.ps","Moodle"]}
+{"qid":"T005","setup_user":"أنا طالب توجيهي وبدي أقدم على الجامعة.","question":"طيب كيف بدي أسجل؟","must_include_meaning":"تعبئة طلب الالتحاق","must_not_include":["تسجيل المساقات","30 و530","رسالة تأكيد غير موثقة"]}
+{"qid":"payment_scope","question":"كيف بدي أسجل بالجامعة وأدفع المستحقات؟","must_include_meaning":"يسمح باسترجاع مرحلة الدفع لأن المستخدم طلبها"}

@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from app import config, embeddings
+from app import config, embeddings, retrieval
 from app.errors import UpstreamServiceError
 
 
@@ -43,6 +43,36 @@ class TestEmbedThrottle(unittest.TestCase):
         self.assertEqual(vectors[0].shape, (2, 1))
         self.assertTrue(np.array_equal(vectors[0], vectors[2]))
         self.assertTrue(np.array_equal(vectors[1], again[0]))
+
+    def test_query_timing_records_provider_batch_and_cache_hit(self):
+        token = retrieval.begin_trace()
+        try:
+            with retrieval.trace_phase("retrieval"), \
+                 patch.object(config, "CACHE_ENABLED", True), \
+                 patch(
+                     "app.embeddings.embed_texts",
+                     side_effect=lambda texts: np.ones(
+                         (len(texts), 3), dtype=np.float32
+                     ),
+                 ):
+                embeddings.embed_queries(["أ", "ب", "أ"])
+                embeddings.embed_queries(["ب"])
+            events = retrieval.end_trace(token)
+        except Exception:
+            retrieval.end_trace(token)
+            raise
+
+        measured = [
+            event for event in events
+            if event.get("scope") == "query_embeddings"
+        ]
+        self.assertEqual(len(measured), 2)
+        self.assertEqual(measured[0]["provider_call_count"], 1)
+        self.assertEqual(measured[0]["cache_miss_count"], 2)
+        self.assertEqual(measured[0]["phase"], "retrieval")
+        self.assertEqual(measured[1]["provider_call_count"], 0)
+        self.assertEqual(measured[1]["cache_hit_count"], 1)
+        self.assertEqual(measured[1]["status"], "cache_hit")
 
     def test_budget_pauses_between_windows(self):
         chunks = ["م" * 1000] * 6            # كل دفعة (حجم 2) ≈ 1600 توكن مقدّر

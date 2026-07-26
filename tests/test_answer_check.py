@@ -76,6 +76,28 @@ class TestAnswerCheck(unittest.TestCase):
         )
         self.assertEqual(safe, [])
 
+    def test_generic_procedure_cannot_invent_confirmation_status(self):
+        issues = answer_check.problems(
+            "بعد تقديم الطلب ستصلك رسالة تأكيد عبر الجوال.",
+            sources=["بعد اعتماد الطلب تُرسل كلمة المرور إلى رقم جوال الطالب."],
+            excluded=[], asked_level=None,
+            question="كيف أسجل بالجامعة؟",
+        )
+        self.assertTrue(any(
+            "حالة واجهة غير موثقة" in issue for issue in issues
+        ))
+
+    def test_procedure_cannot_expand_form_fields_from_memory(self):
+        issues = answer_check.problems(
+            "أدخل الاسم الكامل ثم اختر التخصص.",
+            sources=["أدخل البيانات المطلوبة واختر التخصص."],
+            excluded=[], asked_level=None,
+            question="كيف أسجل بالجامعة؟",
+        )
+        self.assertTrue(any(
+            "حقول نموذج إجرائية" in issue for issue in issues
+        ))
+
     def test_program_cutoff_answer_must_include_known_branch_scope(self):
         source = (
             "علم الحاسوب | البرامج: علم الحاسوب | الفروع: علمي | "
@@ -356,6 +378,37 @@ class TestAnswerCheck(unittest.TestCase):
             excluded=[], asked_level=None,
             question="أعطني رابط طلب الالتحاق نفسه")
         self.assertTrue(any("ليس رابطاً" in issue for issue in issues))
+
+    def test_malformed_single_slash_url_is_rejected_even_when_copied(self):
+        issues = answer_check.problems(
+            "ابدأ من الرابط https:/srs.iugaza.edu.ps",
+            sources=["ورد في ملف قديم: https:/srs.iugaza.edu.ps"],
+            excluded=[], asked_level=None,
+            question="كيف أسجل بالجامعة؟",
+        )
+        self.assertTrue(any("غير قابلة للفتح" in issue for issue in issues))
+
+    def test_comprehensive_exam_cannot_be_claimed_as_medicine_exam(self):
+        issues = answer_check.problems(
+            "نعم، يوجد امتحان خاص بالطب اسمه الامتحان الشامل.",
+            sources=[
+                "التجسير يتطلب النجاح بالامتحان الشامل، ويستثنى من قرار "
+                "التجسير كلية الطب.",
+                "رسوم إعادة امتحان الشامل 20 ديناراً.",
+            ],
+            excluded=[], asked_level=None,
+            question="هل يوجد امتحان خاص بالطب قبل التخصص؟",
+        )
+        self.assertTrue(any("الخاص بالتجسير" in issue for issue in issues))
+
+    def test_supported_direct_medicine_exam_claim_can_pass_guard(self):
+        issues = answer_check.problems(
+            "نعم، يوجد امتحان خاص بالطب.",
+            sources=["امتحان خاص بالطب: امتحان قبول الطب قبل بدء البرنامج."],
+            excluded=[], asked_level=None,
+            question="هل يوجد امتحان خاص بالطب؟",
+        )
+        self.assertFalse(any("الخاص بالتجسير" in issue for issue in issues))
 
     def test_admission_digest_cannot_be_replaced_by_all_programs(self):
         issues = answer_check.problems(

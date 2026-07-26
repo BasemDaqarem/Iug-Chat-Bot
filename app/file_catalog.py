@@ -7,16 +7,36 @@ catalog for the permitted collection names *before* ranking any chunks.
 """
 
 from datetime import datetime, timezone
+import json
+from pathlib import Path
+import threading
+import time
 from typing import Iterable, Optional
 from uuid import uuid4
 
 from app import config, data_quality, db
 from app.chunking import build_uploaded_chunks
+from app.log import get_logger
 from app.rbac import Principal, Role
 
 
 CATALOG = "file_catalog"
 VERSIONS = "managed_file_versions"
+log = get_logger("file_catalog")
+
+_RUNTIME_CACHE_LOCK = threading.RLock()
+_RUNTIME_REFRESHING = False
+_RUNTIME_CACHE = {
+    "entries": None,
+    "recency": {},
+    "fact_resolutions": {},
+    "refreshed_monotonic": None,
+    "refreshed_at": None,
+    "last_attempt_monotonic": None,
+    "last_attempt_at": None,
+    "last_refresh_ms": 0,
+    "last_error": None,
+}
 
 
 class UnresolvedDataConflictError(ValueError):
@@ -155,6 +175,359 @@ def _clean_doc(doc: Optional[dict]) -> Optional[dict]:
     return out
 
 
+def _mongo_error_category(exc: Exception) -> str:
+    """Return a safe operational category without leaking the Mongo URI."""
+    text = str(exc).lower()
+    if "dns" in text or "name or service" in text or "resolution" in text:
+        return "dns"
+    if "auth" in text or "not authorized" in text:
+        return "authentication"
+    if "ssl" in text or "tls" in text or "certificate" in text:
+        return "tls"
+    if "connection refused" in text:
+        return "connection_refused"
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    return "mongo_error"
+
+
+def _runtime_snapshot_locked(*, cache_hit: bool) -> dict:
+    now = time.monotonic()
+    refreshed = _RUNTIME_CACHE["refreshed_monotonic"]
+    age_ms = (
+        round((now - refreshed) * 1000)
+        if isinstance(refreshed, (int, float))
+        else None
+    )
+    entries = _RUNTIME_CACHE["entries"]
+    error = _RUNTIME_CACHE["last_error"]
+    if entries is None:
+        status = "unavailable"
+    elif error:
+        status = "stale"
+    else:
+        status = "ready"
+    return {
+        "entries": {
+            str(key): dict(value)
+            for key, value in (entries or {}).items()
+        },
+        "recency": dict(_RUNTIME_CACHE["recency"]),
+        "fact_resolutions": {
+            str(key): dict(value)
+            for key, value in _RUNTIME_CACHE["fact_resolutions"].items()
+        },
+        "diagnostics": {
+            "status": status,
+            "cache_hit": bool(cache_hit and entries is not None),
+            "cache_age_ms": age_ms,
+            "catalog_entry_count": len(entries or {}),
+            "fact_resolution_count": len(
+                _RUNTIME_CACHE["fact_resolutions"]
+            ),
+            "last_refresh_ms": int(
+                _RUNTIME_CACHE["last_refresh_ms"] or 0
+            ),
+            "last_refresh_at": _RUNTIME_CACHE["refreshed_at"],
+            "last_attempt_at": _RUNTIME_CACHE["last_attempt_at"],
+            "last_error": dict(error) if error else None,
+        },
+    }
+
+
+def load_persisted_runtime_governance() -> dict:
+    """Load the last valid governance snapshot without contacting Mongo."""
+    if config.API_ENV == "testing":
+        return runtime_governance_snapshot(schedule_refresh=False)
+    path = Path(config.FILE_GOVERNANCE_SNAPSHOT_PATH)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("schema_version") != 1:
+            raise ValueError("unsupported governance snapshot schema")
+        raw_entries = payload.get("entries")
+        if not isinstance(raw_entries, dict):
+            raise ValueError("invalid governance snapshot entries")
+        recency = payload.get("recency") or {}
+        resolutions = payload.get("fact_resolutions") or {}
+        with _RUNTIME_CACHE_LOCK:
+            _RUNTIME_CACHE.update({
+                "entries": {
+                    str(key): dict(value)
+                    for key, value in raw_entries.items()
+                    if isinstance(value, dict)
+                },
+                "recency": {
+                    str(key): str(value)
+                    for key, value in recency.items()
+                },
+                "fact_resolutions": {
+                    str(key): dict(value)
+                    for key, value in resolutions.items()
+                    if isinstance(value, dict)
+                },
+                "refreshed_monotonic": time.monotonic(),
+                "refreshed_at": payload.get("refreshed_at"),
+                "last_refresh_ms": 0,
+                "last_error": {
+                    "type": "PersistedSnapshot",
+                    "category": "startup_fallback",
+                    "at": _now(),
+                },
+            })
+            snapshot = _runtime_snapshot_locked(cache_hit=True)
+        log.info(
+            "Loaded persisted Mongo governance snapshot entries=%d resolutions=%d",
+            snapshot["diagnostics"]["catalog_entry_count"],
+            snapshot["diagnostics"]["fact_resolution_count"],
+        )
+        return snapshot
+    except FileNotFoundError:
+        return runtime_governance_snapshot(schedule_refresh=False)
+    except Exception as exc:
+        log.warning(
+            "Persisted governance snapshot ignored type=%s",
+            type(exc).__name__,
+        )
+        return runtime_governance_snapshot(schedule_refresh=False)
+
+
+def _persist_runtime_governance(snapshot: dict) -> None:
+    """Atomically persist only a successfully refreshed, non-secret snapshot."""
+    path = Path(config.FILE_GOVERNANCE_SNAPSHOT_PATH)
+    payload = {
+        "schema_version": 1,
+        "refreshed_at": snapshot["diagnostics"].get("last_refresh_at"),
+        "entries": snapshot["entries"],
+        "recency": snapshot["recency"],
+        "fact_resolutions": snapshot["fact_resolutions"],
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(path.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(
+                payload,
+                ensure_ascii=False,
+                sort_keys=True,
+                default=str,
+            ),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+    except Exception as exc:
+        # Persistence is resilience-only; the verified in-memory snapshot is
+        # still usable and chat must not fail because the disk is read-only.
+        log.warning(
+            "Could not persist governance snapshot type=%s",
+            type(exc).__name__,
+        )
+
+
+def refresh_runtime_governance(*, _reserved: bool = False) -> dict:
+    """Refresh the chat-time governance snapshot with two Mongo queries.
+
+    The old implementation queried Mongo once for recency and then once per
+    published file for conflict decisions on every question.  This loader
+    performs one catalog query plus one bulk versions query, and callers serve
+    the resulting immutable copies from memory.
+    """
+    global _RUNTIME_REFRESHING
+    if config.API_ENV == "testing":
+        return {
+            "entries": {},
+            "recency": {},
+            "fact_resolutions": {},
+            "diagnostics": {
+                "status": "testing",
+                "cache_hit": True,
+                "cache_age_ms": 0,
+                "catalog_entry_count": 0,
+                "fact_resolution_count": 0,
+                "last_refresh_ms": 0,
+                "last_refresh_at": None,
+                "last_attempt_at": None,
+                "last_error": None,
+            },
+        }
+    with _RUNTIME_CACHE_LOCK:
+        if _RUNTIME_REFRESHING and not _reserved:
+            return _runtime_snapshot_locked(cache_hit=True)
+        _RUNTIME_REFRESHING = True
+        _RUNTIME_CACHE["last_attempt_monotonic"] = time.monotonic()
+        _RUNTIME_CACHE["last_attempt_at"] = _now()
+
+    started = time.perf_counter()
+    try:
+        raw_entries = list(_catalog().find({}))
+        entries = [
+            item for item in (_clean_doc(value) for value in raw_entries)
+            if item
+        ]
+        published = [
+            item for item in entries
+            if (
+                item.get("status") == "published"
+                and item.get("published_version") is not None
+                and item.get("file_id")
+            )
+        ]
+        version_query = {
+            "$or": [
+                {
+                    "file_id": item["file_id"],
+                    "version": int(item["published_version"]),
+                }
+                for item in published
+            ]
+        }
+        version_docs = (
+            list(_versions().find(version_query))
+            if version_query["$or"]
+            else []
+        )
+        by_version = {
+            (str(item.get("file_id")), int(item.get("version"))): item
+            for item in version_docs
+            if item.get("file_id") and item.get("version") is not None
+        }
+        recency = {
+            str(item["collection"]): str(
+                item.get("updated_at") or item.get("created_at") or ""
+            )
+            for item in entries
+            if item.get("collection")
+        }
+        fact_resolutions: dict[str, dict] = {}
+        for entry in sorted(
+            published, key=lambda item: str(item.get("updated_at") or "")
+        ):
+            version_doc = by_version.get((
+                str(entry["file_id"]),
+                int(entry["published_version"]),
+            ), {})
+            for value in (
+                version_doc.get("conflict_resolutions") or {}
+            ).values():
+                fact_key = value.get("fact_key")
+                if fact_key:
+                    fact_resolutions[str(fact_key)] = dict(value)
+
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        with _RUNTIME_CACHE_LOCK:
+            refreshed_at = _now()
+            _RUNTIME_CACHE.update({
+                "entries": {
+                    str(item["collection"]): item
+                    for item in entries if item.get("collection")
+                },
+                "recency": recency,
+                "fact_resolutions": fact_resolutions,
+                "refreshed_monotonic": time.monotonic(),
+                "refreshed_at": refreshed_at,
+                "last_refresh_ms": elapsed_ms,
+                "last_error": None,
+            })
+            snapshot = _runtime_snapshot_locked(cache_hit=False)
+        log.info(
+            "Mongo governance cache refreshed entries=%d resolutions=%d latency_ms=%d",
+            len(entries), len(fact_resolutions), elapsed_ms,
+        )
+        _persist_runtime_governance(snapshot)
+        return snapshot
+    except Exception as exc:
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        error = {
+            "type": type(exc).__name__,
+            "category": _mongo_error_category(exc),
+            "at": _now(),
+        }
+        with _RUNTIME_CACHE_LOCK:
+            _RUNTIME_CACHE["last_refresh_ms"] = elapsed_ms
+            _RUNTIME_CACHE["last_error"] = error
+            snapshot = _runtime_snapshot_locked(cache_hit=False)
+        log.warning(
+            "Mongo governance refresh failed category=%s type=%s latency_ms=%d stale_available=%s",
+            error["category"],
+            error["type"],
+            elapsed_ms,
+            snapshot["diagnostics"]["catalog_entry_count"] > 0,
+        )
+        return snapshot
+    finally:
+        with _RUNTIME_CACHE_LOCK:
+            _RUNTIME_REFRESHING = False
+
+
+def _schedule_runtime_refresh_if_needed(*, force: bool = False) -> None:
+    global _RUNTIME_REFRESHING
+    if config.API_ENV == "testing":
+        return
+    now = time.monotonic()
+    with _RUNTIME_CACHE_LOCK:
+        if _RUNTIME_REFRESHING:
+            return
+        refreshed = _RUNTIME_CACHE["refreshed_monotonic"]
+        attempted = _RUNTIME_CACHE["last_attempt_monotonic"]
+        reference = refreshed if refreshed is not None else attempted
+        threshold = (
+            config.FILE_GOVERNANCE_CACHE_TTL_SECONDS
+            if refreshed is not None
+            else config.FILE_GOVERNANCE_RETRY_SECONDS
+        )
+        if (
+            not force
+            and
+            isinstance(reference, (int, float))
+            and now - reference < max(1, threshold)
+        ):
+            return
+        # Reserve the refresh slot before starting the thread so concurrent
+        # requests cannot create a refresh stampede.
+        _RUNTIME_REFRESHING = True
+
+    def run() -> None:
+        refresh_runtime_governance(_reserved=True)
+
+    threading.Thread(
+        target=run,
+        name="file-governance-refresh",
+        daemon=True,
+    ).start()
+
+
+def schedule_runtime_governance_refresh() -> None:
+    """Start a daemon refresh without adding Mongo latency to the caller."""
+    _schedule_runtime_refresh_if_needed(force=True)
+
+
+def runtime_governance_snapshot(*, schedule_refresh: bool = True) -> dict:
+    """Return an in-memory snapshot immediately; never wait for Mongo."""
+    if config.API_ENV == "testing":
+        return refresh_runtime_governance()
+    if schedule_refresh:
+        _schedule_runtime_refresh_if_needed()
+    with _RUNTIME_CACHE_LOCK:
+        return _runtime_snapshot_locked(cache_hit=True)
+
+
+def _reset_runtime_governance_cache_for_tests() -> None:
+    """Test isolation helper; production code should invalidate via refresh."""
+    global _RUNTIME_REFRESHING
+    with _RUNTIME_CACHE_LOCK:
+        _RUNTIME_REFRESHING = False
+        _RUNTIME_CACHE.update({
+            "entries": None,
+            "recency": {},
+            "fact_resolutions": {},
+            "refreshed_monotonic": None,
+            "refreshed_at": None,
+            "last_attempt_monotonic": None,
+            "last_attempt_at": None,
+            "last_refresh_ms": 0,
+            "last_error": None,
+        })
+
+
 def create_draft(
     collection: str,
     documents: list | dict,
@@ -218,7 +591,9 @@ def create_draft(
         "created_at": now,
         "created_by": actor_id,
     })
-    return get_file(file_id) or {}
+    result = get_file(file_id) or {}
+    refresh_runtime_governance()
+    return result
 
 
 def get_file(file_id: str) -> Optional[dict]:
@@ -269,6 +644,8 @@ def adopt_all(available, actor_id: str) -> list:
         if find_by_collection(name) is None:
             adopt_legacy(name, actor_id)
             adopted.append(name)
+    if adopted:
+        refresh_runtime_governance()
     return adopted
 
 
@@ -277,13 +654,7 @@ def recency_map() -> dict:
     الأحدث عند تعارض المعلومات بين مصدرين في الإجابة."""
     if config.API_ENV == "testing":
         return {}
-    try:
-        return {
-            doc["collection"]: str(doc.get("updated_at") or doc.get("created_at") or "")
-            for doc in _catalog().find({}, {"collection": 1, "updated_at": 1, "created_at": 1})
-        }
-    except Exception:
-        return {}  # بلا تواريخ ⇒ لا تفضيل حداثة، والشات يستمر طبيعياً
+    return runtime_governance_snapshot()["recency"]
 
 
 def list_files(runtime_files: Optional[list[dict]] = None) -> list[dict]:
@@ -333,7 +704,10 @@ def update_access(
             "updated_by": actor_id,
         }},
     )
-    return get_file(file_id) if getattr(result, "matched_count", 0) else None
+    item = get_file(file_id) if getattr(result, "matched_count", 0) else None
+    if item is not None:
+        refresh_runtime_governance()
+    return item
 
 
 def process(file_id: str, actor_id: str) -> Optional[dict]:
@@ -367,7 +741,9 @@ def process(file_id: str, actor_id: str) -> Optional[dict]:
             "updated_by": actor_id,
         }},
     )
-    return get_file(file_id)
+    result = get_file(file_id)
+    refresh_runtime_governance()
+    return result
 
 
 def resolve_conflicts(
@@ -397,7 +773,7 @@ def resolve_conflicts(
         raise ValueError("يتضمن الطلب معرّف تعارض غير موجود في آخر تقرير.")
     targets = requested or available
     resolutions = dict(version_doc.get("conflict_resolutions") or {})
-    dates = recency_map()
+    dates = refresh_runtime_governance()["recency"]
     for conflict in report.get("conflicts", []):
         conflict_id = conflict["conflict_id"]
         if conflict_id not in targets:
@@ -460,27 +836,7 @@ def fact_resolution_map() -> dict[str, dict]:
     """Published admin decisions used by runtime evidence conflict handling."""
     if config.API_ENV == "testing":
         return {}
-    result: dict[str, dict] = {}
-    try:
-        entries = [
-            _clean_doc(item) for item in _catalog().find({"status": "published"})
-        ]
-        entries = [item for item in entries if item]
-        entries.sort(key=lambda item: str(item.get("updated_at") or ""))
-        for entry in entries:
-            version = entry.get("published_version")
-            if version is None:
-                continue
-            version_doc = _versions().find_one({
-                "file_id": entry["file_id"], "version": int(version),
-            }) or {}
-            for value in (version_doc.get("conflict_resolutions") or {}).values():
-                fact_key = value.get("fact_key")
-                if fact_key:
-                    result[str(fact_key)] = dict(value)
-    except Exception:
-        return {}
-    return result
+    return runtime_governance_snapshot()["fact_resolutions"]
 
 
 def _version_documents(file_id: str, version: int) -> list[dict]:
@@ -592,7 +948,9 @@ def publish(file_id: str, bot, actor_id: str, version: Optional[int] = None) -> 
             **policy_set,
         }},
     )
-    return get_file(file_id)
+    result = get_file(file_id)
+    refresh_runtime_governance()
+    return result
 
 
 def purge_versions(file_id: str) -> int:
@@ -613,17 +971,34 @@ def archive(file_id: str, actor_id: str) -> Optional[dict]:
         {"file_id": str(file_id)},
         {"$set": {"status": "archived", "updated_at": _now(), "updated_by": actor_id}},
     )
-    return get_file(file_id) if getattr(result, "matched_count", 0) else None
+    item = get_file(file_id) if getattr(result, "matched_count", 0) else None
+    if item is not None:
+        refresh_runtime_governance()
+    return item
 
 
 def allowed_collections(principal: Principal, available: Iterable[str]) -> set[str]:
     """Return the only collections that may become retrieval candidates."""
     names = {str(name) for name in available}
-    try:
-        entries = {doc["collection"]: doc for doc in _catalog().find({"collection": {"$in": list(names)}})}
-    except Exception:
-        # Production fails closed. Development keeps pre-catalog projects usable.
-        return set() if config.API_ENV == "production" else names
+    if config.API_ENV == "testing":
+        try:
+            entries = {
+                doc["collection"]: doc
+                for doc in _catalog().find({
+                    "collection": {"$in": list(names)}
+                })
+            }
+        except Exception:
+            return set() if config.API_ENV == "production" else names
+    else:
+        snapshot = runtime_governance_snapshot()
+        entries = snapshot["entries"]
+        if snapshot["diagnostics"]["status"] == "unavailable":
+            # Without a trusted snapshot production fails closed for uploaded
+            # files, but the main corpus/LLM answer path continues normally.
+            return set() if config.API_ENV == "production" else (
+                names if config.LEGACY_UNCATALOGUED_FILES_PUBLIC else set()
+            )
 
     allowed: set[str] = set()
     for name in names:

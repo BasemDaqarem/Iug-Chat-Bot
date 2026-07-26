@@ -1,0 +1,174 @@
+{
+  "T002": {
+    "setup_turns": [
+      {
+        "user": "اذكر لي برنامجين من برامج البكالوريوس.",
+        "assistant_mode": "literal",
+        "assistant": "من البرامج: هندسة الحاسوب والتمريض.",
+        "status": "grounded"
+      }
+    ]
+  },
+  "T005": {
+    "setup_turns": [
+      {
+        "user": "أنا طالب توجيهي وبدي أقدم على الجامعة.",
+        "assistant_mode": "literal",
+        "assistant": "تقدر تسألني عن خطوات طلب الالتحاق لطالب جديد.",
+        "status": "grounded"
+      }
+    ]
+  },
+  "T007": {
+    "setup_turns": [
+      {
+        "user": "شهادة الثانوية تبعتي من خارج فلسطين، وحكولي يمكن تحتاج معادلة.",
+        "assistant_mode": "literal",
+        "assistant": "تحديد الإجراء يعتمد على نوع شهادة الثانوية وتعليمات الجهة المختصة.",
+        "status": "grounded"
+      }
+    ]
+  },
+  "T010": {
+    "setup_turns": [
+      {
+        "user": "أنا بسأل عن الخطة الدراسية لبكالوريوس هندسة الحاسوب.",
+        "assistant_mode": "literal",
+        "assistant": "المقصود خطة بكالوريوس هندسة الحاسوب.",
+        "status": "grounded"
+      }
+    ]
+  },
+  "T011": {
+    "setup_turns": [
+      {
+        "user": "كم مفاتيح القبول لتخصصات الهندسة؟",
+        "assistant_mode": "literal",
+        "assistant": "المتاح لدي يحتاج ربط كل مفتاح بالبرنامج نفسه.",
+        "status": "partial_grounded"
+      }
+    ]
+  },
+  "T013": {
+    "setup_turns": [
+      {
+        "user": "اعطيني مفاتيح القبول حسب الكليات.",
+        "assistant_mode": "literal",
+        "assistant": "سأربط كل نسبة بالبرنامج والكلية الواردين في الدليل.",
+        "status": "grounded"
+      }
+    ]
+  },
+  "T021": {
+    "setup_turns": [
+      {
+        "user": "هل يوجد امتحان خاص بالطب؟",
+        "assistant_mode": "literal",
+        "assistant": "لا أستطيع إثبات وجود امتحان خاص بالطب من دون دليل مباشر.",
+        "status": "insufficient_evidence"
+      }
+    ]
+  },
+  "T022": {
+    "setup_turns": [
+      {
+        "user": "هل يوجد امتحان خاص بالطب؟",
+        "assistant_mode": "literal",
+        "assistant": "هل تقصد امتحانًا قبل الالتحاق أم امتحانات أثناء الدراسة؟",
+        "status": "needs_clarification"
+      },
+      {
+        "user": "لا، قبل التخصص هل يوجد امتحان قبل التخصص؟",
+        "assistant_mode": "literal",
+        "assistant": "هل تقصد مرحلة البكالوريوس أم الدراسات العليا؟",
+        "status": "needs_clarification"
+      }
+    ]
+  },
+  "T034": {
+    "setup_turns": [
+      {
+        "user": "أنا طالب توجيهي 2008 وبدي أسجل بالجامعة.",
+        "assistant_mode": "literal",
+        "assistant": "أهلًا بك، اسألني عن بداية طلب الالتحاق.",
+        "status": "grounded"
+      }
+    ]
+  },
+  "T037": {
+    "setup_turns": [
+      {
+        "user": "هل يوجد امتحان خاص بالطب؟",
+        "assistant_mode": "literal",
+        "assistant": "تعذر اعتماد إجابة آمنة بعد التحقق؛ أعد صياغة السؤال أو حاول لاحقاً.",
+        "status": "insufficient_evidence"
+      }
+    ]
+  },
+  "T038": {
+    "setup_turns": [
+      {
+        "user": "هل يوجد امتحان خاص بالطب؟",
+        "assistant_mode": "literal",
+        "assistant": "تعذر اعتماد إجابة آمنة بعد التحقق؛ أعد صياغة السؤال أو حاول لاحقاً.",
+        "status": "insufficient_evidence"
+      },
+      {
+        "user": "هل يوجد امتحان عند التسجيل بكلية الطب؟",
+        "assistant_mode": "literal",
+        "assistant": "هل تقصد امتحان قبول للالتحاق ببرنامج البكالوريوس في الطب، أم امتحانًا داخليًا يُجرى أثناء التسجيل في الكلية؟",
+        "status": "needs_clarification"
+      }
+    ]
+  },
+  "T039": {
+    "setup_turns": [
+      {
+        "user": "هل يوجد امتحان خاص بالطب؟",
+        "assistant_mode": "literal",
+        "assistant": "تعذر اعتماد إجابة آمنة بعد التحقق؛ أعد صياغة السؤال أو حاول لاحقاً.",
+        "status": "insufficient_evidence"
+      },
+      {
+        "user": "هل يوجد امتحان عند التسجيل بكلية الطب؟",
+        "assistant_mode": "literal",
+        "assistant": "هل تقصد امتحان قبول للالتحاق ببرنامج البكالوريوس في الطب، أم امتحانًا داخليًا يُجرى أثناء التسجيل في الكلية؟",
+        "status": "needs_clarification"
+      },
+      {
+        "user": "الاثنين",
+        "assistant_mode": "literal",
+        "assistant": "الاثنين هو اليوم الأول من الأسبوع.",
+        "status": "insufficient_evidence"
+      }
+    ]
+  },
+  "T040": {
+    "setup_turns": [
+      {
+        "user": "هل يوجد امتحان خاص بالطب؟",
+        "assistant_mode": "literal",
+        "assistant": "تعذر اعتماد إجابة آمنة بعد التحقق؛ أعد صياغة السؤال أو حاول لاحقاً.",
+        "status": "insufficient_evidence"
+      },
+      {
+        "user": "هل يوجد امتحان عند التسجيل بكلية الطب؟",
+        "assistant_mode": "literal",
+        "assistant": "هل تقصد امتحان قبول للالتحاق ببرنامج البكالوريوس في الطب، أم امتحانًا داخليًا يُجرى أثناء التسجيل في الكلية؟",
+        "status": "needs_clarification"
+      },
+      {
+        "user": "الاثنين",
+        "assistant_mode": "literal",
+        "assistant": "الاثنين هو اليوم الأول من الأسبوع.",
+        "status": "insufficient_evidence"
+      },
+      {
+        "user": "امتحان قبول للالتحاق ببرنامج البكالوريوس في الطب،",
+        "assistant_mode": "literal",
+        "assistant": "لا تثبت البيانات الحالية وجود امتحان قبول خاص لبكالوريوس الطب، ولا يجوز اعتبار الامتحان الشامل دليلاً عليه.",
+        "status": "insufficient_evidence"
+      }
+    ]
+  }
+}

@@ -91,7 +91,6 @@ def personalize_query(question: str, major: Optional[str]) -> str:
 # both retrievers. Verb sets are written in NORMALIZED form (أ→ا, ة→ه).
 _CANONICAL_TERMS = {
     "تأجيل الدراسة": {"اجل", "اجلت", "باجل", "ناجل", "ياجل", "تاجل", "اجيل"},
-    "تسجيل المساقات": {"اسجل", "بسجل", "نسجل", "يسجل", "سجلت"},
     "انسحاب": {"انسحب", "اسحب", "بنسحب", "ينسحب", "انسحبت"},
     # «أي تخصص يقبلني؟» — سؤال طالب الثانوية عن مفاتيح القبول، لا عن المنح
     "معدلات القبول": {"يقبلني", "تقبلني", "بقبلني", "بتقبلني", "انقبل", "بنقبل", "قبولي"},
@@ -115,6 +114,154 @@ _CANONICAL_TERMS = {
     # الطلبة يسمّونها IT — السجلات تقول «تكنولوجيا المعلومات».
     "تكنولوجيا المعلومات": {"it", "اي تي", "آي تي"},
 }
+
+_REGISTRATION_VERBS = frozenset({
+    "اسجل", "بسجل", "نسجل", "يسجل", "سجلت", "التسجيل", "تسجيل",
+})
+_COURSE_REGISTRATION_MARKERS = (
+    "مساق", "مساقات", "ماده", "مواد", "جدول", "التسجيل الفصلي",
+    "الفصل الحالي", "الفصل الدراسي", "المودل", "مودل", "moodle",
+)
+_NEW_STUDENT_REGISTRATION_MARKERS = (
+    "طالب جديد", "طالبه جديده", "الطلبه الجدد", "طلب الالتحاق",
+    "تقديم طلب", "التحاق", "القبول", "توجيهي", "ثانويه",
+    "اسجل بالجامعه", "اسجل في الجامعه", "التسجيل بالجامعه",
+    "التسجيل في الجامعه",
+)
+
+_EXACT_URL_RE = re.compile(r"https?:/{1,2}[^\s<>{}\[\]\"']+", re.IGNORECASE)
+_EXACT_EMAIL_RE = re.compile(
+    r"[\w.%+-]+@[\w.-]+\.[A-Za-z\u0600-\u06ff]{2,}"
+)
+_EXACT_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+|00)?\d[\d\s().-]{7,}\d(?!\d)"
+)
+
+
+def registration_stage(query: str) -> str | None:
+    """Resolve colloquial ``أسجل`` without assuming course registration."""
+    norm = normalize_arabic(query)
+    tokens = set(tokenize(query))
+    has_registration = bool(tokens & _REGISTRATION_VERBS) or any(
+        marker in norm for marker in ("اسجل", "بسجل", "التسجيل")
+    )
+    if not has_registration:
+        return None
+    if any(
+        normalize_arabic(marker) in norm
+        for marker in _COURSE_REGISTRATION_MARKERS
+    ):
+        return "course_registration"
+    if any(
+        normalize_arabic(marker) in norm
+        for marker in _NEW_STUDENT_REGISTRATION_MARKERS
+    ):
+        return "new_student_application"
+    return "ambiguous_registration"
+
+
+def is_new_student_application_query(query: str) -> bool:
+    return registration_stage(query) == "new_student_application"
+
+
+def prefer_registration_stage_chunks(
+    query: str, chunks: list[str]
+) -> tuple[list[str], bool]:
+    """Narrow evidence to the requested registration stage when safe."""
+    stage = registration_stage(query)
+    if stage not in {"new_student_application", "course_registration"}:
+        return list(chunks), False
+    if stage == "new_student_application":
+        asks_payment = any(
+            marker in normalize_arabic(query)
+            for marker in ("دفع", "المستحقات", "الرسوم", "المبلغ")
+        )
+        wanted = (
+            "طالب جديد", "طلب الالتحاق", "عمليه الالتحاق",
+            "الحصول على رقم الطالب", "الحصول على الرقم الجامعي",
+            "تعبئه بيانات طلب", "اعتماد الطلب", "بعد القبول",
+            "الطلب مجاني", "المبلغ المطلوب",
+        )
+        rejected = (
+            "التسجيل الفصلي", "تسجيل فصلي", "تسجيل المساقات", "تسجيل المواد",
+            "سحب جدول", "الدراسه الخاصه", "الدراسة الخاصة", "علي مسئوليته",
+            "على مسئوليته", "منصه التعليم",
+            "المودل", "moodle", "مساق بديل", "امتحان الشامل",
+            "اجسر على الدبلوم",
+        )
+        if not asks_payment:
+            # Payment is a later lifecycle stage.  A broad "how do I apply?"
+            # question should not pull amounts and post-acceptance operations
+            # into the application instructions merely because the same record
+            # also mentions submitting the application.
+            rejected += (
+                "خطوات دفع المستحقات",
+                "تنفيذ المستحقات",
+                "شاشة المستحقات",
+            )
+    else:
+        wanted = (
+            "التسجيل الفصلي", "تسجيل المساقات", "المساقات المسجله",
+            "رقم الفصل", "الجدول الدراسي",
+        )
+        rejected = (
+            "طالب جديد", "طلب الالتحاق", "الحصول على رقم الطالب",
+        )
+    kept = []
+    for chunk in chunks:
+        norm_chunk = normalize_arabic(chunk)
+        has_wanted = any(
+            normalize_arabic(marker) in norm_chunk for marker in wanted
+        )
+        has_rejected = any(
+            normalize_arabic(marker) in norm_chunk for marker in rejected
+        )
+        if has_wanted and not has_rejected:
+            kept.append(chunk)
+    # A single strong stage-specific record is preferable to several records
+    # from the wrong lifecycle stage.  The markers above are procedural, not
+    # generic registration words, so this remains narrower than keyword-only
+    # filtering while supporting small or newly published collections.
+    return (kept, True) if kept else (list(chunks), False)
+
+
+def project_requested_exact_resources(
+    chunks: list[str], requested_fields: list[str] | set[str]
+) -> tuple[list[str], int]:
+    """Hide exact identifiers that the user did not request.
+
+    This keeps procedural text while preventing a malformed or unrelated URL,
+    email address, or phone number from leaking into generation.
+    """
+    fields = {str(value) for value in requested_fields}
+    keep_links = "link" in fields
+    keep_contacts = bool(fields & {"contact", "contacts"})
+    if keep_links and keep_contacts:
+        return list(chunks), 0
+
+    projected: list[str] = []
+    removed = 0
+    for chunk in chunks:
+        lines: list[str] = []
+        for raw_line in str(chunk).splitlines():
+            line = raw_line
+            if not keep_links:
+                line, count = _EXACT_URL_RE.subn("", line)
+                removed += count
+            if not keep_contacts:
+                line, count = _EXACT_EMAIL_RE.subn("", line)
+                removed += count
+                line, count = _EXACT_PHONE_RE.subn("", line)
+                removed += count
+            cleaned = re.sub(r"[ \t]{2,}", " ", line).strip()
+            if cleaned in {"", "المصدر:", "الرابط:", "البريد:", "الهاتف:"}:
+                continue
+            lines.append(cleaned)
+        value = "\n".join(lines).strip()
+        if value:
+            projected.append(value)
+    return projected, removed
+
 
 # نية القبول قد تأتي بلا فعل «يقبلني»: «التخصصات المتاحة لمعدلي 85» —
 # اجتماع (معدل + تخصص/كلية) يكفي دليلاً أن المقصود مفاتيح القبول. فحص احتوائي
@@ -192,6 +339,11 @@ def add_canonical_terms(query: str) -> str:
         noun for noun, verbs in _CANONICAL_TERMS.items()
         if tokens & verbs and not set(tokenize(noun)) <= tokens
     ]
+    stage = registration_stage(query)
+    if stage == "course_registration":
+        additions.append("تسجيل المساقات")
+    elif stage == "new_student_application":
+        additions.append("تقديم طلب الالتحاق للطالب الجديد")
     norm = normalize_arabic(query)
     if has_admission_intent(query) \
             and "معدلات القبول" not in additions and "معدلات القبول" not in norm:
@@ -223,6 +375,14 @@ def detect_degree_level(text: str) -> str | None:
     if any(m in norm for m in _BACHELOR_MARKS):
         found.add("bachelor")
     return found.pop() if len(found) == 1 else None
+
+
+def is_study_plan_query(text: str) -> bool:
+    norm = normalize_arabic(text)
+    return (
+        any(marker in norm for marker in ("خطه", "الخطة", "خطه دراسيه"))
+        and any(marker in norm for marker in ("رابط", "وين", "اين", "أين", "الاقي"))
+    )
 
 
 _BRANCH_ALIASES = (
@@ -582,7 +742,8 @@ _ANAPHORA_TOKENS = {
     "نفس", "المذكور", "السابق", "سابقا",                # same/aforementioned
     "اقصد", "قصدي", "قصدت", "يعني",                     # "I mean …" repairs
     "كمان", "ايضا", "برضه", "برضو",                     # "also …" continuations
-    "اذكرهم", "اذكرها", "اذكرهما", "عددهم", "عدديهم",   # «اذكرهم/عدّدهم» — enumerate-them
+    "اذكرهم", "اذكرها", "اذكرهما", "ذكرتهم", "ذكرتها", "ذكرته",
+    "عددهم", "عدديهم",   # «اذكرهم/عدّدهم» — enumerate-them
     "رتبهم", "رتبها", "سمهم", "سميهم", "وضحهم", "اشرحهم",
     "الثانيه", "والثانيه", "الثالثه", "والثالثه",
     "واحد", "واحده", "فيهم", "منهم",
@@ -591,6 +752,32 @@ _ANAPHORA_TOKENS = {
     "شروطه", "شروطها", "رسومه", "رسومها", "رابطه", "رابطها",
     "الطلبات", "هؤلاء",
 }
+
+
+def asks_if_prior_list_is_complete(question: str) -> bool:
+    """Whether this turn asks about the scope of the previously shown list."""
+    norm = normalize_arabic(question)
+    return (
+        any(mark in norm for mark in ("ذكرتهم", "ذكرتها", "المذكور", "القائمه"))
+        and any(mark in norm for mark in ("كل ", "كامل", "امثله", "مثال"))
+    )
+
+
+def is_bounded_list_request(question: str) -> bool:
+    """Detect a user-authored request for examples/a fixed number of items."""
+    norm = normalize_arabic(question)
+    if not any(
+        mark in norm
+        for mark in ("برنامج", "تخصص", "كليه", "قسم", "مثال")
+    ):
+        return False
+    return bool(
+        re.search(
+            r"(?:^|\s)(?:\d+|برنامجين|تخصصين|كليتين|قسمين|مثالين)(?:\s|$)",
+            norm,
+        )
+        or any(mark in norm for mark in ("بعض ", "امثله", "مثال "))
+    )
 _COMMON_REFERENCE_TOKENS = {
     "الخطه", "الموعد", "الرابط", "القائمه", "المبلغ", "الجهه",
     "الفرع", "والفرع", "الحد", "والحد", "الادنى",
@@ -655,7 +842,13 @@ _CORRECTION_STARTS = (
 def is_correction(question: str) -> bool:
     """Whether the current turn explicitly repairs the previous user turn."""
     norm = normalize_arabic(question)
-    return any(norm.startswith(normalize_arabic(mark)) for mark in _CORRECTION_STARTS)
+    return (
+        any(
+            norm.startswith(normalize_arabic(mark))
+            for mark in _CORRECTION_STARTS
+        )
+        or bool(re.match(r"^لا[\s،,]+قبل\b", norm))
+    )
 
 
 def is_assistant_response_reference(question: str) -> bool:
@@ -701,6 +894,13 @@ def needs_history_context(question: str) -> bool:
     # معلومة لا يُعرف إلا من الدور السابق. اقتران المصدر بالتاريخ/الاسم
     # يمنع جرّ سؤال مستقل مثل «ما مصدر الطاقة؟» إلى سياق قديم.
     if is_source_metadata_followup(question):
+        return True
+    if detect_degree_level(question) and len(tokens) <= 2:
+        return True
+    if "المعادله" in norm and any(
+        norm.startswith(prefix)
+        for prefix in ("هل ", "المعادله ", "طيب ", "وبالنسبه")
+    ):
         return True
     if len(tokens) <= _SHORT_QUESTION_TOKENS and any(
         mark in norm for mark in _ELLIPTICAL_COST_MARKS
