@@ -50,24 +50,56 @@ class TestTokens(unittest.TestCase):
 
 
 class TestSecretGuard(unittest.TestCase):
-    """Fail closed: production must refuse a weak/default JWT secret."""
+    """Fail closed: production must refuse unsafe auth/data policies."""
+
+    @staticmethod
+    def secure_production(**overrides):
+        values = {
+            "API_ENV": "production",
+            "JWT_SECRET": "x" * 40,
+            "ALLOW_PUBLIC_REGISTRATION": False,
+            "LEGACY_UNCATALOGUED_FILES_PUBLIC": False,
+            "API_CORS_ORIGINS": [],
+            "TRACE_INCLUDE_QUERY_TEXT": False,
+        }
+        values.update(overrides)
+        return patch.multiple(config, **values)
 
     def test_production_default_secret_aborts(self):
-        with patch.object(config, "API_ENV", "production"), \
-             patch.object(config, "JWT_SECRET", "dev-insecure-change-me"):
+        with self.secure_production(JWT_SECRET="dev-insecure-change-me"):
             with self.assertRaises(RuntimeError):
                 config.assert_secure_for_production()
 
     def test_production_short_secret_aborts(self):
-        with patch.object(config, "API_ENV", "production"), \
-             patch.object(config, "JWT_SECRET", "tooshort"):
+        with self.secure_production(JWT_SECRET="tooshort"):
             with self.assertRaises(RuntimeError):
                 config.assert_secure_for_production()
 
     def test_production_strong_secret_ok(self):
-        with patch.object(config, "API_ENV", "production"), \
-             patch.object(config, "JWT_SECRET", "x" * 40):
+        with self.secure_production():
             config.assert_secure_for_production()  # no raise
+
+    def test_production_public_registration_aborts(self):
+        with self.secure_production(ALLOW_PUBLIC_REGISTRATION=True):
+            with self.assertRaisesRegex(RuntimeError, "ALLOW_PUBLIC_REGISTRATION"):
+                config.assert_secure_for_production()
+
+    def test_production_legacy_public_files_aborts(self):
+        with self.secure_production(LEGACY_UNCATALOGUED_FILES_PUBLIC=True):
+            with self.assertRaisesRegex(
+                RuntimeError, "LEGACY_UNCATALOGUED_FILES_PUBLIC"
+            ):
+                config.assert_secure_for_production()
+
+    def test_production_wildcard_cors_aborts(self):
+        with self.secure_production(API_CORS_ORIGINS=["*"]):
+            with self.assertRaisesRegex(RuntimeError, "API_CORS_ORIGINS"):
+                config.assert_secure_for_production()
+
+    def test_production_query_trace_aborts(self):
+        with self.secure_production(TRACE_INCLUDE_QUERY_TEXT=True):
+            with self.assertRaisesRegex(RuntimeError, "TRACE_INCLUDE_QUERY_TEXT"):
+                config.assert_secure_for_production()
 
     def test_development_default_secret_allowed(self):
         with patch.object(config, "API_ENV", "development"):

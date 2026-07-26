@@ -101,14 +101,25 @@ ADMIN_BOOTSTRAP_NAME = os.getenv("ADMIN_BOOTSTRAP_NAME", "مدير النظام"
 
 
 def assert_secure_for_production() -> None:
-    """Fail closed: refuse to run in production with a weak/default JWT secret,
-    instead of quietly signing forgeable tokens. Dev/testing keep the default."""
-    if API_ENV == "production" and (
-        JWT_SECRET == "dev-insecure-change-me" or len(JWT_SECRET) < 32
-    ):
-        raise RuntimeError(
-            "❌ JWT_SECRET ضعيف أو افتراضي في الإنتاج — عيّن سراً قوياً (≥32 حرفاً) في .env قبل التشغيل."
-        )
+    """Refuse production startup while a known unsafe policy is enabled."""
+    if API_ENV != "production":
+        return
+
+    problems = []
+    if JWT_SECRET == "dev-insecure-change-me" or len(JWT_SECRET) < 32:
+        problems.append("JWT_SECRET يجب أن يكون سراً عشوائياً لا يقل عن 32 حرفاً")
+    if ALLOW_PUBLIC_REGISTRATION:
+        problems.append("ALLOW_PUBLIC_REGISTRATION يجب أن تكون false")
+    if LEGACY_UNCATALOGUED_FILES_PUBLIC:
+        problems.append("LEGACY_UNCATALOGUED_FILES_PUBLIC يجب أن تكون false")
+    if "*" in API_CORS_ORIGINS:
+        problems.append("API_CORS_ORIGINS لا يجوز أن تحتوي *")
+    if TRACE_INCLUDE_QUERY_TEXT:
+        problems.append("TRACE_INCLUDE_QUERY_TEXT يجب أن تكون false")
+
+    if problems:
+        details = "\n- ".join(problems)
+        raise RuntimeError(f"❌ إعدادات إنتاج غير آمنة:\n- {details}")
 
 # ── API layer (FastAPI) ───────────────────────────────────────────────────
 # ENV switches docs/CORS defaults: "development" | "testing" | "production".
