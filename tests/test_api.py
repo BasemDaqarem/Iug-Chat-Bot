@@ -416,6 +416,22 @@ class TestStaticFrontend(ApiBase):
         html = self.client.get("/app/index.html").text
         self.assertIn("app.js?v=", html)  # cache-busting query present
 
+    def test_admin_auth_pages_and_script_are_served(self):
+        login = self.client.get("/app/admin-login.html")
+        change = self.client.get("/app/change-password.html")
+        script = self.client.get("/app/admin-auth.js")
+        self.assertEqual(login.status_code, 200)
+        self.assertEqual(change.status_code, 200)
+        self.assertEqual(script.status_code, 200)
+        self.assertIn('id="adminLoginForm"', login.text)
+        self.assertIn('id="changePasswordForm"', change.text)
+        self.assertIn("/api/auth/change-password", script.text)
+
+    def test_admin_page_redirects_unauthenticated_users_to_admin_login(self):
+        script = self.client.get("/app/admin.js").text
+        self.assertIn('location.replace("admin-login.html")', script)
+        self.assertIn('location.replace("change-password.html")', script)
+
 
 class TestRateLimit(ApiBase):
 

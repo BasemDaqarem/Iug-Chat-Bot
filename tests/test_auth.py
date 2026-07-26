@@ -5,6 +5,7 @@ collection so no real MongoDB is touched.
 """
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -18,14 +19,37 @@ class FakeCollection:
     """Minimal Mongo-collection stand-in for students_auth."""
 
     def __init__(self, docs=None):
-        self.docs = list(docs or [])
+        self.docs = [dict(doc) for doc in (docs or [])]
+        for index, doc in enumerate(self.docs, start=1):
+            doc.setdefault("_id", index)
 
     def find_one(self, query):
-        sid = str(query.get("student_id"))
-        return next((d for d in self.docs if str(d.get("student_id")) == sid), None)
+        return next(
+            (
+                doc
+                for doc in self.docs
+                if all(doc.get(key) == value for key, value in query.items())
+            ),
+            None,
+        )
 
     def insert_one(self, doc):
-        self.docs.append(dict(doc))
+        stored = dict(doc)
+        stored.setdefault("_id", len(self.docs) + 1)
+        self.docs.append(stored)
+        return SimpleNamespace(inserted_id=stored["_id"])
+
+    def update_one(self, query, update):
+        doc = self.find_one(query)
+        if doc is None:
+            return SimpleNamespace(matched_count=0, modified_count=0)
+        for path, value in update.get("$set", {}).items():
+            target = doc
+            parts = path.split(".")
+            for part in parts[:-1]:
+                target = target.setdefault(part, {})
+            target[parts[-1]] = value
+        return SimpleNamespace(matched_count=1, modified_count=1)
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -145,6 +169,149 @@ class TestLoginRateLimit(AuthApiBase):
             r = self.client.post("/api/auth/login", json={"student_id": "12345", "password": "wrong"})
         self.assertEqual(r.status_code, 429)          # brute-force blunted
         self.assertEqual(r.json()["error"]["code"], "RATE_LIMITED")
+
+
+class TestChangePassword(unittest.TestCase):
+
+    def setUp(self):
+        from app import tokens
+        from app.api import deps
+
+        deps.reset_rate_limits()
+        tokens._minimum_token_versions.clear()
+        self.addCleanup(tokens._minimum_token_versions.clear)
+
+        self.col = FakeCollection([{
+            "user_id": "ADMIN-1",
+            "role": "admin",
+            "active": True,
+            "token_version": 1,
+            "must_change_password": True,
+            "password_hash": auth.hash_password("TempPass123"),
+            "profile": {"name": "مدير النظام"},
+        }])
+        self._patch = patch.object(auth, "_col", return_value=self.col)
+        self._patch.start()
+        self.addCleanup(self._patch.stop)
+
+        app = create_app(bot=FakeBot())
+        app.state.verify_account_tokens = True
+        self.client = TestClient(app)
+        self.client.__enter__()
+        self.addCleanup(self.client.__exit__, None, None, None)
+
+    def login(self, password="TempPass123"):
+        return self.client.post(
+            "/api/auth/login",
+            json={"identifier": "ADMIN-1", "password": password},
+        )
+
+    @staticmethod
+    def bearer(token):
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_first_admin_login_requires_password_change(self):
+        login = self.login()
+        self.assertEqual(login.status_code, 200)
+        self.assertTrue(login.json()["must_change_password"])
+
+        blocked = self.client.get(
+            "/api/admin/employees",
+            headers=self.bearer(login.json()["access_token"]),
+        )
+        self.assertEqual(blocked.status_code, 403)
+        self.assertEqual(
+            blocked.json()["error"]["code"],
+            "PASSWORD_CHANGE_REQUIRED",
+        )
+
+    def test_change_password_rotates_token_and_unlocks_admin(self):
+        login = self.login()
+        old_token = login.json()["access_token"]
+        changed = self.client.post(
+            "/api/auth/change-password",
+            json={
+                "current_password": "TempPass123",
+                "new_password": "FinalPass456",
+            },
+            headers=self.bearer(old_token),
+        )
+        self.assertEqual(changed.status_code, 200)
+        body = changed.json()
+        self.assertFalse(body["must_change_password"])
+        new_token = body["access_token"]
+        self.assertNotEqual(old_token, new_token)
+
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me",
+                headers=self.bearer(old_token),
+            ).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.get(
+                "/api/auth/me",
+                headers=self.bearer(new_token),
+            ).status_code,
+            200,
+        )
+
+        with patch.object(auth, "list_employees", return_value=[]):
+            unlocked = self.client.get(
+                "/api/admin/employees",
+                headers=self.bearer(new_token),
+            )
+        self.assertEqual(unlocked.status_code, 200)
+
+        stored = self.col.find_one({"user_id": "ADMIN-1"})
+        self.assertEqual(stored["token_version"], 2)
+        self.assertFalse(stored["must_change_password"])
+        self.assertTrue(auth.verify_password("FinalPass456", stored["password_hash"]))
+        self.assertNotIn("FinalPass456", stored["password_hash"])
+        self.assertEqual(self.login("TempPass123").status_code, 401)
+        self.assertEqual(self.login("FinalPass456").status_code, 200)
+
+    def test_wrong_current_password_changes_nothing(self):
+        token = self.login().json()["access_token"]
+        response = self.client.post(
+            "/api/auth/change-password",
+            json={
+                "current_password": "WrongPass123",
+                "new_password": "FinalPass456",
+            },
+            headers=self.bearer(token),
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(
+            response.json()["error"]["code"],
+            "CURRENT_PASSWORD_INVALID",
+        )
+        stored = self.col.find_one({"user_id": "ADMIN-1"})
+        self.assertEqual(stored["token_version"], 1)
+        self.assertTrue(stored["must_change_password"])
+        self.assertTrue(auth.verify_password("TempPass123", stored["password_hash"]))
+
+    def test_new_password_validation(self):
+        token = self.login().json()["access_token"]
+        same = self.client.post(
+            "/api/auth/change-password",
+            json={
+                "current_password": "TempPass123",
+                "new_password": "TempPass123",
+            },
+            headers=self.bearer(token),
+        )
+        short = self.client.post(
+            "/api/auth/change-password",
+            json={
+                "current_password": "TempPass123",
+                "new_password": "short",
+            },
+            headers=self.bearer(token),
+        )
+        self.assertEqual(same.status_code, 422)
+        self.assertEqual(short.status_code, 422)
 
 
 class TestRegister(AuthApiBase):

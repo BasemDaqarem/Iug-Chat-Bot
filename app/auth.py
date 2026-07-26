@@ -99,6 +99,48 @@ def authenticate(student_id: str, password: str) -> Optional[dict]:
     return account
 
 
+def change_password(subject: str, current_password: str, new_password: str) -> Optional[dict]:
+    """Change an active account password and invalidate every older session.
+
+    ``None`` means the current password is wrong (or the account disappeared).
+    The compare-and-set update prevents two concurrent requests using the same
+    old password from both succeeding.
+    """
+    account = find_account(subject)
+    if account is None or not account.get("active", True):
+        return None
+
+    current_hash = str(account.get("password_hash") or "")
+    if not verify_password(current_password, current_hash):
+        return None
+    if verify_password(new_password, current_hash):
+        raise ValueError("كلمة المرور الجديدة يجب أن تختلف عن الحالية.")
+
+    new_version = int(account.get("token_version", 1)) + 1
+    updated_at = datetime.now(timezone.utc).isoformat()
+    result = _col().update_one(
+        {"_id": account["_id"], "password_hash": current_hash},
+        {
+            "$set": {
+                "password_hash": hash_password(new_password),
+                "must_change_password": False,
+                "token_version": new_version,
+                "profile.updated_at": updated_at,
+            }
+        },
+    )
+    if not getattr(result, "matched_count", 0):
+        raise RuntimeError("تم تغيير كلمة المرور في جلسة أخرى.")
+
+    updated = dict(account)
+    updated["password_hash"] = ""
+    updated["must_change_password"] = False
+    updated["token_version"] = new_version
+    updated["profile"] = dict(account.get("profile") or {})
+    updated["profile"]["updated_at"] = updated_at
+    return updated
+
+
 def create_account(
     student_id: str,
     password: str,

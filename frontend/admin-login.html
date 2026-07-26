@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#2f6f50" />
+  <meta name="description" content="تسجيل دخول إدارة المساعد الجامعي للجامعة الإسلامية بغزة" />
+  <title>دخول الإدارة — المساعد الجامعي</title>
+  <link rel="icon" type="image/png" href="assets/iug-logo.png" />
+  <link rel="stylesheet" href="styles.css?v=12" />
+</head>
+<body data-auth-page="admin-login">
+  <a class="skip-link" href="#main-content">تخطي إلى المحتوى الرئيسي</a>
+
+  <main class="stage" id="main-content" tabindex="-1">
+    <section class="card admin-auth-card" aria-labelledby="pageTitle">
+      <aside class="brand-panel" aria-label="الجامعة الإسلامية بغزة">
+        <header class="brand reveal">
+          <span class="brand__logo-wrap">
+            <img
+              class="brand__logo"
+              src="assets/iug-logo.png"
+              alt="شعار الجامعة الإسلامية بغزة"
+              width="233"
+              height="233"
+            />
+          </span>
+          <p class="brand__eyebrow">وصول إداري آمن</p>
+          <h1 class="brand__title" id="pageTitle">بوابة إدارة المساعد الجامعي</h1>
+          <p class="brand__sub">الجامعة الإسلامية بغزة</p>
+        </header>
+      </aside>
+
+      <section class="auth-panel">
+        <header class="auth-head reveal">
+          <p class="auth-head__eyebrow">لوحة الإدارة</p>
+          <h2>تسجيل دخول الأدمن</h2>
+          <p>أدخل معرّف حساب الإدارة وكلمة المرور.</p>
+        </header>
+
+        <form class="form reveal" id="adminLoginForm" novalidate>
+          <div class="field" data-field="identifier">
+            <label class="field__label" for="identifier">معرّف الأدمن</label>
+            <div class="field__box">
+              <input
+                id="identifier"
+                name="identifier"
+                type="text"
+                autocomplete="username"
+                maxlength="40"
+                required
+                aria-describedby="identifierError"
+              />
+            </div>
+            <span class="field__err" id="identifierError" aria-live="polite"></span>
+          </div>
+
+          <div class="field" data-field="password">
+            <label class="field__label" for="password">كلمة المرور</label>
+            <div class="field__box">
+              <input
+                id="password"
+                name="password"
+                type="password"
+                autocomplete="current-password"
+                maxlength="128"
+                required
+                aria-describedby="passwordError"
+              />
+            </div>
+            <span class="field__err" id="passwordError" aria-live="polite"></span>
+          </div>
+
+          <p class="form__msg" id="formMsg" role="status" aria-live="polite" aria-atomic="true"></p>
+
+          <button class="submit" id="submit" type="submit">
+            <span class="submit__label">تسجيل الدخول</span>
+            <span class="submit__spinner" aria-hidden="true"></span>
+          </button>
+        </form>
+
+        <p class="foot admin-auth-foot">
+          <a href="index.html">العودة إلى بوابة الزائر</a>
+        </p>
+      </section>
+    </section>
+  </main>
+
+  <script src="admin-auth.js?v=1"></script>
+</body>
+</html>
