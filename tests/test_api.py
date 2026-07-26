@@ -120,6 +120,23 @@ class TestHealth(ApiBase):
         r = self.client.get("/health")
         self.assertIn("X-Process-Time", r.headers)
 
+    def test_browser_security_headers_present(self):
+        r = self.client.get("/health")
+        self.assertEqual(r.headers["x-content-type-options"], "nosniff")
+        self.assertEqual(r.headers["x-frame-options"], "DENY")
+        self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
+        self.assertIn("camera=()", r.headers["permissions-policy"])
+
+    def test_hsts_is_enabled_in_production_only(self):
+        with patch.object(config, "API_ENV", "production"):
+            production = self.client.get("/health")
+        non_production = self.client.get("/health")
+        self.assertEqual(
+            production.headers["strict-transport-security"],
+            "max-age=31536000",
+        )
+        self.assertNotIn("strict-transport-security", non_production.headers)
+
     def test_cold_start_reports_not_ready_and_rejects_chat(self):
         from app.chatbot import IUGChatbot
         from app.sessions import SessionStore
