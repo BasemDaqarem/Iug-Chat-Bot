@@ -11,12 +11,19 @@ from pymongo.errors import DuplicateKeyError
 from app import auth, config, tokens
 from app.api.deps import get_current_principal, login_rate_limit
 from app.api.errors import (
+    BadRequestError,
     ConflictError,
     ForbiddenError,
     NotFoundError,
     UnauthorizedError,
 )
-from app.api.schemas import AuthResponse, ErrorResponse, LoginRequest, RegisterRequest
+from app.api.schemas import (
+    AuthResponse,
+    ChangePasswordRequest,
+    ErrorResponse,
+    LoginRequest,
+    RegisterRequest,
+)
 from app.rbac import Principal
 
 # حدّ الدخول يقيّد login/register فقط (لا /me القرائية — واجهة تتحقق من
@@ -72,6 +79,42 @@ def me(principal: Principal = Depends(get_current_principal)) -> AuthResponse:
         raise NotFoundError("الحساب غير موجود أو موقوف.")
     if int(account.get("token_version", 1)) != principal.token_version:
         raise UnauthorizedError("تم إنهاء هذه الجلسة — سجّل الدخول من جديد.")
+    return _to_response(account)
+
+
+@router.post(
+    "/change-password",
+    response_model=AuthResponse,
+    dependencies=[Depends(login_rate_limit)],
+    summary="تغيير كلمة مرور الحساب الحالي",
+    responses={
+        401: {"model": ErrorResponse, "description": "كلمة المرور الحالية غير صحيحة"},
+        409: {"model": ErrorResponse, "description": "تغيرت كلمة المرور في جلسة أخرى"},
+    },
+)
+def change_password(
+    body: ChangePasswordRequest,
+    principal: Principal = Depends(get_current_principal),
+) -> AuthResponse:
+    try:
+        account = auth.change_password(
+            principal.subject,
+            body.current_password,
+            body.new_password,
+        )
+    except ValueError as exc:
+        raise BadRequestError(str(exc)) from exc
+    except RuntimeError as exc:
+        raise ConflictError(str(exc)) from exc
+
+    if account is None:
+        raise UnauthorizedError(
+            "كلمة المرور الحالية غير صحيحة.",
+            code="CURRENT_PASSWORD_INVALID",
+        )
+
+    new_version = int(account.get("token_version", principal.token_version + 1))
+    tokens.revoke_subject(principal.subject, new_version)
     return _to_response(account)
 
 

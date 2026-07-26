@@ -939,3 +939,52 @@ textarea:focus-visible,
     max-height: 224px;
   }
 }
+
+/* ---------- Admin authentication ---------- */
+.admin-auth-card {
+  width: min(920px, 100%);
+  grid-template-columns: minmax(300px, .85fr) minmax(390px, 1.15fr);
+}
+
+.admin-auth-card .brand-panel {
+  justify-content: center;
+}
+
+.admin-auth-foot {
+  margin-block-start: 20px;
+  text-align: center;
+}
+
+.admin-auth-foot a,
+.auth-text-button {
+  color: var(--brand-green);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.auth-text-button {
+  padding: 4px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+}
+
+.admin-auth-foot a:hover,
+.auth-text-button:hover {
+  color: var(--brand-green-active);
+  text-decoration: underline;
+}
+
+.password-rule {
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+@media (max-width: 900px) {
+  .admin-auth-card {
+    width: min(680px, 100%);
+    grid-template-columns: 1fr;
+  }
+}

@@ -39,6 +39,21 @@ class LoginRequest(BaseModel):
         return self
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(
+        ..., min_length=4, max_length=128, description="كلمة المرور الحالية."
+    )
+    new_password: str = Field(
+        ..., min_length=8, max_length=128, description="كلمة المرور الجديدة."
+    )
+
+    @model_validator(mode="after")
+    def passwords_must_differ(self):
+        if self.current_password == self.new_password:
+            raise ValueError("كلمة المرور الجديدة يجب أن تختلف عن الحالية.")
+        return self
+
+
 class RegisterRequest(LoginRequest):
     identifier: None = None
     student_id: str = Field(..., pattern=r"^\d{3,20}$")

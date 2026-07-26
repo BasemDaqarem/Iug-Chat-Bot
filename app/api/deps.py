@@ -74,6 +74,7 @@ def get_current_principal(request: Request) -> Principal:
             raise UnauthorizedError("بيانات الجلسة غير صالحة — سجّل الدخول من جديد.") from exc
         if account_role != principal.role or account_version != principal.token_version:
             raise UnauthorizedError("تم إنهاء هذه الجلسة — سجّل الدخول من جديد.")
+        request.state.auth_account = account
 
     return principal
 
@@ -97,6 +98,12 @@ def require_admin_role(request: Request) -> Principal:
     principal = get_current_principal(request)
     if principal.role != Role.ADMIN:
         raise ForbiddenError("هذه العملية تتطلب صلاحية الأدمن.")
+    account = getattr(request.state, "auth_account", None)
+    if account is not None and account.get("must_change_password", False):
+        raise ForbiddenError(
+            "يجب تغيير كلمة المرور المؤقتة قبل استخدام لوحة الإدارة.",
+            code="PASSWORD_CHANGE_REQUIRED",
+        )
     return principal
 
 
@@ -154,7 +161,14 @@ def require_admin(request: Request) -> None:
     # A valid session is mandatory even on the transitional X-Admin-Key path.
     # The key only supplements a non-admin JWT for legacy clients; it is never
     # an anonymous bearer credential by itself.
-    if get_current_principal(request).role == Role.ADMIN:
+    principal = get_current_principal(request)
+    if principal.role == Role.ADMIN:
+        account = getattr(request.state, "auth_account", None)
+        if account is not None and account.get("must_change_password", False):
+            raise ForbiddenError(
+                "يجب تغيير كلمة المرور المؤقتة قبل استخدام لوحة الإدارة.",
+                code="PASSWORD_CHANGE_REQUIRED",
+            )
         return
     provided = request.headers.get("X-Admin-Key", "")
     # مقارنة ثابتة الزمن — المفتاح بوابة صلاحيات كاملة ولا يصح كشفه بقياس التوقيت.
