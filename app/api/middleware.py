@@ -75,8 +75,23 @@ async def timing_middleware(request: Request, call_next):
             "Strict-Transport-Security",
             "max-age=31536000",
         )
-    log.info("🌐 %s %s → %d (%.2fs)",
-             request.method, request.url.path, response.status_code, elapsed)
+    if (
+        request.url.path == "/health"
+        or request.url.path == "/api"
+        or request.url.path.startswith("/api/")
+    ):
+        # Auth responses and user-specific data must never be stored by a
+        # browser, CDN, or university reverse proxy.
+        response.headers.setdefault("Cache-Control", "no-store")
+
+    log_method = log.debug if request.url.path.startswith("/app/") else log.info
+    log_method(
+        "🌐 %s %s → %d (%.2fs)",
+        request.method,
+        request.url.path,
+        response.status_code,
+        elapsed,
+    )
     return response
 
 

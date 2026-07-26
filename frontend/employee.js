@@ -10,7 +10,7 @@
   } catch (_) {}
 
   if (!session || !session.token || session.role !== "employee") {
-    location.replace("index.html");
+    location.replace("/app/");
     return;
   }
 
@@ -42,7 +42,7 @@
   function logout(message = "") {
     sessionStorage.removeItem("iug_auth");
     if (message) sessionStorage.setItem("iug_flash", message);
-    location.replace("index.html");
+    location.replace("/app/");
   }
 
   let toastTimer;
