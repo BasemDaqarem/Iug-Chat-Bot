@@ -1,0 +1,16 @@
+{
+  "input": "reports\\rag_failure_triage\\2026-07-27T075922Z-faculty-count\\after_trace.json",
+  "record_count": 1,
+  "invalid_core_count": 0,
+  "records": [
+    {
+      "question_id": "faculty-count-001",
+      "question": "عدد الكليات",
+      "valid_core": true,
+      "missing_core": [],
+      "timing_source": "retrieval_metadata.timing_breakdown",
+      "missing_timing_fields": [],
+      "warnings": []
+    }
+  ]
+}

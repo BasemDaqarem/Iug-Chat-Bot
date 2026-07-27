@@ -489,6 +489,28 @@ _COMPLETE_LIST_PHRASES = (
     "اسماء البرامج",
 )
 _COMPLETE_LIST_TOKENS = {"جميع", "كافه", "كافة", "كامل", "كامله", "كاملة"}
+_FACULTY_CATALOG_EXCLUSIONS = (
+    "عميد", "عمداء", "رئيس", "رؤساء", "برنامج", "برامج", "تخصص",
+    "تخصصات", "مسار", "مسارات", "قسم", "اقسام", "أقسام", "رسوم",
+    "سعر", "قبول", "معدل", "منح", "منحة",
+)
+
+
+def is_faculty_catalog_query(question: str) -> bool:
+    norm = normalize_arabic(question)
+    if "كليات" not in norm:
+        return False
+    return not any(
+        normalize_arabic(marker) in norm
+        for marker in _FACULTY_CATALOG_EXCLUSIONS
+    )
+
+
+def wants_faculty_catalog(question: str) -> bool:
+    tokens = set(tokenize(question))
+    return is_faculty_catalog_query(question) and not tokens.intersection(
+        {"كم", "عدد", "العدد"}
+    )
 
 
 def wants_complete_list(question: str) -> bool:
@@ -496,7 +518,7 @@ def wants_complete_list(question: str) -> bool:
     norm = normalize_arabic(question)
     tokens = set(tokenize(question))
     normalized_tokens = {normalize_arabic(token) for token in _COMPLETE_LIST_TOKENS}
-    return bool(tokens & normalized_tokens) or any(
+    return wants_faculty_catalog(question) or bool(tokens & normalized_tokens) or any(
         normalize_arabic(phrase) in norm for phrase in _COMPLETE_LIST_PHRASES
     )
 
@@ -506,6 +528,8 @@ def add_coverage_terms(query: str) -> str:
     norm = normalize_arabic(query)
     if "القائمه الكامله" in norm:
         return query
+    if is_faculty_catalog_query(query):
+        return f"{query} (القائمة الكاملة لأسماء كليات الجامعة وعددها)"
     if wants_academic_programs(query) or "كليه" in norm or "كليات" in norm:
         return f"{query} (القائمة الكاملة للتخصصات مرتبة حسب الكلية)"
     return f"{query} (القائمة الكاملة لجميع العناصر)"

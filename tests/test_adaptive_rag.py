@@ -97,6 +97,60 @@ def test_requirement_metadata_filter_is_strict_for_named_program():
     )
 
 
+def test_faculty_count_has_a_distinct_catalog_claim_without_entity_noise():
+    questions = (
+        "عدد الكليات",
+        "كم عدد الكليات في الجامعة الإسلامية؟",
+        "كم كلية في الجامعة؟",
+        "ما هي كليات الجامعة؟",
+        "كليات الجامعة",
+    )
+    for question in questions:
+        frame, plan = build_query_plan(question, [])
+        assert plan.intent == "faculties"
+        assert plan.domains == ["faculties"]
+        assert frame.requested_fields == ["faculties"]
+        assert len(plan.claims) == 1
+        claim = plan.claims[0]
+        assert claim.canonical_field == "faculties"
+        assert claim.entity is None
+        assert "أسماء الكليات" in claim.retrieval_query
+        assert "البرامج والتخصصات والمسارات" not in claim.retrieval_query
+
+
+def test_faculty_catalog_evidence_rejects_one_program_as_a_complete_catalog():
+    frame, plan = build_query_plan("عدد الكليات", [])
+    one_program = (
+        "برنامج الوسائط المتعددة ضمن كلية تكنولوجيا المعلومات. "
+        "faculty: كلية تكنولوجيا المعلومات"
+    )
+    incomplete = build_evidence_contract(plan, frame, [one_program])
+    assert incomplete.missing_fields == ["faculties"]
+    assert incomplete.sufficient is False
+
+    scattered_faculties = build_evidence_contract(
+        plan,
+        frame,
+        ["كلية الطب", "كلية الهندسة", "كلية العلوم"],
+    )
+    assert scattered_faculties.missing_fields == ["faculties"]
+    assert scattered_faculties.sufficient is False
+
+    full_catalog = (
+        "تضم الجامعة الإسلامية 11 كلية: الطب، والهندسة، "
+        "وتكنولوجيا المعلومات، والتمريض."
+    )
+    complete = build_evidence_contract(plan, frame, [full_catalog])
+    assert complete.resolved_fields == ["faculties"]
+    assert complete.sufficient is True
+
+
+def test_named_faculty_program_question_remains_a_program_claim():
+    _, plan = build_query_plan("ما برامج كلية العلوم؟", [])
+    assert plan.claims[0].canonical_field == "programs"
+    assert plan.domains == ["programs"]
+
+
 def test_unified_prompt_has_ordered_priority_and_no_hard_300_limit():
     prompt = build_system_prompt(PromptContext(
         route=PromptRoute.UPLOADED_FILES,
