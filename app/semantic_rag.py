@@ -18,7 +18,8 @@ Completion = Callable[..., str]
 
 _ALLOWED_FIELDS = {
     "fee", "admission_cutoff", "branch", "requirements", "link", "contact",
-    "date", "documents", "programs", "source", "people", "scholarships",
+    "date", "documents", "faculties", "programs", "source", "people",
+    "scholarships",
     "scholarship_rate", "scholarship_retention", "procedures",
     "account_access", "general",
 }
@@ -85,7 +86,7 @@ def run_semantic_planner(
   "decision": "planned|clarify",
   "claims": [{
     "surface_text": "...",
-    "canonical_field": "fee|admission_cutoff|branch|requirements|link|contact|date|documents|programs|source|people|scholarships|scholarship_rate|scholarship_retention|procedures|account_access|general",
+    "canonical_field": "fee|admission_cutoff|branch|requirements|link|contact|date|documents|faculties|programs|source|people|scholarships|scholarship_rate|scholarship_retention|procedures|account_access|general",
     "entity": "... أو null",
     "answer_type": "...",
     "confidence": 0.0,
@@ -196,7 +197,7 @@ def should_run_semantic_verifier(
         )
     )
     sensitive_shapes = {
-        "procedures", "requirements", "scholarships", "programs",
+        "procedures", "requirements", "scholarships", "faculties", "programs",
         "scholarship_rate", "scholarship_retention", "admission_cutoff",
     }
     semantic_resolution = any(

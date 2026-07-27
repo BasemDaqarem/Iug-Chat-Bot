@@ -29,6 +29,7 @@ _FIELD_MARKERS = {
     "contact": ("@", "بريد", "هاتف", "تواصل", "+970"),
     "date": ("موعد", "تاريخ", "202", "الفصل"),
     "documents": ("وثائق", "أوراق", "شهادة", "صورة", "تصديق"),
+    "faculties": ("كلية", "كليات", "faculty", "faculties"),
     "programs": ("تخصص", "برنامج", "مسار", "كلية", "البرامج:"),
     "list_scope": (
         "أمثلة", "امثلة", "عدداً محدوداً", "عددا محدودا",
@@ -62,6 +63,7 @@ _DOMAIN_FIELD = {
     "fees": "fee",
     "admissions": "admissions",
     "scholarships": "scholarships",
+    "faculties": "faculties",
     "programs": "programs",
     "procedures": "procedures",
     "deadlines": "deadlines",
@@ -74,7 +76,7 @@ _DOMAIN_FIELD = {
 
 _SENSITIVE_FIELDS = {
     "fee", "institution_type", "requirements", "link", "contact", "date", "documents",
-    "programs", "admissions", "scholarships", "procedures", "deadlines",
+    "faculties", "programs", "admissions", "scholarships", "procedures", "deadlines",
     "contacts", "people", "privacy", "admission_cutoff", "branch",
     "account_access", "scholarship_rate", "scholarship_retention",
 }
@@ -236,6 +238,16 @@ def _has_exact_value(field_name: str, text: str) -> bool:
         )
     if field_name == "source":
         return "[ملف:" in text or "[مصدر" in text
+    if field_name == "faculties":
+        explicit_count = re.search(
+            r"(?<!\w)[0-9٠-٩۰-۹]+\s*(?:كليه|كليات)",
+            norm,
+        )
+        complete_catalog = (
+            normalize_arabic("القائمة الكاملة") in norm
+            and "كليات" in norm
+        )
+        return bool(explicit_count or complete_catalog)
     if field_name in {"admissions", "admission_cutoff"}:
         if field_name == "admission_cutoff":
             has_threshold_marker = any(
@@ -503,6 +515,7 @@ _FIELD_EXPANSIONS = {
     "contact": "البريد الهاتف جهة التواصل",
     "date": "الموعد التاريخ التقويم",
     "documents": "الوثائق الأوراق المطلوبة",
+    "faculties": "كليات الجامعة عدد الكليات أسماء الكليات",
     "programs": "البرامج التخصصات المسارات",
     "source": "المصدر المرجع تاريخ التحقق",
     "admissions": "معدل القبول مفتاح القبول الفروع",

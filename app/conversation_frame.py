@@ -21,6 +21,7 @@ _DOMAIN_MARKERS = {
     "fees": ("رسوم", "سعر", "تكلف", "ادفع", "دفع", "دينار", "ساعة"),
     "admissions": ("قبول", "يقبل", "توجيهي", "ثانوية", "التحاق"),
     "scholarships": ("منح", "منحة", "اعفاء", "إعفاء", "مساعدة مالية"),
+    "faculties": ("كليات",),
     "programs": ("تخصص", "برنامج", "مسار", "كلية", "قسم"),
     "procedures": ("خطوات", "طلب", "تسجيل", "تأجيل", "انسحاب", "تحويل"),
     "deadlines": ("موعد", "متى", "تاريخ", "آخر يوم"),
@@ -34,6 +35,7 @@ _EXPECTED_BY_DOMAIN = {
     "fees": "numeric_fee",
     "admissions": "eligibility_or_requirements",
     "scholarships": "eligibility_or_list",
+    "faculties": "faculty_count_or_list",
     "programs": "program_or_list",
     "procedures": "ordered_steps",
     "deadlines": "date_or_schedule",
@@ -285,6 +287,7 @@ def _requested_fields(question: str, domains: list[str]) -> list[str]:
         "contact": ("بريد", "ايميل", "هاتف", "تواصل"),
         "date": ("متى", "موعد", "تاريخ"),
         "documents": ("وثائق", "اوراق", "أوراق"),
+        "faculties": ("كليات",),
         "programs": ("تخصص", "برنامج", "مسار", "كلية"),
         "source": ("مصدر", "مرجع"),
     }
@@ -347,7 +350,7 @@ _ENTITY_NOISE_TOKENS = {
     "شروطه", "شروطها", "موعده", "موعدها", "الان", "اليوم", "حاليا",
     "المفتوح", "المفتوحه", "علامه", "العلامه", "درجه", "الدرجه",
     "اقل", "الاقل", "الأقل",
-    "نتيجه", "النتيجه", "اذكر", "اذكرهم", "جميع", "كل", "اسماء",
+    "نتيجه", "النتيجه", "عدد", "العدد", "اذكر", "اذكرهم", "جميع", "كل", "اسماء",
     "قائمه", "القائمه", "الكامله", "انا", "اقصد", "مش", "نفسه",
     "نفسها", "مطلوب", "المطلوب", "حسب", "عمداء", "عمداءهم", "روساء", "مدراء",
     "احقق", "يحقق", "تحقق", "يتيح", "يمكنني", "يمكنك", "دخول", "ادخل",
@@ -408,7 +411,8 @@ _CLAIM_MARKERS: tuple[tuple[str, tuple[str, ...], str], ...] = (
         "انسحاب", "تحويل", "طلب الالتحاق", "رقم الجلوس", "رقم الهوية",
         "ينفع", "استخدام الهوية", "استخدام الهويه", "يصدقها", "تصديقها",
     ), "ordered_steps"),
-    ("programs", ("تخصصات", "برامج", "مسارات", "كليات", "الاقسام", "الأقسام"), "program_or_list"),
+    ("programs", ("تخصصات", "برامج", "مسارات", "الاقسام", "الأقسام"), "program_or_list"),
+    ("faculties", ("كليات",), "faculty_count_or_list"),
 )
 
 _FIELD_QUERY_EXPANSIONS = {
@@ -431,6 +435,7 @@ _FIELD_QUERY_EXPANSIONS = {
     "scholarship_retention": "معدل استمرار المنحة retention_gpa_required",
     "procedures": "الخطوات والإجراء والجهة المسؤولة",
     "programs": "البرامج والتخصصات والمسارات",
+    "faculties": "كليات الجامعة عدد الكليات أسماء الكليات",
 }
 
 
@@ -600,6 +605,8 @@ def _field_for_clause(clause: str) -> tuple[str, str, str]:
     for field_name, markers, answer_type in _CLAIM_MARKERS:
         if any(normalize_arabic(marker) in norm for marker in markers):
             return field_name, answer_type, "explicit"
+    if re.search(r"(?:^|\s)(?:كم|عدد)\s+(?:ال)?كليه(?:\s|$)", norm):
+        return "faculties", "faculty_count_or_list", "explicit"
     return "general", "text", "explicit"
 
 
@@ -749,7 +756,7 @@ def _build_claims(
             admission_intent
             and key_field is None
             and (
-                field_name in {"programs", "general"}
+                field_name in {"faculties", "programs", "general"}
                 or (eligibility_comparison and field_name == "requirements")
             )
         ):
@@ -789,7 +796,7 @@ def _build_claims(
             None
             if field_name in {
                 "account_access", "procedures", "institution_type",
-                "list_scope",
+                "list_scope", "faculties",
             }
             or generic_requirement_reference
             or list_selection_reference
@@ -969,6 +976,7 @@ def build_query_plan(
         "scholarships": "scholarships",
         "scholarship_rate": "scholarships",
         "scholarship_retention": "scholarships",
+        "faculties": "faculties",
         "programs": "programs",
         "procedures": "procedures",
         "date": "deadlines",
