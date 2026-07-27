@@ -1,0 +1,22 @@
+{
+  "benchmark": "440-question replay from recorded run 2026-07-21",
+  "source_scenarios": "eval/retest_440_adaptive_rag_v2_2026-07-21/after_results.jsonl (440 unique qids, 154 scenarios, client histories preserved)",
+  "runner": "eval/retest_440_replay_2026-07-27/run_replay_440.py",
+  "code_under_test": "main @ post-6dd5d91 working tree (fixes of 2026-07-27 session)",
+  "batches": {
+    "batch_01": {"range": "Q001-Q050", "path": "eval/retest_440_replay_2026-07-27/batch_01/responses.jsonl", "fixes_included": "all prior-session fixes, pre catalog-fix"},
+    "batch_02_03": {"range": "Q051-Q150", "path": "eval/retest_440_replay_2026-07-27/batch_02_03/responses.jsonl", "fixes_included": "+ labelled-percentage catalog, claim-planning batch-1 fixes"},
+    "batch_04_05": {"range": "Q151-Q250", "path": "eval/retest_440_replay_2026-07-27/batch_04_05/responses.jsonl", "fixes_included": "same as batch_02_03 (ran before UI-guard fix)"},
+    "batch_06_09": {"range": "Q251-Q440", "path": "eval/retest_440_replay_2026-07-27/batch_06_09/responses.jsonl", "fixes_included": "+ UI-guard restriction, persona-noun stopwords, discourse-طب guard"}
+  },
+  "probes": [
+    "probe_q032", "probe_fixes_b1 (Q013-Q024)", "probe_q024_v2"
+  ],
+  "timing": "timing.csv via skill inspect_timing (retrieval_metadata.timing_breakdown + error.details.timing_breakdown)",
+  "judging": "manual by Claude against live MongoDB ground truth; no external LLM judge",
+  "verify_commands": [
+    "python -m pytest -q tests/",
+    "python eval/retest_440_replay_2026-07-27/run_replay_440.py --start Q001 --count 50 --output-dir <dir>",
+    "python eval/retest_440_replay_2026-07-27/flag_batch.py <dir>/responses.jsonl"
+  ]
+}

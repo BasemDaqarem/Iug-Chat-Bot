@@ -165,3 +165,36 @@ class TestAdmissionResolution(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── انحدار فرز بنش 440 (2026-07-27): المفاتيح النصية الموسومة ───────────
+
+
+def test_labelled_string_percentage_yields_gendered_facts():
+    """مفتاح الطب مخزَّن نصاً «92% للطلاب و93% للطالبات» — كان يسقط كلياً
+    من الكتالوج لأن ``_number`` تُرجع None للقيم النصية، فتغيب كلية الطب
+    من القوائم التجميعية وأسئلة الأهلية. القيمة التحذيرية غير الموسومة
+    (91% للعام السابق) يجب ألا تُلتقط."""
+    from app.admissions import extract_admission_facts
+
+    docs = [{
+        "record_type": "academic_program",
+        "data": {
+            "program_name": "الطب البشري",
+            "faculty_name": "كلية الطب",
+            "degree_level": "bachelor",
+            "admission_criteria": {
+                "min_high_school_percentage": (
+                    "للعام 2026/2027: 92% للطلاب و93% للطالبات؛ الفرع "
+                    "العلمي فقط. قيمة 91% تخص العام السابق 2025/2026."
+                ),
+                "allowed_high_school_branches": ["علمي فقط"],
+            },
+        },
+    }]
+    facts = extract_admission_facts("academic_programs", docs)
+    values = {fact.min_percentage for fact in facts}
+    assert values == {92.0, 93.0}
+    programs = {fact.program for fact in facts}
+    assert any("للطلاب" in program for program in programs)
+    assert any("للطالبات" in program for program in programs)

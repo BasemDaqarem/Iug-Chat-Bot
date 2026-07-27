@@ -59,6 +59,15 @@ _REFERENCE_WORDS = {
     "المفتاح", "مفتاحه", "مفتاحها",
 }
 
+# أدوات السؤال المعتمدة في فرز البنود: البند الذي يحملها طلبُ معرفةٍ لا
+# قيدُ سياق. «كمان/أيضاً» ذيل سؤال وجود عامي («في علاج طبيعي كمان؟») كان
+# غيابهما يجعل البند سياقاً وصفياً فيسقط من الادعاءات كلياً.
+_INTERROGATIVE_TOKENS = frozenset({
+    "ما", "ماذا", "كم", "كيف", "هل", "متى", "اين",
+    "أين", "وين", "مين", "شو", "ايش", "اعطني", "اريد",
+    "كمان", "ايضا", "أيضا",
+})
+
 CONTEXT_INDEPENDENT = "independent"
 CONTEXT_FOLLOWUP = "followup"
 CONTEXT_CORRECTION = "correction"
@@ -411,7 +420,14 @@ _CLAIM_MARKERS: tuple[tuple[str, tuple[str, ...], str], ...] = (
         "انسحاب", "تحويل", "طلب الالتحاق", "رقم الجلوس", "رقم الهوية",
         "ينفع", "استخدام الهوية", "استخدام الهويه", "يصدقها", "تصديقها",
     ), "ordered_steps"),
-    ("programs", ("تخصصات", "برامج", "مسارات", "الاقسام", "الأقسام"), "program_or_list"),
+    ("programs", (
+        "تخصصات", "برامج", "مسارات", "الاقسام", "الأقسام",
+        # المفرد سؤال مشروع عن برنامج واحد («شو اسم برنامج الطب؟») —
+        # حصر العلامات بالجمع كان يتركه general فيتحول استيضاحاً فارغاً.
+        "برنامج", "تخصص",
+        # مدة الدراسة من حقول سجل البرنامج نفسه.
+        "سنه دراس", "سنة دراس", "سنوات الدراس", "مدة الدراس", "مده الدراس",
+    ), "program_or_list"),
     ("faculties", ("كليات",), "faculty_count_or_list"),
 )
 
@@ -495,7 +511,9 @@ def _academic_entity_phrase(text: str | None) -> str | None:
         elif normalized.startswith("و") and len(normalized) > 4:
             normalized = normalized[1:]
         if (
-            (len(normalized) < 3 and normalized not in {"it", "cs", "ai"})
+            # «طب» حرفان لكنه كيان أكاديمي كامل — إسقاط ما دون 3 أحرف بلا
+            # استثناء كان يمنع الطب من أن يصبح كياناً في أي ادعاء إطلاقاً.
+            (len(normalized) < 3 and normalized not in {"it", "cs", "ai", "طب"})
             or normalized.isdigit()
             or normalized in _ENTITY_NOISE_TOKENS
             or normalized in values
@@ -596,6 +614,11 @@ _OFFICIAL_ADJECTIVE_RE = re.compile(
 
 def _field_for_clause(clause: str) -> tuple[str, str, str]:
     norm = _OFFICIAL_ADJECTIVE_RE.sub(" ", normalize_arabic(clause))
+    # «بدي عدد الكليات، مش عدد البرامج»: الجزء المنفي معيار استبعاد لا طلب —
+    # إبقاؤه كان يجعل علامة «برامج» المنفية تبتلع التصنيف قبل «الكليات»
+    # المطلوبة فعلاً. يُقنَّع رابط الاستبعاد وما يليه (كلمة أو كلمتان).
+    # «بدون» ليست هنا عمداً: «التسجيل بدون رسوم؟» نفيها هو جوهر السؤال.
+    norm = re.sub(r"(?:^|\s)(?:مش|وليس|ليس)\s+\S+(?:\s+\S+)?", " ", norm)
     if "معدل" in norm and "استمرار" in norm:
         return "scholarship_retention", "numeric_percentage", "explicit"
     if "نسبه" in norm and any(
@@ -683,16 +706,20 @@ def _build_claims(
         is_scholarship_retention = (
             "معدل" in norm_clause and "استمرار" in norm_clause
         )
-        if len(clauses) > 1 and not is_scholarship_retention and not clause_tokens.intersection({
-                "ما", "ماذا", "كم", "كيف", "هل", "متى", "اين",
-                "أين", "وين", "مين", "شو", "ايش", "اعطني", "اريد",
-            }) and (
+        if len(clauses) > 1 and not is_scholarship_retention and not clause_tokens.intersection(
+            _INTERROGATIVE_TOKENS
+        ) and (
             "معدل" in norm_clause
             or "فرعي" in norm_clause
             or norm_clause in {"علمي", "ادبي", "شرعي", "صناعي", "تجاري"}
         ):
             # This is a user constraint that scopes the following request,
             # not an additional fact the answer must supply.
+            continue
+        if norm_clause.startswith(("لا ت", "ولا ت", "ما تخ", "بلاش ت")):
+            # تعليمة أسلوبية من المستخدم («لا تخمّن إذا المعلومة مش موجودة»،
+            # «لا تعمم») — تبقى قيداً في الاستعلام المستقل، ولا تتحول بنداً
+            # معرفياً «غير محسوم» يشعل استيضاحاً فارغاً عن سؤال واضح.
             continue
         key_field, resolution, unresolved_key = _resolve_key_concept(
             clause, question, history if frame.followup else []
@@ -737,10 +764,7 @@ def _build_claims(
                 declarative_case_fact
                 or (
                     field_name == "general"
-                    and not clause_tokens.intersection({
-                    "ما", "ماذا", "كم", "كيف", "هل", "متى", "اين",
-                    "أين", "وين", "مين", "شو", "ايش", "اعطني", "اريد",
-                    })
+                    and not clause_tokens.intersection(_INTERROGATIVE_TOKENS)
                 )
                 or (field_name == "general" and norm_clause.startswith((
                     "ما عندي", "انا ", "شهادتي ", "نسيت "
@@ -763,10 +787,20 @@ def _build_claims(
             field_name = "admission_cutoff"
             answer_type = "eligibility_or_list"
             resolution_source = "context"
-        if field_name == "general" and len(clauses) > 1:
+        existence_followup = bool(
+            clause_tokens.intersection({"كمان", "ايضا", "أيضا"})
+        )
+        if (
+            field_name == "general"
+            and len(clauses) > 1
+            and not existence_followup
+        ):
             # In a multipart request, an unclassified clause must not borrow
             # arbitrary evidence through the permissive ``general`` field.
             # Leave it explicit for the semantic planner or clarification.
+            # الاستثناء الوحيد: ذيل سؤال الوجود العامي («في علاج طبيعي
+            # كمان؟») — بند معرفي مكتمل يستهدفه الاسترجاع بكيانه، وتحويله
+            # «غير محسوم» كان يُسقطه من الادعاءات فيُجاب بإنكار خاطئ.
             unresolved.append(clause)
             continue
         generic_requirement_reference = bool(

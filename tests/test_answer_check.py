@@ -815,3 +815,29 @@ class TestDigestContradictedAbsence(unittest.TestCase):
             "كم مفتاح التنسيق لتخصص الهندسة",
             "الحد الأدنى 80% للفرع العلمي.",
             [self.DIGEST]))
+
+
+# ── انحدارات فرز بنش 440 (2026-07-27، الدفعتان 2-3) ─────────────────────
+
+
+def test_quoted_generic_academic_phrase_is_not_an_invented_ui_label():
+    """«الفرع العلمي» توكيد لغوي لا اسم شاشة — كان يُرفض كواجهة مخترعة."""
+    from app.answer_check import unsupported_quoted_procedure_labels
+
+    labels = unsupported_quoted_procedure_labels(
+        "كيف تعرفوا التخصصات المسموحة؟",
+        "تُحدد حسب **الفرع العلمي** ضمن **البرامج المتاحة** في الكتالوج.",
+        ["الفروع المقبولة: علمي، صناعي"],
+    )
+    assert labels == []
+
+
+def test_quoted_ui_word_phrase_is_still_rejected_when_unsupported():
+    from app.answer_check import unsupported_quoted_procedure_labels
+
+    labels = unsupported_quoted_procedure_labels(
+        "كيف أسجل؟",
+        "اضغط على «زر التاكيد النهائي» لإتمام العملية.",
+        ["قدّم طلبك عبر البوابة."],
+    )
+    assert labels, "an unsupported button name must still be flagged"

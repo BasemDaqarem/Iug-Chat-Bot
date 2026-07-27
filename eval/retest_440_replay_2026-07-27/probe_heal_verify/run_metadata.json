@@ -1,0 +1,34 @@
+{
+  "started_at": "2026-07-27T12:03:03.598348+00:00",
+  "source": "C:\\Users\\Mahmoud\\Claude\\Iug-Chat-Bot\\eval\\retest_440_adaptive_rag_v2_2026-07-21\\after_results.jsonl",
+  "start": "Q111",
+  "count": 1,
+  "readiness": {
+    "status": "ready",
+    "index_ready": true,
+    "document_count": 1,
+    "chunk_count": 1,
+    "uploaded_chunk_count": 614,
+    "index_version": "c11d037c6c0fa12053b415cbe705b0fb8db2102257b9e2eb7b5b642f97fd82a3",
+    "failed_sources": [],
+    "failed_refresh_sources": [],
+    "initialization_error": null,
+    "initialization_started_at": 1785153761.6545663,
+    "ready_at": 1785153783.5983484,
+    "mongo_governance": {
+      "status": "stale",
+      "cache_hit": true,
+      "cache_age_ms": 0,
+      "catalog_entry_count": 14,
+      "fact_resolution_count": 122,
+      "last_refresh_ms": 0,
+      "last_refresh_at": "2026-07-27T11:57:31.521580+00:00",
+      "last_attempt_at": "2026-07-27T12:03:03.598348+00:00",
+      "last_error": {
+        "type": "PersistedSnapshot",
+        "category": "startup_fallback",
+        "at": "2026-07-27T12:03:03.596593+00:00"
+      }
+    }
+  }
+}

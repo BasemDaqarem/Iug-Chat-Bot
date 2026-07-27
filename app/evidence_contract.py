@@ -175,6 +175,14 @@ _ENTITY_STOPWORDS = {
     # («اقي» بعد قص أل) فلا يطابقها أي دليل، و«الرسمية» صفة لا كيان.
     "اقي", "لاقي", "بلاقي", "القي", "نلاقي", "تلاقي", "اجيب",
     "رسمي", "رسميه",
+    # نفي عامي وإحالات وعبارات تصحيح: «مفش طب بينهم؟» كان كيانها
+    # «مفش بينهم» و«راجع جوابك: بدي عدد الكليات» كيانها «راجع جوابك».
+    "مفش", "فش", "بينهم", "بينها", "بينهما", "فيهم", "فيها",
+    "راجع", "جوابك", "جواب", "عدد", "كمان", "ايضا",
+    # أوصاف حال السائل لا كيانات: «رسوم طلب التحاق طالب بكالوريوس جديد»
+    # كانت «طالب/جديد» فيها مصطلحين إلزاميين فتفشل مطابقة سجل الرسوم.
+    "طالب", "طالبه", "جديد", "جديده", "وافد", "خريج", "خريجه",
+    "معدلي", "معدلك", "معدله", "معدلها",
     "احكيلي", "حكيلي", "قلي", "قولي", "اشرحلي", "وريني", "فرجيني",
     "بكلف", "بيكلف", "هيكلف", "المبلغ", "الصحيح", "الصحيحه",
     "بقدر", "اقدر", "تقدر", "نقدر", "افوت", "فوت", "ادخل", "انقبل",
@@ -183,9 +191,9 @@ _ENTITY_STOPWORDS = {
 
 def _entity_terms(plan: QueryPlan) -> list[str]:
     terms = []
-    for token in tokenize(plan.standalone_query):
+    for token in tokenize(_strip_discourse_prefix(plan.standalone_query)):
         normalized = normalize_arabic(token)
-        if len(normalized) < 3 or normalized in _ENTITY_STOPWORDS:
+        if (len(normalized) < 3 and normalized != "طب") or normalized in _ENTITY_STOPWORDS:
             continue
         if normalized.isdigit() or normalized in terms:
             continue
@@ -193,9 +201,25 @@ def _entity_terms(plan: QueryPlan) -> list[str]:
     return terms[:8]
 
 
+_DISCOURSE_MEDICINE_RE = re.compile(
+    r"^\s*(?:و)?(?:طب|طيب)\s+(?=لو|شو|ايش|إيش|كيف|وين|ما|هل|كم|اذا|إذا|خلينا|بدي)"
+)
+
+
+def _strip_discourse_prefix(value: str) -> str:
+    """«طب لو صناعي؟» — «طب» الافتتاحية أداة كلام (=طيّب) لا كيان الطب.
+
+    بعد السماح لكلمة «طب» ذات الحرفين كمصطلح كيان، صارت الأداة الكلامية
+    تسحب سجلات كلية الطب إلى أسئلة لا علاقة لها بها. تُحذف فقط في أول
+    الجملة وقبل أداة استفهام/شرط — «طب الأسنان» و«مفتاح الطب» لا يمسّان.
+    """
+    return _DISCOURSE_MEDICINE_RE.sub("", value)
+
+
 def _claim_entity_terms(value: str | None) -> list[str]:
     if not value:
         return []
+    value = _strip_discourse_prefix(value)
     terms = []
     for token in tokenize(value):
         normalized = normalize_arabic(token)
@@ -204,7 +228,7 @@ def _claim_entity_terms(value: str | None) -> list[str]:
         # ``العلوم العام``.  Compare their lexical cores in both cases.
         if normalized.startswith("ال") and len(normalized) > 4:
             normalized = normalized[2:]
-        if len(normalized) < 3 or normalized in _ENTITY_STOPWORDS:
+        if (len(normalized) < 3 and normalized != "طب") or normalized in _ENTITY_STOPWORDS:
             continue
         if normalized.isdigit() or normalized in terms:
             continue

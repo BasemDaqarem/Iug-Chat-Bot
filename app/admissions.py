@@ -148,18 +148,55 @@ def _year_from(node: dict, inherited: str) -> str:
     return inherited
 
 
-def _percentage_fields(node: dict) -> List[Tuple[float, Tuple[str, ...], str]]:
-    results: List[Tuple[float, Tuple[str, ...], str]] = []
+_LABELLED_PERCENT_RE = re.compile(
+    r"(\d{1,3}(?:\.\d+)?)\s*%\s*لل(\w{3,12})"
+)
+
+
+def _labelled_percentages(value) -> List[Tuple[float, str]]:
+    """نسب موسومة داخل قيمة نصية: «92% للطلاب و93% للطالبات».
+
+    بعض المفاتيح الحقيقية غير قابلة للاختزال في رقم واحد (مفتاح الطب مقسوم
+    بين الطلاب والطالبات) فيُخزَّن الحقل نصاً، وكانت ``_number`` تُرجع None
+    فيسقط البرنامج من الكتالوج كلياً — فتغيب كلية الطب من القوائم التجميعية
+    ومن أسئلة «معدلي X بقبلني؟». الوسم «لل<فئة>» شرط إلزامي، لذا القيم
+    التحذيرية مثل «91% تخص العام السابق» لا تُلتقط.
+    """
+    if not isinstance(value, str) or "%" not in value:
+        return []
+    results: List[Tuple[float, str]] = []
+    for match in _LABELLED_PERCENT_RE.finditer(value):
+        number = float(match.group(1))
+        label = match.group(2)
+        if 40 <= number <= 100 and (number, label) not in results:
+            results.append((number, label))
+    return results
+
+
+def _percentage_fields(
+    node: dict,
+) -> List[Tuple[float, Tuple[str, ...], str, str]]:
+    results: List[Tuple[float, Tuple[str, ...], str, str]] = []
     allowed = _branches(node.get("allowed_high_school_branches"))
 
     generic = _number(node.get("min_high_school_percentage"))
     if generic is not None:
-        results.append((generic, allowed, "min_high_school_percentage"))
+        results.append((generic, allowed, "min_high_school_percentage", ""))
+    else:
+        for number, label in _labelled_percentages(
+            node.get("min_high_school_percentage")
+        ):
+            results.append((
+                number,
+                allowed,
+                f"min_high_school_percentage[{label}]",
+                f"لل{label}",
+            ))
 
     direct = _number(node.get("min_percentage"))
     branch = _scalar(node.get("branch"))
     if direct is not None and branch:
-        results.append((direct, (_branch_name(branch),), "min_percentage"))
+        results.append((direct, (_branch_name(branch),), "min_percentage", ""))
 
     suffixes = {
         "min_high_school_percentage_scientific": ("علمي",),
@@ -171,7 +208,7 @@ def _percentage_fields(node: dict) -> List[Tuple[float, Tuple[str, ...], str]]:
     for key, field_branches in suffixes.items():
         value = _number(node.get(key))
         if value is not None:
-            results.append((value, field_branches, key))
+            results.append((value, field_branches, key, ""))
     return results
 
 
@@ -212,11 +249,17 @@ def extract_admission_facts(
         if percentages and local.get("faculty"):
             target_programs = local.get("programs") or ("عام",)
             degree = local.get("degree") or _DEGREE_BACHELOR
-            for percentage, branches, field_name in percentages:
+            for percentage, branches, field_name, audience in percentages:
                 for program in target_programs:
+                    # الوسم الجندري جزء من هوية المفتاح لا ملاحظة هامشية:
+                    # «الطب البشري (للطلاب) 92» و«الطب البشري (للطالبات) 93»
+                    # حقيقتان منفصلتان تدخلان الترتيب والمطابقة معاً.
+                    labelled_program = (
+                        f"{program} ({audience})" if audience else str(program)
+                    )
                     facts.append(AdmissionFact(
                         faculty=str(local["faculty"]),
-                        program=str(program),
+                        program=labelled_program,
                         degree=str(degree),
                         branches=tuple(branches),
                         min_percentage=percentage,

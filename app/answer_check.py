@@ -600,6 +600,18 @@ def unsupported_quoted_procedure_labels(
             continue
         if len(phrase_tokens) == 1 and normalized not in status_marks:
             continue
+        # عبارة مقتبسة بلا أي مفردة واجهة توكيدٌ لغوي لا اسم شاشة: «الفرع
+        # العلمي» و«البرامج المتاحة» كانا يُرفضان كحالات واجهة مخترعة فيُعدم
+        # جواب سليم. يبقى الرفض لما تحمل العبارة مفردة واجهة أو حالة سير عمل.
+        ui_tokens = {
+            "صفحه", "زر", "شاشه", "ايقونه", "قائمه", "تبويب",
+            "رساله", "نافذه", "خيار", "حقل",
+        }
+        if (
+            normalized not in status_marks
+            and not phrase_tokens.intersection(ui_tokens)
+        ):
+            continue
         if phrase not in unsupported:
             unsupported.append(phrase)
     return unsupported

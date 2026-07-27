@@ -1301,3 +1301,57 @@ def test_verifier_evidence_ordering_no_entities_keeps_order():
     from app.semantic_rag import order_evidence_for_claims
     evidence = ["أ", "ب"]
     assert order_evidence_for_claims(evidence, {}) == evidence
+
+
+# ── انحدارات فرز بنش 440 (2026-07-27) ──────────────────────────────────
+
+
+def test_negated_marker_does_not_hijack_clause_field():
+    """«بدي عدد الكليات، مش عدد البرامج» — الجزء المنفي معيار استبعاد."""
+    _frame, plan = build_query_plan(
+        "راجع جوابك: بدي عدد الكليات، مش عدد البرامج.", []
+    )
+    fields = [claim.canonical_field for claim in plan.claims]
+    assert "faculties" in fields
+    assert "programs" not in fields
+
+
+def test_singular_program_name_clause_is_a_programs_claim():
+    """«شو اسم برنامج الطب بالضبط وكم سنة دراسته؟» يجب ألا يتحول استيضاحاً."""
+    _frame, plan = build_query_plan(
+        "شو اسم برنامج الطب بالضبط وكم سنة دراسته؟", []
+    )
+    assert plan.requires_clarification is False
+    assert plan.unresolved_clauses == []
+    assert {claim.canonical_field for claim in plan.claims} == {"programs"}
+
+
+def test_user_style_instruction_clause_is_not_an_unresolved_claim():
+    """«لا تخمّن إذا المعلومة مش موجودة» تعليمة لا بند معرفي."""
+    _frame, plan = build_query_plan(
+        "في صيدلة أو علاج طبيعي كمان؟ لا تخمّن إذا المعلومة مش موجودة.", []
+    )
+    assert plan.requires_clarification is False
+    assert all("تخمن" not in clause for clause in plan.unresolved_clauses)
+    assert plan.claims, "existence follow-up must produce a claim"
+
+
+def test_medicine_two_letter_token_survives_entity_extraction():
+    """«طب» حرفان لكنه كيان أكاديمي — كان يسقط من مصطلحات المطابقة كلياً،
+    بينما كانت «مفش/بينهم» العاميتان تدخلانها كمصطلحات إلزامية."""
+    from app.evidence_contract import _claim_entity_terms
+
+    terms = _claim_entity_terms("مفش طب بينهم")
+    assert "طب" in terms
+    assert "مفش" not in terms
+    assert "بينهم" not in terms
+
+
+def test_sentence_initial_discourse_tab_is_not_a_medicine_entity():
+    """«طب لو صناعي؟» — «طب» الافتتاحية أداة كلام (=طيّب) لا كيان الطب،
+    بينما «مفتاح الطب البشري» و«مفش طب بينهم» يبقيان كيانَي طب."""
+    from app.evidence_contract import _claim_entity_terms
+
+    assert "طب" not in _claim_entity_terms("طب لو صناعي ومعدلي 82")
+    assert "الطب" in _claim_entity_terms("مفتاح الطب البشري")
+    assert "طب" in _claim_entity_terms("مفش طب بينهم")
