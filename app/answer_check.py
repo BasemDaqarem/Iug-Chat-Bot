@@ -837,9 +837,25 @@ def ineligible_admission_options(
     return list(dict.fromkeys(offending))
 
 
-def missing_admission_faculties(answer: str, sources: Iterable[str]) -> List[str]:
-    """كل كلية باقية بعد ترشيح الفرع/المعدل يجب أن تظهر في الجواب."""
+def missing_admission_faculties(
+    answer: str, sources: Iterable[str], question: str = ""
+) -> List[str]:
+    """كل كلية باقية بعد ترشيح الفرع/المعدل يجب أن تظهر في الجواب.
+
+    إلا إذا سمّى السائل كليةً بعينها («رتب خيارات كلية العلوم»): عندها نطاق
+    الاكتمال هو الكليات المذكورة في سؤاله فقط — مطالبة جواب مُقيَّد النطاق
+    بكل كليات الجدول كانت تعدم أجوبة صحيحة في القسم الصعب كله.
+    """
     expected = _expected_admission_faculties(sources)
+    norm_question = normalize_arabic(question or "")
+    if norm_question:
+        mentioned = [
+            faculty for faculty in expected
+            if normalize_arabic(faculty).removeprefix("كليه ").strip()
+            in norm_question
+        ]
+        if mentioned:
+            expected = mentioned
     norm_answer = normalize_arabic(answer)
     missing = [
         faculty for faculty in expected
@@ -1099,10 +1115,13 @@ def ignored_admission_branch_restriction(
     """
     if not query_rewrite.has_admission_intent(question):
         return []
-    norm_question = normalize_arabic(question)
     branches = ("علمي", "ادبي", "شرعي", "تجاري", "صناعي")
+    # مطابقة توكنات تامة لا نصاً جزئياً: «الهندسة الصناعية» اسم برنامج،
+    # وقراءة «صناعي» من داخلها كانت تجعل سؤال رسوم بريئاً طلبَ أهلية لفرع
+    # لا يقبله البرنامج فيُعدم الجواب. «فرعي صناعي» توكن تام ويبقى ممسوكاً.
+    question_tokens = set(tokenize(question))
     requested = next(
-        (branch for branch in branches if branch in norm_question), None
+        (branch for branch in branches if branch in question_tokens), None
     )
     terms = []
     for value in entity_terms:
@@ -1593,7 +1612,7 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
             "ولا تستخدم «جميع البرامج» أو «وغيرها» بديلاً عنها."
         )
     missing_faculties = (
-        missing_admission_faculties(answer, evidence)
+        missing_admission_faculties(answer, evidence, question)
         if admission_option_list else []
     )
     if missing_faculties:

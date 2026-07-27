@@ -841,3 +841,55 @@ def test_quoted_ui_word_phrase_is_still_rejected_when_unsupported():
         ["قدّم طلبك عبر البوابة."],
     )
     assert labels, "an unsupported button name must still be flagged"
+
+
+def test_industrial_engineering_program_name_is_not_a_branch_constraint():
+    """«الهندسة الصناعية» اسم برنامج — قراءة «صناعي» من داخلها كانت تحوّل
+    سؤال رسوم إلى طلب أهلية لفرع محظور فيُعدم الجواب. «فرعي صناعي» توكن
+    تام ويبقى ممسوكاً."""
+    from app.answer_check import ignored_admission_branch_restriction
+
+    evidence = [
+        "[ملف: academic_programs]\nالهندسة الصناعية | الفروع: علمي | "
+        "الحد الأدنى: 80%"
+    ]
+    assert ignored_admission_branch_restriction(
+        "ما سعر ساعة الهندسة الصناعية ومفتاحها؟",
+        "سعر الساعة 28 ديناراً ومفتاح القبول 80%.",
+        evidence,
+        ["الهندسه", "الصناعيه"],
+    ) == []
+    assert ignored_admission_branch_restriction(
+        "أنا فرعي صناعي ومعدلي 85، بقدر أدخل الهندسة الصناعية؟",
+        "نعم تستطيع الالتحاق بالهندسة الصناعية.",
+        evidence,
+        ["الهندسه", "الصناعيه"],
+    )
+
+
+def test_faculty_scoped_option_list_is_not_required_to_cover_all_faculties():
+    """«رتب خيارات كلية العلوم» جوابه محصور بالعلوم — مطالبته بكل كليات
+    الجدول كانت تعدم أجوبة القسم الصعب المقيدة النطاق. السؤال المفتوح يبقى
+    مطالباً بالجدول كله."""
+    from app.answer_check import missing_admission_faculties
+
+    sources = [
+        "كلية العلوم | البرامج: الرياضيات، الفيزياء | الفروع: علمي | الحد الأدنى: 65%\n"
+        "كلية الآداب | البرامج: اللغة العربية | الفروع: علمي، أدبي | الحد الأدنى: 65%\n"
+        "كلية التربية | البرامج: تعليم العلوم | الفروع: علمي، أدبي | الحد الأدنى: 65%\n"
+        "كلية أصول الدين | البرامج: عام | الفروع: علمي، أدبي، شرعي | الحد الأدنى: 65%\n"
+        "كلية الشريعة والقانون | البرامج: الشريعة | الفروع: علمي، أدبي، شرعي | الحد الأدنى: 65%\n"
+        "كلية الاقتصاد والعلوم الإدارية | البرامج: المحاسبة | الفروع: علمي، أدبي | الحد الأدنى: 65%"
+    ]
+    scoped = missing_admission_faculties(
+        "خيارات كلية العلوم: الرياضيات والفيزياء (الحد الأدنى 65%).",
+        sources,
+        "أنا علمي معدلي 65؛ رتب لي خيارات كلية العلوم المعروفة.",
+    )
+    assert scoped == []
+    open_question = missing_admission_faculties(
+        "خيارات كلية العلوم: الرياضيات والفيزياء.",
+        sources,
+        "معدلي 65 علمي، شو كل التخصصات اللي بتقبلني؟",
+    )
+    assert len(open_question) >= 2
