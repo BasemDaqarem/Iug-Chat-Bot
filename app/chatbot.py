@@ -1233,6 +1233,34 @@ class IUGChatbot:
             component="answer_repair",
         )
 
+    @staticmethod
+    def _rejection_message(issues: list[str], contract_metadata: dict) -> str:
+        """رسالة رفض مسبّبة حسب عائلة الفشل الفعلية.
+
+        الرسالة العامة الواحدة كانت تعامل غياب المعلومة وتعارض القيم والخطأ
+        التقني معاملة واحدة، فلا يعرف السائل هل يعيد الصياغة أم يحدد فئته
+        أم ينتظر. التصنيف حتمي من عقد الأدلة ونصوص الفاحص — بلا LLM إضافي.
+        """
+        joined = " ".join(issues)
+        if contract_metadata.get("contradictions") or "تعارض" in joined:
+            return (
+                "وجدتُ أكثر من قيمة لهذه المعلومة في مصادر الجامعة، ويبدو "
+                "أنها تخص فئات أو أعواماً مختلفة؛ حدّد الفئة أو العام "
+                "المطلوب بدقة أكبر حتى أعطيك القيمة الصحيحة."
+            )
+        if (
+            contract_metadata.get("missing_fields")
+            or not contract_metadata.get("sufficient", True)
+            or "غير موجود" in joined
+            or "غير وارد" in joined
+        ):
+            return (
+                "لم أجد في ملفات الجامعة المتاحة معلومة موثقة تجيب عن هذا "
+                "السؤال. جرّب صياغة أدق، أو راجع عمادة القبول والتسجيل: "
+                "regist@iugaza.edu.ps"
+            )
+        return "حدث خطأ أثناء التحقق من مصادر الجامعة؛ أعد المحاولة بعد قليل."
+
     def _generate_validated_answer(
         self,
         prepared: dict,
@@ -1836,14 +1864,105 @@ class IUGChatbot:
                         "رفض المدقق الدلالي الإجابة ولا توجد محاولة إصلاح متبقية."
                     )
 
-        # A known deterministic failure is never delivered (and therefore can
-        # never be streamed or written to conversation history).
+        # A known deterministic failure is never delivered as-is — but the
+        # claim contract knows exactly which parts ARE supported.  Killing the
+        # whole answer over one uncovered claim was the top systemic failure
+        # of the 240-benchmark (8/18 «إنكار دليل حاضر»): deliver the supported
+        # parts through one final strict LLM phrasing, and refuse only when
+        # nothing safe remains.
+        conservative_used = False
+        # سقف صلب: محاولات التوليد العادية + محاولة إنقاذ محافظة واحدة فقط —
+        # والإنقاذ عند بلوغ السقف مقصور على عائلات «الخلاف» (النموذج ينكر
+        # وقيمة العقد مسندة، أو تغطية ناقصة يمكن التصريح بها). أما عائلات
+        # «التأليف» (رابط/حقل/حالة مخترعة) فنداء إضافي عليها هدرٌ محكوم
+        # بالرفض — يبقى سقفها مسودة + إصلاح واحد كما تحرسه الاختبارات.
+        # «حوّلتَ امتحاناً…» ليست ضمن الحجب عمداً: حارس التحويل يمسك
+        # الإثبات فقط والنفي يمر منه، فالإنقاذ الصارم من الأدلة المسندة
+        # يصل إلى الصيغة النافية الصحيحة («الشامل للتجسير لا للطب») بدل
+        # موت الجواب في تجاذب حارسَي الإنكار والتحويل.
+        _FABRICATION_MARKERS = (
+            "أضفت", "اخترعتَ", "ليس رابطاً", "لا تنسخ رابطاً",
+            "رابط دليل/خطوات",
+        )
+        rescue_allowed = generation_count < max_generation_attempts or (
+            generation_count == max_generation_attempts
+            and not any(
+                marker in issue
+                for issue in post_retry_issues
+                for marker in _FABRICATION_MARKERS
+            )
+        )
+        if post_retry_issues and rescue_allowed:
+            resolved_ids = {
+                evidence_id
+                for coverage in contract_metadata.get(
+                    "claim_coverage", {}
+                ).values()
+                if coverage.get("resolved")
+                for evidence_id in coverage.get("evidence_ids", [])
+            }
+            pool = list(prepared.get("validation_chunks", prepared["chunks"]))
+            supported = [
+                item for item in pool
+                if hashlib.sha256(item.encode("utf-8")).hexdigest()
+                in resolved_ids
+            ] if resolved_ids else []
+            if not supported and contract_metadata.get("sufficient"):
+                supported = list(prepared["chunks"])
+            if supported:
+                safe_evidence = (
+                    "أجب فقط بما تثبته الأدلة التالية حرفياً، وصرّح نصاً بأن "
+                    "بقية المطلوب غير موثق في بيانات الجامعة الحالية دون "
+                    "تخمينه ودون اختراع قيمة أو رابط أو خطوة:\n\n"
+                    + "\n\n".join(supported)
+                )
+            else:
+                safe_evidence = (
+                    "المعلومة المطلوبة غير موثقة في بيانات الجامعة الحالية. "
+                    "قل ذلك بوضوح وبأدب، ووجّه السائل إلى عمادة القبول "
+                    "والتسجيل (regist@iugaza.edu.ps) دون اختراع أي معلومة."
+                )
+            answer = self._safe_llm_answer(
+                question,
+                safe_evidence,
+                max_tokens=generation_max_tokens,
+                strict=True,
+            )
+            generation_count += 1
+            conservative_used = True
+            remaining_issues = answer_issues(answer)
+            if not remaining_issues:
+                safe_llm_fallback = True
+                post_retry_issues = []
+            else:
+                # قفل الإنكار: العقد يعدّ الادعاء مسنداً لمجرد تلازم علامة
+                # وكيان في مقطع واحد، والنموذج بعد إصلاحٍ وإنقاذٍ ما زال
+                # يقول إن القيمة الفعلية غير ظاهرة. عند انحصار الاعتراضات
+                # المتبقية في هذه العائلة (أو في «التغطية الناقصة» التي صرّح
+                # الجواب المحافظ بها نصاً) يكون الجواب الصادق المتحفظ أفضل
+                # من الإعدام — وهو جواب LLM كامل لا نص بايثون.
+                denial_deadlock_only = all(
+                    "ادعيتَ أن المعلومة غير موجودة" in issue
+                    or "لم يغطِّ جميع الادعاءات" in issue
+                    for issue in remaining_issues
+                )
+                if denial_deadlock_only:
+                    safe_llm_fallback = True
+                    post_retry_issues = []
+                    verification_outcome = "conservative_denial_delivered"
+                else:
+                    post_retry_issues = remaining_issues
+
+        # Refusal is the last resort, and its message must state the actual
+        # cause — the generic text treated absence, conflict and technical
+        # failure identically, so the user never knew what to do next.
         if post_retry_issues:
             raise ChatbotError(
-                "تعذر اعتماد إجابة آمنة بعد التحقق؛ أعد صياغة السؤال أو حاول لاحقاً.",
+                self._rejection_message(post_retry_issues, contract_metadata),
                 details={
                     "verification_outcome": "rejected",
                     "issues": list(post_retry_issues),
+                    "conservative_attempted": conservative_used,
                 },
             )
 
@@ -1872,7 +1991,9 @@ class IUGChatbot:
         else:
             turn_status = sessions_mod.TurnStatus.INSUFFICIENT_EVIDENCE
         generation_outcome = (
-            "safe_llm_fallback"
+            "conservative_partial"
+            if conservative_used
+            else "safe_llm_fallback"
             if safe_llm_fallback
             else "semantic_repair"
             if semantic_repair
@@ -3468,6 +3589,38 @@ class IUGChatbot:
                 "الأدلة مرتبط بالتجسير/الدبلوم، والطب مستثنى من ذلك المسار. "
                 "لا تثبت وجود امتحان قبل تخصص الطب إلا بدليل يربط الامتحان "
                 "بالطب ومرحلة القبول نفسها صراحةً."
+            )
+        # قرار منتج معتمد (17/07): «البوت صديق الطالب» — السؤال المعرفي
+        # العام خارج نطاق الجامعة يُجاب من المعرفة العامة بأدب، لا برسالة
+        # «غير موجود في المصادر». عقد الأدلة وحده كان يفرض «أجب بالمسند
+        # فقط» فيخنق قاعدة المعرفة العامة في _BASE_POLICY. الشروط متحفظة:
+        # لا مرساة جامعية في السؤال، ولا أدلة كافية، ولا سياق خاص/أمني.
+        norm_general = normalize_arabic(search_question or question)
+        university_anchor = any(
+            marker in norm_general
+            for marker in (
+                "جامع", "كليه", "كليت", "iug", "قبول", "تسجيل", "رسوم",
+                "منح", "معدل", "تخصص", "برنامج", "طالب", "موظف", "مفتاح",
+                "توجيهي", "ثانوي", "فصل", "ساعه", "مساق", "امتحان",
+            )
+        )
+        # لا نشترط نقص عقد الأدلة هنا: عقد general يتشبع بأي مقطع يشارك
+        # السؤال كلمةً (سؤال «الفيزياء الحيوية» أسنده مقطعُ «منحة تخصص
+        # الفيزياء») فكانت التعليمة لا تُحقن أبداً. الأولوية للدليل الجامعي
+        # إن أجاب فعلاً، والمعرفة العامة عند خلوّه من الجواب.
+        if (
+            plan.domains == ["general"]
+            and not university_anchor
+            and private_context is None
+            and not safety_directive
+        ):
+            dynamic_instructions.append(
+                "هذا سؤال معرفي عام لا يخص شؤون الجامعة: إن وجدتَ في "
+                "المقاطع المرفقة جواباً مباشراً له فاعتمده، وإلا فأجب عنه "
+                "من معرفتك العامة الموثوقة بإيجاز وأدب دون أن تنسب الجواب "
+                "إلى ملفات الجامعة، ودون أن تقول إن المعلومة غير موجودة "
+                "في المصادر. إن كان الموضوع متغيراً بمرور الوقت فاذكر أن "
+                "التفاصيل الحديثة تحتاج تحققاً من مصادرها الرسمية."
             )
 
         prompt_route = (

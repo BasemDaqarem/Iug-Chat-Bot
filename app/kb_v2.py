@@ -188,6 +188,52 @@ def _normalized_unique(values, *, limit: int | None = None) -> List[str]:
     return result
 
 
+# اسم الحقل المنظم مفردات بحث مشروعة: سجل يحمل study_plan_url هو فعلاً
+# «رابط الخطة الدراسية» حتى لو لم يكرر answer_text العبارة — سؤال «وين ألاقي
+# خطة بكالوريوس هندسة الحاسوب؟» كان لا يطابق سجل البكالوريوس لفظياً إطلاقاً
+# لأن كلمة «خطة» لم ترد في نصه، بينما وردت في سجلَي الماجستير والدكتوراه.
+# الخريطة على مستوى اسم الحقل (لكل السجلات)، لا على مستوى أي سؤال بعينه.
+_DATA_LEAF_SEARCH_LABELS = {
+    "study_plan_url": "رابط الخطة الدراسية خطة البرنامج الخطة الرسمية",
+    "min_high_school_percentage": (
+        "مفتاح القبول الحد الأدنى لمعدل الثانوية العامة نسبة القبول التنسيق"
+    ),
+    "credit_hour_fee": "سعر الساعة المعتمدة رسوم الساعة",
+    "thesis_fee": "رسوم الرسالة والأطروحة",
+    "remedial_hour_fee": "رسوم الساعة الاستدراكية",
+    "allowed_high_school_branches": "فروع الثانوية العامة المقبولة",
+    "discount_percentage": "نسبة المنحة نسبة الإعفاء",
+    "retention_gpa_required": "معدل الاستمرار المطلوب للمنحة",
+}
+
+
+def _data_search_terms(record: dict) -> List[str]:
+    """عبارات بحث عربية مشتقة من أسماء حقول ``data`` الحاضرة فعلاً."""
+    data = record.get("data")
+    if not isinstance(data, dict):
+        return []
+    terms: List[str] = []
+    stack = [data]
+    while stack:
+        node = stack.pop()
+        for key, value in node.items():
+            if isinstance(value, dict):
+                stack.append(value)
+                continue
+            if value in (None, "", [], {}):
+                continue
+            label = _DATA_LEAF_SEARCH_LABELS.get(str(key))
+            if label and label not in terms:
+                terms.append(label)
+            if key == "allowed_high_school_branches" and isinstance(
+                value, (list, tuple)
+            ):
+                joined = "، ".join(str(item) for item in value)
+                if joined and joined not in terms:
+                    terms.append(joined)
+    return terms
+
+
 def _context_without_answer(record: dict) -> str:
     """Keep document context but avoid embedding the answer twice.
 
@@ -253,7 +299,11 @@ def build_lexical_text(
     *,
     content_override: str | None = None,
 ) -> str:
-    """BM25 projection kept separate from the compact dense projection."""
+    """BM25 projection kept separate from the compact dense projection.
+
+    يُبنى فهرس BM25 وقت التشغيل ولا يدخل بصمة فهرس المتجهات، لذا إغناء هذا
+    النص آمن ولا يستدعي إعادة تضمين.
+    """
     record = _clean(record)
     retrieval = record.get("retrieval") or {}
     parts = [
@@ -263,6 +313,7 @@ def build_lexical_text(
         *_normalized_unique(retrieval.get("aliases"), limit=8),
         *_normalized_unique(retrieval.get("keywords"), limit=12),
         *_normalized_unique(retrieval.get("example_queries"), limit=3),
+        *_data_search_terms(record),
         (
             str(content_override).strip()
             if content_override is not None
@@ -291,6 +342,65 @@ def _source_line(record: dict) -> str:
             if title and title not in titles:
                 titles.append(title)
     return "، ".join(titles)
+
+
+_STRUCTURED_DATA_MAX_VALUE_CHARS = 300
+# أوراق نثرية تكرر answer_text/العنوان بحكم البنية — لا تضيف حقيقة جديدة.
+_STRUCTURED_DATA_SKIP_LEAVES = frozenset({"official_text", "question", "answer"})
+
+
+def _structured_data_lines(record: dict, existing_text: str) -> List[str]:
+    """أسطر `data.<path>: value` الحتمية من الحقول المنظمة للسجل.
+
+    answer_text مكتوب يدوياً وقد يُسقط حقيقة موجودة في ``data`` (رابط خطة،
+    مفتاح قبول رقمي، رسوم…) فتصبح غير مرئية لنموذج الإجابة رغم وجودها في
+    السجل — هذا سبب «لا يوجد رابط» لخطة بكالوريوس هندسة الحاسوب بينما
+    ``data.study_plan_url`` يحملها. تعيد هذه الأسطر كل ورقة scalar قصيرة إلى
+    الدليل بصيغة key: value التي تتعرف عليها فاحصات العقد الحتمية أصلاً
+    (`_STRUCTURED_LINE_RE`، علامة min_high_school، ربط الرسوم بسجلها).
+
+    القيم الطويلة (نصوص رسمية مقسمة أصلاً) تُتخطى، والقيم النصية الطويلة
+    المكررة حرفياً في بقية الدليل تُتخطى؛ أما القصيرة (أرقام ومفاتيح) فتُبقى
+    دائماً — مطابقة «18» عرضياً داخل جملة ليست تكراراً حقيقياً.
+    """
+    data = record.get("data")
+    if not isinstance(data, dict):
+        return []
+    lines: List[str] = []
+
+    def walk(prefix: str, value) -> None:
+        if isinstance(value, dict):
+            for key in sorted(value):
+                walk(f"{prefix}.{key}", value[key])
+            return
+        if isinstance(value, (list, tuple)):
+            scalars = [
+                str(item).strip()
+                for item in value
+                if isinstance(item, (str, int, float, bool)) and str(item).strip()
+            ]
+            if scalars and len(scalars) == len(value):
+                walk(prefix, "، ".join(scalars))
+            else:
+                for index, item in enumerate(value):
+                    walk(f"{prefix}[{index}]", item)
+            return
+        if value is None:
+            return
+        text = str(value).strip()
+        if not text:
+            return
+        leaf = prefix.rsplit(".", 1)[-1].split("[", 1)[0]
+        if leaf in _STRUCTURED_DATA_SKIP_LEAVES:
+            return
+        if len(text) > _STRUCTURED_DATA_MAX_VALUE_CHARS:
+            return
+        if len(text) >= 12 and text in existing_text:
+            return
+        lines.append(f"{prefix}: {text}")
+
+    walk("data", data)
+    return lines
 
 
 def build_evidence_text(
@@ -342,6 +452,11 @@ def build_evidence_text(
     if validity.get("verified_at"):
         validity_parts.append(f"آخر_تحقق: {validity['verified_at']}")
     lines.append("السريان: " + "؛ ".join(validity_parts))
+    if include_extras:
+        data_lines = _structured_data_lines(record, "\n".join(lines))
+        if data_lines:
+            lines.append("بيانات منظمة:")
+            lines.extend(data_lines)
     return "\n".join(lines)
 
 

@@ -400,7 +400,7 @@ def level_violation(answer: str, asked_level: str | None) -> bool:
 
 
 def _canonical_url(value: str) -> str:
-    value = value.rstrip(".,،؛;:!?؟)]}»\"'")
+    value = value.rstrip(".,،؛;:!?؟)]}»\"'*_")
     if value.lower().startswith("www."):
         value = "https://" + value
     return value.rstrip("/").lower()
@@ -411,7 +411,7 @@ def unsupported_urls(answer: str, sources: Iterable[str]) -> List[str]:
     source_blob = " ".join(sources) + " " + _TRUSTED_CONTACT_EVIDENCE
     supported = {_canonical_url(m.group(0)) for m in _URL_RE.finditer(source_blob)}
     return [
-        m.group(0).rstrip(".,،؛;:!?؟)]}»\"'")
+        m.group(0).rstrip(".,،؛;:!?؟)]}»\"'*_")
         for m in _URL_RE.finditer(answer)
         if _canonical_url(m.group(0)) not in supported
     ]
@@ -420,7 +420,7 @@ def unsupported_urls(answer: str, sources: Iterable[str]) -> List[str]:
 def malformed_urls(answer: str) -> List[str]:
     """URL-like text with one slash is never a usable link, even if copied."""
     return [
-        match.group(0).rstrip(".,،؛;:!?؟)]}»\"'")
+        match.group(0).rstrip(".,،؛;:!?؟)]}»\"'*_")
         for match in _MALFORMED_URL_RE.finditer(answer)
     ]
 
@@ -909,13 +909,13 @@ def mislabelled_guide_as_direct_link(
             continue
         records = [
             source for source in source_list
-            if raw_url.rstrip(".,،؛;:!?؟)]}»\"'") in source
+            if raw_url.rstrip(".,،؛;:!?؟)]}»\"'*_") in source
         ]
         if not records:
             continue
         nearby_records = []
         for source in records:
-            position = source.find(raw_url.rstrip(".,،؛;:!?؟)]}»\"'"))
+            position = source.find(raw_url.rstrip(".,،؛;:!?؟)]}»\"'*_"))
             if position >= 0:
                 nearby_records.append(source[max(0, position - 500):position + 500])
         nearby_blob = normalize_arabic("\n".join(nearby_records))
@@ -1232,10 +1232,21 @@ def guaranteed_final_admission(question: str, answer: str) -> List[str]:
     return found
 
 
+_ACADEMIC_YEAR_RE = re.compile(r"(20\d{2})\s*[/\-]\s*(20\d{2})")
+
+
 def missing_competitive_admission_caveat(
     question: str, answer: str, sources: Iterable[str]
 ) -> bool:
-    """A dated competitive cutoff must never be presented as a fixed fact."""
+    """A dated competitive cutoff must never be presented as a fixed fact.
+
+    القاعدة القديمة كانت مقفولة على «2025/2026» حرفياً من زمن كانت البيانات
+    تحمل المرجع المؤرخ القديم فقط؛ بعد اعتماد مفتاح العام الحالي في الدليل
+    صارت تُعدم الجوابَ الصحيح (قيمة العام الحالي بسنتها) لأنه لا يكرر سنة
+    قديمة. الصيغة العامة: الجواب الذي يسند القيمة إلى أحدث عام موثق في
+    الدليل نفسه جوابٌ مؤرخ سليم؛ ويبقى الاعتراض على عرض قيمة مؤرخة قديمة
+    بلا سنة ولا تنويه تنافسية.
+    """
     if not query_rewrite.has_admission_intent(question):
         return False
     norm_question = normalize_arabic(question)
@@ -1244,10 +1255,21 @@ def missing_competitive_admission_caveat(
     source_blob = normalize_arabic("\n".join(sources))
     if not any(mark in source_blob for mark in ("تنافسي", "يتغير", "متغير")):
         return False
-    if not re.search(r"2025\s*[/\-]\s*2026", source_blob):
+    source_years = [
+        (int(m.group(1)), int(m.group(2)))
+        for m in _ACADEMIC_YEAR_RE.finditer(source_blob)
+    ]
+    if not source_years:
         return False
+    latest_source_year = max(source_years)
     norm_answer = normalize_arabic(answer)
-    has_date = bool(re.search(r"2025\s*[/\-]\s*2026", norm_answer))
+    answer_years = [
+        (int(m.group(1)), int(m.group(2)))
+        for m in _ACADEMIC_YEAR_RE.finditer(norm_answer)
+    ]
+    if answer_years and max(answer_years) >= latest_source_year:
+        return False
+    has_date = bool(answer_years)
     has_caveat = any(
         mark in norm_answer
         for mark in ("تنافسي", "يتغير", "متغير", "عدد المتقدمين")

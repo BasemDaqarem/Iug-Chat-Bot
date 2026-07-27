@@ -57,9 +57,16 @@ def parse_cases(path: Path) -> list[dict[str, Any]]:
                     "question": fields["السؤال"],
                 }
             )
-    expected = [f"T{number:03d}" for number in range(1, 42)]
-    if [case["qid"] for case in cases] != expected:
-        raise ValueError(f"Expected T001..T041; found {len(cases)} ordered cases")
+    # The suite grows over time; require a contiguous ordered T-range starting
+    # at T001 instead of a hardcoded count, so additions stay append-only and
+    # a gap or reordering still fails loudly.
+    expected = [f"T{number:03d}" for number in range(1, len(cases) + 1)]
+    if not cases or [case["qid"] for case in cases] != expected:
+        raise ValueError(
+            f"Expected contiguous T001..T{len(cases):03d}; found "
+            + ", ".join(case["qid"] for case in cases[:5])
+            + "…"
+        )
     return cases
 
 

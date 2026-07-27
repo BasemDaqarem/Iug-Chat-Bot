@@ -185,6 +185,16 @@ def should_run_semantic_verifier(
         for item in (plan.get("claims") or [])
         if isinstance(item, dict)
     }
+    # سؤال المقارنة/التطابق («هل X هو نفسه Y؟») ادعاؤه عادة general فكان
+    # يفلت من التدقيق الدلالي كلياً — وانقلاب المعنى (إثبات التطابق والدليل
+    # ينفيه) لا تمسكه الفحوص الحتمية للأرقام والروابط.
+    comparison_question = any(
+        marker in normalize_arabic(str(plan.get("standalone_query") or ""))
+        for marker in (
+            "هو نفسه", "هي نفسها", "نفس الشي", "هو نفس", "هي نفس",
+            "الفرق بين", "شو الفرق", "ما الفرق", "ولا نفس",
+        )
+    )
     sensitive_shapes = {
         "procedures", "requirements", "scholarships", "programs",
         "scholarship_rate", "scholarship_retention", "admission_cutoff",
@@ -196,6 +206,7 @@ def should_run_semantic_verifier(
     )
     return bool(
         fields & sensitive_shapes
+        or comparison_question
         or plan.get("is_list_question")
         or plan.get("context_mode") == "correction"
         or semantic_resolution
