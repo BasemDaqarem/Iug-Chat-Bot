@@ -842,6 +842,7 @@ class IUGChatbot:
             ],
             "branch": ["academic_program", "program_catalog", "admission_rule"],
             "programs": ["academic_program", "program_catalog"],
+            "faculties": [],
             "scholarships": ["scholarship", "scholarship_policy"],
             "scholarship_rate": ["scholarship", "scholarship_policy"],
             "scholarship_retention": ["scholarship", "scholarship_policy"],
@@ -981,7 +982,8 @@ class IUGChatbot:
         field_domains = {
             "fee": "fees", "admission_cutoff": "admissions",
             "branch": "admissions", "requirements": "admissions",
-            "scholarships": "scholarships", "programs": "programs",
+            "scholarships": "scholarships", "faculties": "faculties",
+            "programs": "programs",
             "procedures": "procedures", "date": "deadlines",
             "documents": "documents", "link": "contacts",
             "contact": "contacts", "people": "people",
@@ -2571,8 +2573,15 @@ class IUGChatbot:
             has_authoritative_evidence=bool(authoritative),
             safety_directive=bool(safety_directive),
         )
+        structured_admission_claim = any(
+            claim.canonical_field in {
+                "admission_cutoff", "branch", "programs"
+            }
+            for claim in plan.claims
+        )
         if (
             agent_plan.use_structured_lookup
+            and structured_admission_claim
             and not safety_directive
             and not conversation_only
             and not list_scope_followup

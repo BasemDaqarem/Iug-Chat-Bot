@@ -32,6 +32,15 @@ media/
 *.swp
 *.swo
 
+# Local Codex skills
+.agents/skills/rag-failure-triage/
+
+# Local browser test artifacts
+.playwright-cli/
+output/playwright/
+tmp/playwright-daemon/
+tmp/playwright-server-registry/
+
 # Cached embedding indexes (rebuilt automatically from MongoDB + embeddings)
 .index_cache/
 

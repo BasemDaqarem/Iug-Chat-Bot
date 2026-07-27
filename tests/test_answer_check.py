@@ -244,12 +244,18 @@ class TestAnswerCheck(unittest.TestCase):
         )
 
     def test_wrong_explicit_faculty_count_is_rejected(self):
-        issues = answer_check.problems(
-            "تضم الجامعة 9 كليات.",
-            sources=["تضم الجامعة 11 كلية أكاديمية."],
-            excluded=[], asked_level=None,
-            question="كم عدد كليات الجامعة؟")
-        self.assertTrue(any("العدد" in issue for issue in issues))
+        for question in (
+            "كم عدد كليات الجامعة؟",
+            "كم كلية في الجامعة؟",
+            "عدد الكليات",
+        ):
+            with self.subTest(question=question):
+                issues = answer_check.problems(
+                    "تضم الجامعة 9 كليات.",
+                    sources=["تضم الجامعة 11 كلية أكاديمية."],
+                    excluded=[], asked_level=None,
+                    question=question)
+                self.assertTrue(any("العدد" in issue for issue in issues))
 
     def test_false_missing_claim_is_rejected_when_contract_is_sufficient(self):
         issues = answer_check.problems(

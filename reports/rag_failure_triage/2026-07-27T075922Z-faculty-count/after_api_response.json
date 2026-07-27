@@ -1,0 +1,20 @@
+{
+  "question": "عدد الكليات",
+  "status_code": 200,
+  "answer": "11 كلية.",
+  "source": "uploaded_files_all_llm",
+  "trace_id": "0f238f374fcf4a319936a7466c4d562e",
+  "top_chunks_returned": 8,
+  "top_chunks_relevant_excerpt": [
+    {
+      "file": "university_profile",
+      "title": "قائمة كليات الجامعة الإسلامية الكاملة",
+      "fact": "تضم الجامعة الإسلامية 11 كلية."
+    },
+    {
+      "file": "faculties",
+      "title": "عدد كليات الجامعة الإسلامية بغزة والقائمة الكاملة",
+      "fact": "تضم الجامعة الإسلامية بغزة 11 كلية."
+    }
+  ]
+}
