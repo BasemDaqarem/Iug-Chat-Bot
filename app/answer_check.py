@@ -312,7 +312,8 @@ def contradicted_requested_count(
     question: str, answer: str, sources: Iterable[str]
 ) -> List[str]:
     norm_question = normalize_arabic(question)
-    if not any(mark in norm_question for mark in ("كم عدد", "ما عدد", "عددهم")):
+    question_tokens = set(tokenize(question))
+    if not question_tokens.intersection({"كم", "عدد", "العدد", "عددهم"}):
         return []
     for target_terms in _COUNT_TARGETS.values():
         if not any(term in norm_question for term in target_terms):

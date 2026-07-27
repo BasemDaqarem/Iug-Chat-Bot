@@ -638,7 +638,10 @@ class TestUploadedChatFlows(ChatBase):
         )
 
     def test_complete_list_expands_context_without_calling_reranker(self):
-        chunks = [f"[ملف: الكليات] كلية {i}" for i in range(config.COVERAGE_TOP_K)]
+        chunks = [
+            f"[ملف: الكليات] القائمة الكاملة لكليات الجامعة، كلية {i}"
+            for i in range(config.COVERAGE_TOP_K)
+        ]
         with patch.object(config, "CACHE_ENABLED", False), \
              patch.object(config, "RERANK_ENABLED", True), \
              patch.object(self.bot, "_search_all_for_question",
@@ -655,6 +658,37 @@ class TestUploadedChatFlows(ChatBase):
         self.assertEqual(len(res["top_chunks"]), config.COVERAGE_TOP_K)
         self.assertTrue(res["retrieval_metadata"]["coverage_requested"])
         self.assertIn("يجوز الإطالة بقدر إكمال قائمة شاملة", self._system_of_last_call())
+
+    def test_faculty_count_bypasses_program_resolver_and_retrieves_catalog(self):
+        catalog = (
+            "[ملف: هوية الجامعة]\n"
+            "تضم الجامعة الإسلامية 11 كلية: الطب، والهندسة، "
+            "وتكنولوجيا المعلومات، والتمريض، والعلوم الصحية، والعلوم، "
+            "والآداب، والشريعة والقانون، وأصول الدين، والتربية، "
+            "والاقتصاد والعلوم الإدارية."
+        )
+        with patch.object(config, "CACHE_ENABLED", False), \
+             patch.object(
+                 self.bot, "_search_all_for_question", return_value=[catalog]
+             ) as search, \
+             patch.object(
+                 self.bot._uploaded, "resolve_admission"
+             ) as admission_resolver:
+            res = self._chat(
+                "chat_with_all_files",
+                "عدد الكليات",
+                "faculty-count-sess",
+            )
+
+        admission_resolver.assert_not_called()
+        query, _, _, metadata_filter = search.call_args.args
+        self.assertIn("أسماء الكليات", query)
+        self.assertNotIn("البرامج والتخصصات والمسارات", query)
+        self.assertEqual(metadata_filter["record_types"], [])
+        self.assertIsNone(metadata_filter["entity"])
+        self.assertEqual(res["top_chunks"], [catalog])
+        claim = res["retrieval_metadata"]["query_plan"]["claims"][0]
+        self.assertEqual(claim["canonical_field"], "faculties")
 
     def test_faculty_deans_use_only_exact_role_records(self):
         candidates = [

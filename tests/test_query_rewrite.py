@@ -475,9 +475,17 @@ class TestRetrievalCostRouting:
 
     def test_complete_list_detects_explicit_and_reference_forms(self):
         assert qr.wants_complete_list("اذكر جميع كليات الجامعة")
+        assert qr.wants_complete_list("كليات الجامعة")
+        assert qr.wants_complete_list("ما هي كليات الجامعة؟")
         assert qr.wants_complete_list("رتبهم حسب المعدل")
         assert qr.wants_complete_list("أريد القائمة الكاملة")
+        assert not qr.wants_complete_list("عدد الكليات")
         assert not qr.wants_complete_list("ما رسوم كلية الهندسة؟")
+
+    def test_faculty_catalog_coverage_does_not_expand_to_programs(self):
+        expanded = qr.add_coverage_terms("ما هي كليات الجامعة؟")
+        assert "أسماء كليات الجامعة وعددها" in expanded
+        assert "التخصصات مرتبة حسب الكلية" not in expanded
 
     def test_multi_part_requires_multiple_requests(self):
         assert qr.is_multi_part_question(
