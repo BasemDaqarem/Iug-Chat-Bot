@@ -183,6 +183,9 @@ _ENTITY_STOPWORDS = {
     # كانت «طالب/جديد» فيها مصطلحين إلزاميين فتفشل مطابقة سجل الرسوم.
     "طالب", "طالبه", "جديد", "جديده", "وافد", "خريج", "خريجه",
     "معدلي", "معدلك", "معدله", "معدلها",
+    # حشو سردي عامي: «مع العلم هو امتياز» كانت «العلم» تدخل كمصطلح كيان.
+    "العلم", "اللي", "يستفيد", "بيستفيد", "منها", "بيقدر", "يعملها",
+    "لاحتساب", "درسها", "علشان", "استفسار", "اخوه",
     "احكيلي", "حكيلي", "قلي", "قولي", "اشرحلي", "وريني", "فرجيني",
     "بكلف", "بيكلف", "هيكلف", "المبلغ", "الصحيح", "الصحيحه",
     "بقدر", "اقدر", "تقدر", "نقدر", "افوت", "فوت", "ادخل", "انقبل",
@@ -222,13 +225,20 @@ def _claim_entity_terms(value: str | None) -> list[str]:
     value = _strip_discourse_prefix(value)
     terms = []
     for token in tokenize(value):
-        normalized = normalize_arabic(token)
+        raw = normalize_arabic(token)
+        normalized = raw
         # Arabic definite articles are not part of entity identity: catalog
         # rows may say ``العلوم | البرامج: عام`` while the question says
         # ``العلوم العام``.  Compare their lexical cores in both cases.
         if normalized.startswith("ال") and len(normalized) > 4:
             normalized = normalized[2:]
-        if (len(normalized) < 3 and normalized != "طب") or normalized in _ENTITY_STOPWORDS:
+        # الموقفات تُفحص بالصيغتين: «العلم» (من «مع العلم») موقفة قبل قص
+        # أل، بينما «علم» المجردة (علم الحاسوب) كيان مشروع بعده.
+        if (
+            (len(normalized) < 3 and normalized != "طب")
+            or raw in _ENTITY_STOPWORDS
+            or normalized in _ENTITY_STOPWORDS
+        ):
             continue
         if normalized.isdigit() or normalized in terms:
             continue
@@ -437,19 +447,46 @@ def build_evidence_contract(
                 [] if claim.canonical_field == "privacy"
                 else _claim_entity_terms(claim.entity)
             )
-            indexes = _matching_evidence_indexes(
-                claim.canonical_field,
-                all_evidence,
-                claim_terms,
-                require_all_entity_terms=bool(
-                    claim_terms
-                    and claim.canonical_field in {
-                        "fee", "admission_cutoff", "branch", "programs",
-                        "scholarships", "scholarship_rate",
-                        "scholarship_retention",
-                    }
-                ),
-            )
+            # منحتان في بند واحد («امتياز وابن شهيد») سجلان منفصلان بطبيعة
+            # البيانات — اشتراط اجتماع كل المصطلحات في مقطع واحد كان يجعل
+            # الادعاء غير مسند فيُنكر البوت منحاً موجودة. تغطية المنح
+            # مجموعية: كل مصطلح يكفي ظهوره في مقطع منح واحد على الأقل،
+            # بينما تبقى الرسوم والمفاتيح مشروطة بمقطع واحد (ربط قيمة
+            # ببرنامجها لا يقبل التوزيع).
+            if claim.canonical_field == "scholarships" and claim_terms:
+                indexes = _matching_evidence_indexes(
+                    claim.canonical_field,
+                    all_evidence,
+                    claim_terms,
+                    require_all_entity_terms=False,
+                )
+                matched_blob = normalize_arabic(
+                    "\n".join(all_evidence[index] for index in indexes)
+                )
+
+                def _covered(term: str) -> bool:
+                    # واو العطف ليست جزء الهوية: «وابن شهيد» يغطيه دليل
+                    # «الأبناء». القص من جهة الفحص فقط كي لا تتشوه أسماء
+                    # تبدأ بواو أصلية (الوسائط).
+                    if term in matched_blob:
+                        return True
+                    return term.startswith("و") and term[1:] in matched_blob
+
+                if not all(_covered(term) for term in claim_terms):
+                    indexes = []
+            else:
+                indexes = _matching_evidence_indexes(
+                    claim.canonical_field,
+                    all_evidence,
+                    claim_terms,
+                    require_all_entity_terms=bool(
+                        claim_terms
+                        and claim.canonical_field in {
+                            "fee", "admission_cutoff", "branch", "programs",
+                            "scholarship_rate", "scholarship_retention",
+                        }
+                    ),
+                )
             prior = field_evidence.setdefault(claim.canonical_field, [])
             field_evidence[claim.canonical_field] = list(dict.fromkeys([
                 *prior, *indexes,

@@ -1355,3 +1355,52 @@ def test_sentence_initial_discourse_tab_is_not_a_medicine_entity():
     assert "طب" not in _claim_entity_terms("طب لو صناعي ومعدلي 82")
     assert "الطب" in _claim_entity_terms("مفتاح الطب البشري")
     assert "طب" in _claim_entity_terms("مفش طب بينهم")
+
+
+def test_excellence_word_does_not_become_a_date_claim():
+    """«امتياز» تحتوي «متي» بعد التطبيع فكانت تقلب سؤال المنح ادعاء تاريخ."""
+    from app.conversation_frame import _field_for_clause
+
+    field, _atype, _src = _field_for_clause(
+        "شو المنح اللي ممكن يستفيد منها مع العلم هو امتياز وابن شهيد"
+    )
+    assert field == "scholarships"
+    assert _field_for_clause("متى يفتح التسجيل؟")[0] == "date"
+
+
+def test_transfer_equivalency_compound_builds_both_claims():
+    """السؤال المركب (معادلة + منح) كان يفقد بند المعادلة كلياً."""
+    question = (
+        "طالب محول من الأزهر درس سنة ميكاترونكس وبده هندسة حاسوب، "
+        "شو المعادلات اللي بيقدر يعملها لاحتساب المساقات اللي درسها، "
+        "وشو المنح اللي ممكن يستفيد منها مع العلم هو امتياز وابن شهيد؟"
+    )
+    _frame, plan = build_query_plan(question, [])
+    fields = [claim.canonical_field for claim in plan.claims]
+    assert "procedures" in fields
+    assert "scholarships" in fields
+    assert plan.unresolved_clauses == []
+
+
+def test_multi_scholarship_claim_resolves_by_set_cover():
+    """منحتان في بند واحد سجلان منفصلان — التغطية مجموعية لا مقطعاً واحداً،
+    وواو العطف في «وابن» لا تفشل التغطية."""
+    from app.conversation_frame import build_query_plan as _bqp
+
+    _frame, plan = _bqp(
+        "شو المنح اللي بيستفيد منها مع العلم هو امتياز وابن شهيد؟", []
+    )
+    scholarship_claim = next(
+        c for c in plan.claims if c.canonical_field == "scholarships"
+    )
+    evidence = [
+        "[ملف: scholarships]\nمنحة الامتياز\nنسبة المنحة 60% بشرط معدل فصلي.",
+        "[ملف: scholarships]\nمنحة ذوي الشهداء (الأبناء والبنات والزوجات)\n"
+        "نسبة المنحة 70% ويشمل ابن الشهيد وبنته وزوجته.",
+    ]
+    contract = build_evidence_contract(plan, _frame, evidence)
+    coverage = [
+        v for v in contract.claim_coverage.values()
+        if v["canonical_field"] == "scholarships"
+    ]
+    assert coverage and coverage[0]["resolved"] is True
