@@ -897,6 +897,41 @@ def is_source_metadata_followup(question: str) -> bool:
     )
 
 
+# تحيات ومجاملات اجتماعية لا أسئلة معلومات: «كيفك» كانت تطابق علامة
+# الإجراءات «كيف» كنص جزئي فتصير ادعاء خطوات بلا أدلة ويُجاب «غير موثق».
+# قرار «البوت صديق الطالب» (17/07): يُرد عليها بودّ لا بالتوثيق.
+_SOCIAL_GREETING_PHRASES = (
+    "كيفك", "كيفكم", "كيف الحال", "كيف حالك", "كيف حالكم", "كيف الاحوال",
+    "كيف صحتك", "كيف امورك", "كيف الاوضاع", "شو اخبارك", "شو الاخبار",
+    "اخبارك", "عامل ايه", "اشلونك", "شلونك",
+    "مرحبا", "اهلا", "هلا", "السلام عليكم", "سلام عليكم",
+    "صباح الخير", "مساء الخير", "صباح النور", "مساء النور",
+    "شكرا", "يسلمو", "تسلم", "يعطيك العافيه", "الله يعطيك العافيه",
+    "تمام", "تحيه طيبه",
+)
+_SOCIAL_STRIP_PREFIXES = (
+    "اقصد", "قصدي", "يعني", "طيب", "اه", "لا", "بس",
+)
+
+
+def is_social_greeting(question: str) -> bool:
+    """هل الدور كله تحية/مجاملة اجتماعية لا سؤال معلومات جامعي؟"""
+    norm = normalize_arabic(question).strip(" ؟?!.،~")
+    tokens = tokenize(norm)
+    if not tokens or len(tokens) > 4:
+        return False
+    while tokens and tokens[0] in _SOCIAL_STRIP_PREFIXES:
+        tokens = tokens[1:]
+    if not tokens:
+        return False
+    candidate = " ".join(tokens)
+    return any(
+        candidate == normalize_arabic(phrase)
+        or candidate.startswith(normalize_arabic(phrase) + " ")
+        for phrase in _SOCIAL_GREETING_PHRASES
+    )
+
+
 def needs_history_context(question: str) -> bool:
     tokens = tokenize(question)
     if not tokens:
@@ -928,6 +963,18 @@ def needs_history_context(question: str) -> bool:
         return True
     if len(tokens) <= _SHORT_QUESTION_TOKENS and any(
         mark in norm for mark in _ELLIPTICAL_COST_MARKS
+    ):
+        return True
+    # «والهندسة؟» بعد «كم مفتاح تنسيق الطب؟» متابعة حذفية: واو العطف +
+    # كيان معرّف بأل، بلا أي أداة سؤال — كان يُصنف مستقلاً فيجيب عن
+    # الكيان بموضوع جديد بدل وراثة موضوع الدور السابق. كلمات «وال» غير
+    # العطفية (والله/والد…) مستثناة، والقاعدة محصورة بدورين قصيرين.
+    if (
+        len(tokens) <= 2
+        and tokens[0].startswith("وال")
+        and tokens[0] not in {
+            "والله", "والد", "والدي", "والده", "والدتي", "والدك",
+        }
     ):
         return True
     # Shortness alone is not proof of a follow-up.  «من رئيس الجامعة؟» is a

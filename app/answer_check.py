@@ -837,6 +837,41 @@ def ineligible_admission_options(
     return list(dict.fromkeys(offending))
 
 
+_LABELLED_CUTOFF_RE = re.compile(
+    r"(?:مفتاح|تنسيق|الحد الادنى|الحد الأدنى)[^0-9٠-٩۰-۹%]{0,30}"
+    r"([0-9٠-٩۰-۹]{1,3})(\s*%|\s*٪)?"
+)
+
+
+def unsupported_cutoff_values(answer: str, sources: Iterable[str]) -> List[str]:
+    """قيمة موسومة كمفتاح قبول يجب أن تكون نسبة حقيقية من الدليل.
+
+    المتابعة الحذفية «والهندسة؟» أعادت «مفتاح الهندسة: 11» — أرقام مواقع
+    قوائم قدّمها التوليد كمفاتيح، وفلتت لأن حارس النسب اليتيمة يفحص ما
+    يحمل ٪ فقط. المفتاح في هذه البيانات نسبة بين 50 و100 وموجودة في
+    الدليل بصيغة نسبة؛ ما دون ذلك تلفيق يُرفض حتمياً.
+    """
+    blob = normalize_arabic(" ".join(sources)).translate(_DIGIT_TRANSLATION)
+    blob = re.sub(r"\s+", " ", blob)
+    unsupported: List[str] = []
+    answer_ascii = answer.translate(_DIGIT_TRANSLATION)
+    for match in _LABELLED_CUTOFF_RE.finditer(normalize_arabic(answer_ascii)):
+        value = match.group(1)
+        try:
+            number = int(value)
+        except ValueError:
+            continue
+        supported = (
+            50 <= number <= 100
+            and re.search(
+                rf"(?<![0-9]){number}(?:[.,][0-9]+)?\s*[%٪]", blob
+            ) is not None
+        )
+        if not supported and value not in unsupported:
+            unsupported.append(value)
+    return unsupported
+
+
 def missing_admission_faculties(
     answer: str, sources: Iterable[str], question: str = ""
 ) -> List[str]:
@@ -1664,6 +1699,15 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
             "جميع العناصر التي تسندها المقاطع. إن كان الدليل ناقصاً فاذكر حدوده "
             "صراحةً ولا تخترع عناصر."
         )
+    if evidence:
+        fake_cutoffs = unsupported_cutoff_values(answer, evidence)
+        if fake_cutoffs:
+            found.append(
+                "قدّمتَ قيمة موسومة كمفتاح قبول لا وجود لها كنسبة في الدليل: "
+                + "، ".join(fake_cutoffs)
+                + " — انقل المفتاح حرفياً من سطر الكلية/البرنامج في الدليل "
+                "بنسبته المئوية، أو صرّح بأنه غير وارد."
+            )
     comparison_errors = inconsistent_admission_comparisons(question, answer)
     if comparison_errors:
         found.append(

@@ -893,3 +893,25 @@ def test_faculty_scoped_option_list_is_not_required_to_cover_all_faculties():
         "معدلي 65 علمي، شو كل التخصصات اللي بتقبلني؟",
     )
     assert len(open_question) >= 2
+
+
+def test_fabricated_bare_cutoff_numbers_are_rejected():
+    """«مفتاح الهندسة: 11» أرقام مواقع قوائم لا مفاتيح — تفلت من حارس النسب
+    اليتيمة لأنها بلا ٪. المفتاح الحقيقي المنقول بنسبته يمر."""
+    from app.answer_check import unsupported_cutoff_values
+
+    sources = [
+        "كلية الهندسة | الفروع: علمي | الحد الأدنى: 80%\n"
+        "كلية التمريض | الفروع: علمي | الحد الأدنى: 70%\n"
+        "تضم الجامعة 11 كلية."
+    ]
+    fake = unsupported_cutoff_values(
+        "مفتاح تنسيق الطب: 7، مفتاح تنسيق الهندسة: 11، التمريض: 19",
+        sources,
+    )
+    assert "7" in fake and "11" in fake
+    real = unsupported_cutoff_values(
+        "مفتاح تنسيق الهندسة هو 80% والحد الأدنى للتمريض 70%.",
+        sources,
+    )
+    assert real == []

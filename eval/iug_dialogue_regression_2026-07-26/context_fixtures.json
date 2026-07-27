@@ -1,4 +1,40 @@
 {
+  "T066": {
+    "setup_turns": [
+      {
+        "user": "كيفك",
+        "assistant_mode": "literal",
+        "assistant": "بقية المطلوب غير موثق في بيانات الجامعة الحالية.",
+        "status": "grounded"
+      }
+    ]
+  },
+  "T069": {
+    "setup_turns": [
+      {
+        "user": "كم مفتاح تنسيق الطب",
+        "assistant_mode": "literal",
+        "assistant": "مفتاح تنسيق الطب البشري 92% للطلاب و93% للطالبات للفرع العلمي.",
+        "status": "grounded"
+      }
+    ]
+  },
+  "T070": {
+    "setup_turns": [
+      {
+        "user": "كم مفتاح تنسيق الطب",
+        "assistant_mode": "literal",
+        "assistant": "مفتاح تنسيق الطب البشري 92% للطلاب و93% للطالبات للفرع العلمي.",
+        "status": "grounded"
+      },
+      {
+        "user": "والهندسة",
+        "assistant_mode": "literal",
+        "assistant": "مفتاح قبول كلية الهندسة 80% للفرع العلمي.",
+        "status": "grounded"
+      }
+    ]
+  },
   "T056": {
     "setup_turns": [
       {

@@ -675,6 +675,10 @@ def _build_claims(
     *,
     retrieval_context: str | None = None,
 ) -> tuple[list[ClaimRequirement], list[str], list[ConceptResolution]]:
+    # تحية اجتماعية خالصة لا تحمل أي ادعاء معرفي — تحويلها لادعاء إجراءات
+    # («كيف» الجزئية) كان يجعل البوت يرد على «كيفك» بـ«غير موثق».
+    if query_rewrite.is_social_greeting(question):
+        return [], [], []
     clauses = split_request_clauses(question)
     claims: list[ClaimRequirement] = []
     unresolved: list[str] = []
