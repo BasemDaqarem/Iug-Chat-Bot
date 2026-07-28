@@ -1,4 +1,34 @@
 {
+  "T072": {
+    "setup_turns": [
+      {
+        "user": "مفتاح التنسيق",
+        "assistant_mode": "literal",
+        "assistant": "ما المقصود بـ«مفتاح التنسيق» في سؤالك؟ هل تشير إلى مفتاح التحديد في نظام التسجيل، أو إلى مفتاح التنسيق الأكاديمي للبرامج، أو شيء آخر؟",
+        "status": "needs_clarification"
+      }
+    ]
+  },
+  "T077": {
+    "setup_turns": [
+      {
+        "user": "كم مفتاح تنسيق الطب",
+        "assistant_mode": "literal",
+        "assistant": "مفتاح تنسيق الطب البشري 92% للطلاب و93% للطالبات للفرع العلمي.",
+        "status": "grounded"
+      }
+    ]
+  },
+  "T078": {
+    "setup_turns": [
+      {
+        "user": "كيفك",
+        "assistant_mode": "literal",
+        "assistant": "أنا بخير، شكراً لسؤالك! كيف يمكنني مساعدتك اليوم؟",
+        "status": "grounded"
+      }
+    ]
+  },
   "T066": {
     "setup_turns": [
       {

@@ -1,0 +1,35 @@
+{
+  "started_at": "2026-07-28T07:35:14.077387+00:00",
+  "questions_file": "C:\\Users\\Mahmoud\\Claude\\Iug-Chat-Bot\\eval\\iug_dialogue_regression_2026-07-26\\أسئلة_اختبار_السياق_والتسجيل_فقط.md",
+  "context_fixtures_file": "C:\\Users\\Mahmoud\\Claude\\Iug-Chat-Bot\\eval\\iug_dialogue_regression_2026-07-26\\context_fixtures.json",
+  "case_count": 84,
+  "readiness": {
+    "status": "ready",
+    "index_ready": true,
+    "document_count": 1,
+    "chunk_count": 1,
+    "uploaded_chunk_count": 614,
+    "index_version": "c11d037c6c0fa12053b415cbe705b0fb8db2102257b9e2eb7b5b642f97fd82a3",
+    "failed_sources": [],
+    "failed_refresh_sources": [],
+    "initialization_error": null,
+    "initialization_started_at": 1785224045.0993776,
+    "ready_at": 1785224114.075383,
+    "mongo_governance": {
+      "status": "stale",
+      "cache_hit": true,
+      "cache_age_ms": 16,
+      "catalog_entry_count": 14,
+      "fact_resolution_count": 122,
+      "last_refresh_ms": 0,
+      "last_refresh_at": "2026-07-27T16:40:31.168832+00:00",
+      "last_attempt_at": "2026-07-28T07:35:14.074402+00:00",
+      "last_error": {
+        "type": "PersistedSnapshot",
+        "category": "startup_fallback",
+        "at": "2026-07-28T07:35:14.071383+00:00"
+      }
+    }
+  },
+  "public_collection_count": 13
+}

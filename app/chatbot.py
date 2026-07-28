@@ -2753,7 +2753,15 @@ class IUGChatbot:
             "rate": frame.rate,
             "degree": frame.degree_level,
         }
-        complete_list_requested = plan.is_list_question
+        complete_list_requested = plan.is_list_question or bool(
+            # «مفتاح التنسيق» عارياً بلا كلية = طلب جدول المفاتيح كاملاً،
+            # لا صفاً واحداً يلتقطه الاسترجاع مصادفةً (كان يجيب بالطب وحده).
+            any(
+                c.canonical_field == "admission_cutoff" and not c.entity
+                for c in plan.claims
+            )
+            and "تنسيق" in normalize_arabic(question)
+        )
         if complete_list_requested:
             search_question = query_rewrite.add_coverage_terms(search_question)
         admission_intent = query_rewrite.inherits_admission_intent(
@@ -3598,6 +3606,20 @@ class IUGChatbot:
                 "الأدلة مرتبط بالتجسير/الدبلوم، والطب مستثنى من ذلك المسار. "
                 "لا تثبت وجود امتحان قبل تخصص الطب إلا بدليل يربط الامتحان "
                 "بالطب ومرحلة القبول نفسها صراحةً."
+            )
+        # «مفتاح التنسيق» عارياً = طلب جدول المفاتيح للكليات كلها — بلا هذه
+        # التعليمة كان النموذج يلتقط صفاً واحداً (الطب) ويقدمه كمفتاح
+        # الجامعة كله.
+        bare_cutoff_claims = [
+            c for c in plan.claims
+            if c.canonical_field == "admission_cutoff" and not c.entity
+        ]
+        if bare_cutoff_claims and "تنسيق" in normalize_arabic(question):
+            dynamic_instructions.append(
+                "السائل لم يسمِّ كلية: اعرض مفاتيح القبول لجميع الكليات "
+                "المتوفرة في الأدلة كقائمة مرتبة، مبيّناً الفروع المقبولة "
+                "لكل برنامج، والقيمتين المنفصلتين للطلاب والطالبات حيث "
+                "وردتا (كالطب). لا تختصر على كلية واحدة."
             )
         if query_rewrite.is_social_greeting(question):
             dynamic_instructions.append(

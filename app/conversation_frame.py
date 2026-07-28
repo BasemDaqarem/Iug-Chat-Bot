@@ -66,6 +66,10 @@ _INTERROGATIVE_TOKENS = frozenset({
     "ما", "ماذا", "كم", "كيف", "هل", "متى", "اين",
     "أين", "وين", "مين", "شو", "ايش", "اعطني", "اريد",
     "كمان", "ايضا", "أيضا",
+    # أفعال القدرة/الإمكان العامية أدوات سؤال فعلية: «باسم بيسال بيقدر
+    # يفوت هندسة؟» كان بنده السؤالي يُبلع كسردٍ وصفي فيخرج بلا ادعاءات.
+    "بقدر", "بيقدر", "يقدر", "اقدر", "منقدر",
+    "بينفع", "ينفع", "بصير", "بيصير", "بجوز", "يجوز", "ممكن",
 })
 
 CONTEXT_INDEPENDENT = "independent"
@@ -479,7 +483,54 @@ def split_request_clauses(question: str) -> list[str]:
         "طيب", "تمام", "حسنا", "اوكي", "حلو", "معلش",
     }:
         clauses.pop(0)
+    # «بدي اقدم طلب مراجعة، كيف؟» — أداة استفهام يتيمة بعد الفاصل جزء من
+    # البند السابق لا بند مستقل: تركها منفصلة كان يُنتج ادعاء «كيف» الأعمى
+    # فيطرد ادعاء الطلب المسمى ويجلب إجراءً مجاوراً خاطئاً.
+    merged: list[str] = []
+    for clause in clauses:
+        if merged and normalize_arabic(clause) in _INTERROGATIVE_TOKENS:
+            merged[-1] = merged[-1] + " " + clause
+        else:
+            merged.append(clause)
+    clauses = merged
     return clauses or ([question.strip()] if question.strip() else [])
+
+
+def _eligibility_faculty_entity(clause: str) -> str | None:
+    """كيان ادعاء الأهلية المرقّى من قصة: كلمات الكليات/التخصصات وحدها.
+
+    الجملة السردية كاملة («كنت بشرب مية وفجأة رن التليفون…») كانت تصير
+    كياناً إلزامياً لا يطابقه أي دليل فيُنكر مفتاح موجود.
+    """
+    faculty_marks = query_rewrite._FACULTY_MARKS + (
+        "حاسوب", "معلومات", "صيدل", "قانون",
+    )
+    hits: list[str] = []
+    for token in tokenize(clause):
+        normalized = normalize_arabic(token)
+        # سوابق الجر والعطف ليست جزء الهوية: «للهندسة» ← «الهندسة».
+        if normalized.startswith("لل") and len(normalized) > 4:
+            normalized = "ال" + normalized[2:]
+        elif (
+            normalized[:1] in ("ب", "و", "ف")
+            and normalized[1:3] == "ال"
+            and len(normalized) > 4
+        ):
+            normalized = normalized[1:]
+        if any(mark in normalized for mark in faculty_marks):
+            # «لهندسة الحاسوب»: لام جر عارية قبل اسم بلا أل — تُقص فقط إن
+            # بقي الاسم مطابقاً لعلامة كلية («لغة» تبقى سليمة).
+            if (
+                normalized.startswith("ل")
+                and not normalized.startswith("لل")
+                and not normalized.startswith("لا")
+                and len(normalized) > 4
+                and any(mark in normalized[1:] for mark in faculty_marks)
+            ):
+                normalized = normalized[1:]
+            if normalized not in hits:
+                hits.append(normalized)
+    return " ".join(hits[:3]) or None
 
 
 def _academic_context(text: str) -> bool:
@@ -572,6 +623,9 @@ def _resolve_key_concept(
         ), False
     if any(value in norm_clause for value in (
         "مفتاح القبول", "مفتاح قبول", "متفاح القبول", "متفاح قبول",
+        # «التنسيق» مفردة قبول لا لبس فيها — «مفتاح التنسيق» عارياً كان
+        # يدخل حلقة استيضاح («أي مفتاح تقصد؟») بدل جدول المفاتيح.
+        "مفتاح التنسيق", "مفتاح تنسيق",
     )):
         return "admission_cutoff", ConceptResolution(
             surface_text=surface,
@@ -658,6 +712,16 @@ def _has_live_marker(question: str) -> bool:
     """Match live-state words as tokens, not substrings of words such as انسحاب."""
     norm = normalize_arabic(question)
     question_tokens = set(tokenize(question))
+    # «اليوم كنت رايح عالجامعة…» سرد ماضٍ لا سؤالُ حالةٍ آنية: وجود فعل
+    # سردي ماضٍ مع «اليوم/الآن» كان يشعل سياسة الحي فيتحول سؤال مفتاح
+    # القبول إلى «لا يمكن تأكيد الحالة الحالية». «هل التسجيل مفتوح اليوم؟»
+    # بلا فعل ماضٍ فيبقى حياً.
+    if question_tokens & {
+        "كنت", "رحت", "رايح", "لقيت", "لاقيت", "سمعت", "صار", "صارت",
+        "جبت", "فرحت",
+    }:
+        question_tokens = question_tokens - {"اليوم", "الان", "الآن", "هلق"}
+        norm = norm.replace("اليوم", " ").replace("الان", " ").replace("هلق", " ")
     for marker in _LIVE_MARKERS:
         normalized = normalize_arabic(marker)
         if " " in normalized:
@@ -679,6 +743,14 @@ def _build_claims(
     # («كيف» الجزئية) كان يجعل البوت يرد على «كيفك» بـ«غير موثق».
     if query_rewrite.is_social_greeting(question):
         return [], [], []
+    question_tokens = tokenize(question)
+    if (
+        len(question_tokens) == 1
+        and normalize_arabic(question_tokens[0]) in _INTERROGATIVE_TOKENS
+    ):
+        # أداة سؤال عارية («كيف») بلا متعلق: الجواب بخطوات التسجيل كاملة
+        # كان افتراضاً عشوائياً لموضوعٍ لم يُطلب — استيضاح قصير أصدق.
+        return [], [question.strip()], []
     clauses = split_request_clauses(question)
     claims: list[ClaimRequirement] = []
     unresolved: list[str] = []
@@ -790,6 +862,7 @@ def _build_claims(
             # ``شهادتي من السعودية؛ شو أول خطوة؟``.  The fact remains in the
             # standalone retrieval query but is not an unresolved answer part.
             continue
+        promoted_eligibility = False
         if (
             admission_intent
             and key_field is None
@@ -801,6 +874,7 @@ def _build_claims(
             field_name = "admission_cutoff"
             answer_type = "eligibility_or_list"
             resolution_source = "context"
+            promoted_eligibility = True
         existence_followup = bool(
             clause_tokens.intersection({"كمان", "ايضا", "أيضا"})
         )
@@ -840,8 +914,22 @@ def _build_claims(
             # no full programme list was (or should be) retrieved.
             field_name = "list_scope"
             answer_type = "scope"
+        # «بدي اقدم طلب مراجعة» — اسم الطلب هو هوية الإجراء: بدونه كانت
+        # استعلامات الإجراءات عمياء فتجلب إجراءً مجاوراً (تغيير مكان
+        # الدراسة بدل مراجعة المقرر).
+        named_request = None
+        if field_name == "procedures":
+            request_match = re.search(
+                r"طلب\s+([\w؀-ۿ]+)", norm_clause
+            )
+            if request_match and request_match.group(1) not in {
+                "الالتحاق", "جديد",
+            }:
+                named_request = request_match.group(1)
         entity = (
-            None
+            named_request
+            if named_request
+            else None
             if field_name in {
                 "account_access", "procedures", "institution_type",
                 "list_scope", "faculties",
@@ -850,11 +938,16 @@ def _build_claims(
             or list_selection_reference
             or (
                 field_name == "admission_cutoff"
-                and eligibility_comparison
                 and any(marker in norm_question for marker in (
                     "التخصصات", "البرامج", "الكليات", "شو التخصصات",
                 ))
             )
+            # ادعاء الأهلية المرقّى من جملة سردية طويلة يُقصر كيانه على
+            # كلمات الكليات — القصة كاملة كانت تصير «كياناً» إلزامياً لا
+            # يطابقه دليل. البند القصير («هل أحقق شرط التمريض العام؟»)
+            # يحتفظ بكيانه الغني عبر المسار المعتاد أدناه.
+            else _eligibility_faculty_entity(clause)
+            if promoted_eligibility and len(tokenize(clause)) > 9
             else personalized_entity or _claim_entity(clause, question, context)
         )
         # In ``دفعت رسوم طلب الالتحاق؛ هل أستردها؟`` the noun lives in the

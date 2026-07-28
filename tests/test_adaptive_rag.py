@@ -1404,3 +1404,51 @@ def test_multi_scholarship_claim_resolves_by_set_cover():
         if v["canonical_field"] == "scholarships"
     ]
     assert coverage and coverage[0]["resolved"] is True
+
+
+# ── انحدارات القصص السردية والطلبات المسماة (2026-07-28) ────────────────
+
+
+def test_orphan_interrogative_tail_merges_into_previous_clause():
+    """«بدي اقدم طلب مراجعة، كيف؟» بند واحد — فصل «كيف» كان يطرد ادعاء
+    الطلب المسمى فيُجاب بإجراء مجاور خاطئ."""
+    from app.conversation_frame import split_request_clauses
+
+    clauses = split_request_clauses("بدي اقدم طلب مراجعة كيف ؟")
+    assert len(clauses) == 1
+    _f, plan = build_query_plan("بدي اقدم طلب مراجعة كيف ؟", [])
+    assert [(c.canonical_field, c.entity) for c in plan.claims] == [
+        ("procedures", "مراجعه")
+    ]
+
+
+def test_dialect_narrative_story_builds_a_clean_eligibility_claim():
+    """«جبت ٩٠… بيقدر يفوت هندسة؟» — أفعال القدرة العامية أدوات سؤال،
+    و«جبت» علامة معدل، وكيان القصة الطويلة كلمات الكليات فقط."""
+    question = (
+        "كنت بشرب مية وفجأة رن التليفون ف لقيت صاحبي اسمو باسم بيقلي "
+        "الحقني جبت ٩٠ بالتوجيهي ف باسم بيسال بيقدر يفوت هندسة؟"
+    )
+    frame, plan = build_query_plan(question, [])
+    assert frame.rate == 90.0
+    assert [c.canonical_field for c in plan.claims] == ["admission_cutoff"]
+    assert plan.claims[0].entity == "هندسه"
+
+
+def test_past_narrative_alyawm_does_not_trigger_live_policy():
+    """«اليوم كنت رايح…» سرد ماضٍ — كان يشعل dated_caveat فيتحول سؤال
+    المفتاح إلى «لا يمكن تأكيد الحالة الحالية». سؤال الحالة الفعلي يبقى."""
+    from app.conversation_frame import _has_live_marker
+
+    assert _has_live_marker(
+        "اليوم كنت رايح عالجامع ولاقيت معدلي 85، هل بقدر اتخصص طب؟"
+    ) is False
+    assert _has_live_marker("هل التسجيل مفتوح اليوم؟") is True
+
+
+def test_bare_tanseeq_key_is_a_cutoff_list_not_a_clarification():
+    _f, plan = build_query_plan("مفتاح التنسيق", [])
+    assert plan.requires_clarification is False
+    assert [(c.canonical_field, c.entity) for c in plan.claims] == [
+        ("admission_cutoff", None)
+    ]

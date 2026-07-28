@@ -116,10 +116,14 @@ _SOURCE_LINE_RE = re.compile(
 
 
 def unsupported_percentages(answer: str, sources: Iterable[str]) -> List[str]:
-    """النسب المئوية في الجواب التي لا يظهر رقمها في أي مصدر مغذٍّ للبرومت."""
-    blob = " ".join(sources)
+    """النسب المئوية في الجواب التي لا يظهر رقمها في أي مصدر مغذٍّ للبرومت.
+
+    المصادر تشمل سؤال المستخدم، وقد يكتب أرقامه هندية («جبت ٩٠») — تُوحَّد
+    الأرقام قبل المقارنة وإلا رُفضت نسبة أخذها الجواب من السؤال حرفياً.
+    """
+    blob = " ".join(sources).translate(_DIGIT_TRANSLATION)
     orphans = []
-    for m in _PERCENT_RE.finditer(answer):
+    for m in _PERCENT_RE.finditer(answer.translate(_DIGIT_TRANSLATION)):
         digits = m.group(1).replace(",", ".")
         if digits not in blob and digits.split(".")[0] not in blob:
             orphans.append(m.group(0))
