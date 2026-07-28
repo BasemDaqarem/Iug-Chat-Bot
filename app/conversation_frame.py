@@ -743,6 +743,11 @@ def _build_claims(
     # («كيف» الجزئية) كان يجعل البوت يرد على «كيفك» بـ«غير موثق».
     if query_rewrite.is_social_greeting(question):
         return [], [], []
+    # وجهة نظر جدلية («لكن هندسة الحاسوب أعم وأشمل...») تُحاوَر عبر
+    # تعليمات التوليد لا تُستوضح — بندها «غير المحسوم» كان يولّد
+    # «يرجى توضيح السؤال» عن دورٍ ليس سؤالاً أصلاً.
+    if query_rewrite.is_opinion_comment(question):
+        return [], [], []
     question_tokens = tokenize(question)
     if (
         len(question_tokens) == 1
@@ -960,6 +965,11 @@ def _build_claims(
             and "رسوم طلب الالتحاق" in normalize_arabic(question)
         ):
             entity = "رسوم طلب الالتحاق"
+        if field_name == "admission_cutoff" and entity and not named_request:
+            # كيانُ مفتاحٍ كلُّه كلماتُ نية/وصف («الاكاديمي») ليس كليةً —
+            # الإبقاء عليه كان يشترط مطابقته الكلية فيصفّر أدلة الجدول.
+            if not query_rewrite.strip_admission_intent_tail(entity):
+                entity = None
         if (
             frame.context_mode == CONTEXT_AMBIGUOUS
             and query_rewrite.has_reference_tokens(question)
@@ -980,6 +990,36 @@ def _build_claims(
             resolution_source=resolution_source,
             confidence=resolution.confidence if resolution else 1.0,
         ))
+    # استشارة اختيار بين بديلين مسمّيين («X أم Y .. أيهم أختار»): بنودها
+    # المفردة كانت تبقى «غير محسومة» فيستوضح المخطط عن بديلين مذكورين
+    # نصاً. ادعاء عام واحد على السؤال كله يوجّه الاسترجاع للبديلين معاً
+    # ويترك الموازنة لتعليمات التوليد النصحية.
+    if (
+        not claims
+        and unresolved
+        and query_rewrite.is_comparison_choice(question)
+    ):
+        claims.append(ClaimRequirement(
+            claim_id="claim_1",
+            surface_text=question.strip(),
+            canonical_field="general",
+            entity=None,
+            scope=dict(scope),
+            answer_type="comparison_advice",
+            time_state=time_state,
+            retrieval_query=question.strip(),
+            resolution_source="explicit",
+            confidence=1.0,
+        ))
+        unresolved = []
+    # «مفتاح التنسيق» بلا كلية = جدول كامل لا عتبة واحدة: نوع الادعاء
+    # admission_threshold كان يدفع النموذج لانتقاء أبرز صف (الطب) رغم حقن
+    # الجدول كاملاً في الأدلة (ثبت حياً T071) — النوع القائمي يوجّه العقد
+    # والتوليد إلى السرد الكامل.
+    if "تنسيق" in norm_question:
+        for claim in claims:
+            if claim.canonical_field == "admission_cutoff" and not claim.entity:
+                claim.answer_type = "eligibility_or_list"
     return claims, unresolved, resolutions
 
 
@@ -1180,7 +1220,19 @@ def build_query_plan(
         query_rewrite.wants_complete_list(turn)
         for turn in _fresh_user_turns(contextual_history)
     )
-    is_list = query_rewrite.wants_complete_list(question) or inherited_list
+    # بند التنسيق العاري قائمةٌ بطبيعته (جدول الكليات كلها) وإن خلا السؤال
+    # من ألفاظ «كل/جميع» الصريحة.
+    bare_cutoff_table_claim = "تنسيق" in normalize_arabic(question) and any(
+        claim.canonical_field == "admission_cutoff"
+        and not claim.entity
+        and claim.answer_type == "eligibility_or_list"
+        for claim in claims
+    )
+    is_list = (
+        query_rewrite.wants_complete_list(question)
+        or inherited_list
+        or bare_cutoff_table_claim
+    )
     is_compound = (
         query_rewrite.is_multi_part_question(question)
         or len(claims) + len(unresolved_clauses) > 1
@@ -1204,8 +1256,12 @@ def build_query_plan(
         # deterministic claims does not need an LLM merely to repeat that
         # plan.  Missing coverage after retrieval still invokes the bounded
         # planner below, so agentic recovery is preserved where it adds value.
+        # الادعاء النصحي المركّب (comparison_advice) مقصودٌ عاماً — دعوة
+        # المخطط له كانت تعيد فتح باب «clarify» عن بديلين مسمّيين نصاً.
         or (is_compound and any(
-            claim.canonical_field == "general" for claim in claims
+            claim.canonical_field == "general"
+            and claim.answer_type != "comparison_advice"
+            for claim in claims
         ))
     )
     requires_clarification = bool(unresolved_clauses and not claims)

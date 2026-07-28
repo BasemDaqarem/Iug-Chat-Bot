@@ -1452,3 +1452,90 @@ def test_bare_tanseeq_key_is_a_cutoff_list_not_a_clarification():
     assert [(c.canonical_field, c.entity) for c in plan.claims] == [
         ("admission_cutoff", None)
     ]
+
+
+def test_choice_question_yields_comparison_claim_not_clarification():
+    """«.. أيهم أختار» بقي بنداً «غير محسوم» فاستوضح المخطط عن بديلين مسمّيين نصاً (ثبت حياً)."""
+    _, plan = build_query_plan(
+        "هندسة ذكا صناعي أم هندسة الحاسوب .. أيهم أختار", []
+    )
+    assert plan.requires_clarification is False
+    assert plan.unresolved_clauses == []
+    assert len(plan.claims) == 1
+    claim = plan.claims[0]
+    assert claim.canonical_field == "general"
+    assert claim.answer_type == "comparison_advice"
+    assert plan.needs_semantic_planner is False
+
+
+def test_opinion_comment_turn_builds_no_claims_and_no_clarification():
+    """تعليق جدلي بلا أدوات سؤال يُحاوَر ولا يُستوضح ولا يُسترجع له ادعاء."""
+    _, plan = build_query_plan(
+        "لكن هندسة الحاسوب عامة أكثر من هندسة الذكا الصناعي ... "
+        "وبالتالي ممكن مجال هندسة الحاسوب أعم وأشمل",
+        [],
+    )
+    assert plan.claims == []
+    assert plan.unresolved_clauses == []
+    assert plan.requires_clarification is False
+
+
+def test_unbound_per_program_cutoffs_across_records_are_not_conflicts():
+    """«اقدم معدلي 44» رُفض حياً بتعارض وهمي (65/70/92) لمفاتيح برامج مختلفة بلا ربط كيان."""
+    result = deduplicate_evidence([
+        "[ملف: البرامج]\nشرط القبول\n"
+        "data.admission_criteria.min_high_school_percentage: 65",
+        "[ملف: البرامج]\nشرط القبول\n"
+        "data.admission_criteria.min_high_school_percentage: 70",
+        "[ملف: البرامج]\nشرط القبول\n"
+        "data.admission_criteria.min_high_school_percentage: 92",
+    ])
+    assert result.conflicts == []
+
+
+def test_bound_program_cutoff_versions_still_conflict():
+    """الحارس الجديد لا يعطّل تعارض القيم الحقيقي حين يكون الكيان معروفاً."""
+    result = deduplicate_evidence([
+        "[ملف: القبول]\nprogram_name: الطب البشري\n"
+        "min_high_school_percentage: 91",
+        "[ملف: القبول]\nprogram_name: الطب البشري\n"
+        "min_high_school_percentage: 92",
+    ])
+    assert len(result.conflicts) == 1
+
+
+def test_bare_tanseeq_claim_is_a_full_table_list():
+    """«مفتاح التنسيق» أجاب حياً بصف الطب وحده رغم حقن الجدول كاملاً (T071)."""
+    _, plan = build_query_plan("مفتاح التنسيق", [])
+    claim = plan.claims[0]
+    assert claim.canonical_field == "admission_cutoff"
+    assert claim.entity is None
+    assert claim.answer_type == "eligibility_or_list"
+    assert plan.is_list_question is True
+
+
+def test_academic_adjective_is_not_a_cutoff_entity():
+    """«مفتاح التنسيق الاكاديمي» صنع كياناً وهمياً «الاكاديمي» صفّر أدلة الجدول حياً (T072)."""
+    _, plan = build_query_plan("مفتاح التنسيق الاكاديمي", [])
+    claim = plan.claims[0]
+    assert claim.canonical_field == "admission_cutoff"
+    assert claim.entity is None
+    assert claim.answer_type == "eligibility_or_list"
+
+
+def test_named_faculty_cutoff_stays_a_single_threshold():
+    """تسمية الكلية تُبقي البند عتبة مفردة بكيانها — لا يتحول جدولاً."""
+    _, plan = build_query_plan("كم مفتاح تنسيق الطب", [])
+    claim = plan.claims[0]
+    assert claim.canonical_field == "admission_cutoff"
+    assert claim.entity == "الطب"
+    assert claim.answer_type == "admission_threshold"
+    assert plan.is_list_question is False
+
+
+def test_narrative_intent_entity_reduces_to_faculty_for_digest_matching():
+    """كيان «بقدر اتخصص طب» يجب أن يصفّى إلى «طب» — القص الطولي كان يسقط
+    «طب» ويبقي أفعال النية فيستحيل تطابق سطر الجدول (ثبت حياً T075)."""
+    from app.evidence_contract import _claim_entity_terms
+
+    assert _claim_entity_terms("بقدر اتخصص طب") == ["طب"]

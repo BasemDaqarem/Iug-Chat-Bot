@@ -282,6 +282,10 @@ _ELIGIBILITY_MARKS = (
     # أهلية صريحة — غيابها كان يمنع حقن جدول المفاتيح في القصص السردية.
     "اتخصص", "يتخصص", "ادرس", "يدرس", "افوت", "يفوت", "تفوت",
     "بقدر", "بيقدر",
+    # أفعال الالتحاق: «اريد ان اقدم ع الجامعة معدلي 44» نية قبول صريحة —
+    # غيابها كان يترك الاسترجاع لسجل الفصل من القسم («تدني المعدل») بدل
+    # جدول المفاتيح، فيُجاب طالبُ التحاقٍ جديد بسياسة فصلٍ وتحويل.
+    "اقدم", "اتقدم", "اسجل", "انتسب", "التحاق",
 )
 
 
@@ -950,6 +954,71 @@ def is_social_greeting(question: str) -> bool:
     )
 
 
+# «هندسة ذكا صناعي أم هندسة الحاسوب .. أيهم أختار» — استشارة اختيار بين
+# بديلين سمّاهما السائل بنفسه: البتّ فيها موازنةٌ نصحية لا استرجاع حقل
+# واحد، وكان بندها يخرج «غير محسوم» فيستوضح المخطط «أي تخصص تقصد؟» عن
+# بديلين مذكورين نصاً. «أيهم» وحدها إحالة جمعية تكفي مع كلمة تقييم.
+_CHOICE_REFERENCE_TOKENS = frozenset({"ايهم", "ايهما", "ايهن"})
+_CHOICE_EVAL_MARKS = (
+    "افضل", "احسن", "انسب", "اختار", "اقوي", "احلي",
+    "انصحني", "تنصحني", "محتار", "متردد",
+)
+
+
+def is_comparison_choice(question: str) -> bool:
+    """هل السؤال موازنة اختيار بين بديلين («X أم Y أيهم أفضل/أختار»)؟"""
+    tokens = set(tokenize(question))
+    norm = normalize_arabic(question)
+    if not any(mark in norm for mark in _CHOICE_EVAL_MARKS):
+        return False
+    if tokens & _CHOICE_REFERENCE_TOKENS:
+        return True
+    return (
+        "ام" in tokens
+        or "ولا" in tokens
+        or (
+            "بين" in tokens
+            and any(mark in norm for mark in ("محتار", "متردد"))
+        )
+    )
+
+
+# «لكن هندسة الحاسوب عامة أكثر... وبالتالي أعم وأشمل» — وجهة نظر جدلية لا
+# طلب معلومات: تحويلها بنداً «غير محسوم» كان يردّ عليها «يرجى توضيح
+# السؤال» البيروقراطية بدل محاورة السائل. الشرط ضيق عمداً: افتتاحٌ جدلي +
+# كلمة موازنة/تقييم + خلوّ تام من أدوات السؤال وعلامته — كي لا تُبلع
+# تصحيحات القيود («لكن انا فرعي ادبي») ولا الأسئلة الحذفية («لكن كم للماجستير؟»).
+_OPINION_STARTS = (
+    "لكن ", "بس ", "برايي", "براي ", "انا بشوف", "انا شايف",
+    "اظن ", "اعتقد ", "بعتقد ", "مع انه ", "مع ان ",
+)
+_OPINION_EVAL_MARKS = (
+    "اعم", "اشمل", "اوسع", "افضل", "احسن", "اقوي", "اهم",
+    "اسهل", "اصعب", "اكثر من",
+)
+_QUESTION_WORD_TOKENS = frozenset({
+    "كم", "كيف", "هل", "متي", "وين", "اين", "شو", "ايش",
+    "ماذا", "لماذا", "ليش", "مين", "ايهم", "ايهما",
+    # أفعال الطلب: «بس بدي افضل تخصص» طلبُ معلومات لا تعليق جدلي.
+    "بدي", "اريد", "ابي", "ابغي", "اعطني", "اذكر", "اعرض",
+})
+
+
+def is_opinion_comment(question: str) -> bool:
+    """هل الدور تعليق/وجهة نظر جدلية تُحاوَر ودياً لا سؤال يُسترجَع له؟"""
+    if "؟" in question or "?" in question:
+        return False
+    tokens = tokenize(question)
+    if len(tokens) < 3 or set(tokens) & _QUESTION_WORD_TOKENS:
+        return False
+    if is_correction(question):
+        return False
+    norm = normalize_arabic(question)
+    if not any(norm.startswith(start) for start in _OPINION_STARTS):
+        return False
+    return any(mark in norm for mark in _OPINION_EVAL_MARKS)
+
+
 def needs_history_context(question: str) -> bool:
     tokens = tokenize(question)
     if not tokens:
@@ -994,6 +1063,11 @@ def needs_history_context(question: str) -> bool:
             "والله", "والد", "والدي", "والده", "والدتي", "والدك",
         }
     ):
+        return True
+    # «أيهم أفضل؟» بعد تسمية بديلين: «أيهم» إحالة جمعية صريحة إلى مذكورين
+    # سابقين — بلا وراثة الموضوع كان الاسترجاع يلتقط كلمة «الأفضل...» من
+    # سجل التحويل/رقم جديد فيجيب عن سؤالٍ لم يُسأل.
+    if tokens[0] in _CHOICE_REFERENCE_TOKENS and len(tokens) <= 3:
         return True
     # Shortness alone is not proof of a follow-up.  «من رئيس الجامعة؟» is a
     # complete independent question even though it is only three tokens.
@@ -1043,6 +1117,9 @@ _ENTITY_INTENT_TAILS = frozenset({
     "نسبه", "النسبه", "نسبتها", "نسبته",
     "مفتاح", "المفتاح", "متفاح", "المتفاح", "تنسيق", "التنسيق",
     "سعر", "السعر", "رسوم", "الرسوم", "ساعه", "الساعه",
+    # «مفتاح التنسيق الأكاديمي» — الوصف اللاصق بالمفهوم ليس كليةً: كيانٌ
+    # كهذا كان يصفّر أدلة جدول المفاتيح كله فيُجاب «غير موثق» (ثبت حياً).
+    "اكاديمي", "الاكاديمي", "اكاديميه", "الاكاديميه",
 })
 
 

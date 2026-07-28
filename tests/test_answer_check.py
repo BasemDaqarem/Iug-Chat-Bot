@@ -915,3 +915,18 @@ def test_fabricated_bare_cutoff_numbers_are_rejected():
         sources,
     )
     assert real == []
+
+
+def test_academic_year_after_cutoff_word_is_not_a_fabricated_key():
+    """«مفتاح قبول الطب للعام الجامعي 2026/2027 هو 92%» رُفض حياً لاقتطاع «202» كنسبة (T071)."""
+    from app.answer_check import unsupported_cutoff_values
+
+    answer = (
+        "مفتاح قبول الطب البشري للعام الجامعي 2026/2027 هو 92% للطلاب "
+        "و93% للطالبات."
+    )
+    sources = [
+        "مفتاح قبول الطب البشري للعام الجامعي 2026/2027 هو 92% للطلاب "
+        "و93% للطالبات"
+    ]
+    assert unsupported_cutoff_values(answer, sources) == []

@@ -150,6 +150,13 @@ def _recency_key(value: str) -> tuple[int, int, int, int, int, int, int] | None:
         return (parsed.year, parsed.month, parsed.day, 0, 0, 0, 0)
 
 
+# حقول قيمتها مرتبطة ببرنامج/كلية بعينها — لا معنى لقيمة «عامة» واحدة لها
+# على مستوى الجامعة، فتعدد قيمها عبر سجلات مختلفة ليس تعارضاً.
+_PER_ENTITY_FIELDS = frozenset({
+    "admission_cutoff", "fee", "scholarship_rate", "scholarship_retention",
+})
+
+
 @dataclass(slots=True)
 class EvidenceItem:
     source: str
@@ -457,6 +464,25 @@ def deduplicate_evidence(
         samples = [
             item for value_samples in values.values() for item in value_samples
         ]
+        # مفتاح القبول/الرسوم/نِسَب المنح سماتٌ لكل برنامج بطبيعتها: حين
+        # يفشل ربط الكيان (entity == "global") فالقيم المختلفة الآتية من
+        # سجلات مختلفة هي قيم برامج متعددة لسؤال مفتوح، لا بدائل متنافسة
+        # لحقيقة واحدة (ثبت حياً: «اقدم معدلي 44» رُفض بتعارض 65/70/92
+        # الوهمي). يبقى التعارض حقيقياً فقط حين يناقض سجلٌ واحد نفسه.
+        if (
+            samples[0].entity == "global"
+            and samples[0].canonical_field in _PER_ENTITY_FIELDS
+        ):
+            values_by_record: dict[tuple[str, int | None], set[str]] = {}
+            for item in samples:
+                values_by_record.setdefault(
+                    (item.source, item.doc_index), set()
+                ).add(item.value)
+            if not any(
+                len(record_values) > 1
+                for record_values in values_by_record.values()
+            ):
+                continue
         base = {
             "conflict_id": _stable_hash(fact_key, *sorted(values)),
             "fact_key": fact_key,

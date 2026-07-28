@@ -611,3 +611,44 @@ def test_it_alias_resolves_to_information_technology():
 def test_tanseeq_gets_canonical_admission_terms():
     out = qr.add_canonical_terms("كم مفتاح التنسيق لتخصص الهندسة")
     assert "معدل القبول" in out or "مفتاح القبول" in out
+
+
+def test_comparison_choice_detects_dialect_choice_question():
+    """«هندسة ذكا صناعي أم هندسة الحاسوب .. أيهم أختار» استُوضح حياً عن بديلين مذكورين نصاً."""
+    assert qr.is_comparison_choice("هندسة ذكا صناعي أم هندسة الحاسوب .. أيهم أختار")
+    assert qr.is_comparison_choice("أيهم أفضل")
+    assert qr.is_comparison_choice("محتار بين المحاسبة وادارة الاعمال ايهم انسب الي؟")
+    assert qr.is_comparison_choice("الطب ولا الهندسة احسن؟")
+
+
+def test_comparison_choice_ignores_superlative_without_alternatives():
+    assert not qr.is_comparison_choice("شو افضل تخصص بالجامعة؟")
+    assert not qr.is_comparison_choice("كم مفتاح قبول الهندسة؟")
+
+
+def test_opinion_comment_detects_debate_turn():
+    """«لكن هندسة الحاسوب أعم وأشمل...» رُدّ عليها حياً «يرجى توضيح السؤال»."""
+    assert qr.is_opinion_comment(
+        "لكن هندسة الحاسوب عامة أكثر من هندسة الذكا الصناعي ... "
+        "وبالتالي ممكن مجال هندسة الحاسوب أعم وأشمل"
+    )
+
+
+def test_opinion_comment_excludes_constraints_questions_and_requests():
+    assert not qr.is_opinion_comment("لكن انا فرعي ادبي")
+    assert not qr.is_opinion_comment("لكن كم سعر الساعة للماجستير؟")
+    assert not qr.is_opinion_comment("بس بدي افضل تخصص")
+
+
+def test_ayhom_followup_inherits_previous_alternatives():
+    """«أيهم أفضل» بلا وراثة التقط «الأفضل» من سجل التحويل (ثبت حياً)."""
+    assert qr.needs_history_context("أيهم أفضل")
+    assert not qr.needs_history_context(
+        "أيهم أفضل الطب أم هندسة الحاسوب بمفتاح القبول؟"
+    )
+
+
+def test_application_verbs_carry_admission_intent():
+    """«اريد ان اقدم ع الجامعة معدلي 44» أُجيب حياً بسياسة الفصل من القسم."""
+    assert qr.has_admission_intent("اريد ان اقدم ع الجامعة معدلي 44")
+    assert qr.has_admission_intent("بدي اسجل بالجامعة جبت 62")

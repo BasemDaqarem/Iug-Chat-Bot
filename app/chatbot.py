@@ -37,7 +37,11 @@ from app.data_quality import (
     deduplicate_evidence,
     suppress_rejected_conflict_values,
 )
-from app.evidence_contract import build_evidence_contract, missing_field_query
+from app.evidence_contract import (
+    _claim_entity_terms as claim_entity_terms,
+    build_evidence_contract,
+    missing_field_query,
+)
 from app.domain_router import project_structured_evidence, route_query
 from app.cache import TTLCache
 from app.chunking import SENSITIVE_MARKER
@@ -2936,16 +2940,30 @@ class IUGChatbot:
                         else active_constraints.get("rate")
                     ),
                 )
+                if not digest and not targeted_digest and (
+                    active_constraints.get("rate") is not None
+                    or active_constraints.get("branch")
+                ):
+                    # معدل تحت كل المفاتيح (كـ44) كان يُفرغ الجدول فيغيب
+                    # الدليل المنظم كله ويُرفض السؤال بتعارض وهمي من
+                    # المقاطع الخام. الجدول الكامل هو نفسه الدليل الصادق
+                    # أن لا برنامج يقبل هذا المعدل — نعيده بلا فلتر.
+                    digest = self._uploaded.admission_context_lines(
+                        None if allowed_collections is None
+                        else set(allowed_collections),
+                        branch=None,
+                        max_percentage=None,
+                    )
 
                 def _matches_specific_entity(value: str) -> bool:
                     normalized_value = normalize_arabic(value)
                     for entity in specific_admission_entities:
-                        terms = []
-                        for token in normalize_arabic(entity).split():
-                            if token.startswith("ال") and len(token) > 4:
-                                token = token[2:]
-                            if len(token) >= 3:
-                                terms.append(token)
+                        # مصفاة كيان العقد نفسها: تُسقط أفعال النية العامية
+                        # («بقدر اتخصص») وتُبقي «طب» ذات الحرفين — القصّ
+                        # الطولي القديم كان يفعل العكس تماماً فيستحيل
+                        # التطابق ويحل «لا يوجد مفتاح رقمي مطابق» محل
+                        # سطر الطب الموجود فعلاً (ثبت حياً T075).
+                        terms = claim_entity_terms(entity)
                         if terms and all(
                             term in normalized_value for term in terms
                         ):
@@ -3627,6 +3645,27 @@ class IUGChatbot:
                 "بودّ وباختصار شديد (جملة أو جملتان) بعربية دافئة، واعرض "
                 "المساعدة في أسئلة الجامعة. لا تذكر التوثيق أو الملفات أو "
                 "المصادر إطلاقاً، ولا تقل إن شيئاً «غير موثق»."
+            )
+        # «X أم Y .. أيهم أختار» — الموازنة نفسها هي المطلوب: بلا هذه
+        # التعليمة كان النموذج يستوضح عن بديلين مذكورين نصاً، أو يلتقط
+        # «الأفضل» من سجل التحويل فيجيب عن سؤال لم يُسأل.
+        if query_rewrite.is_comparison_choice(question):
+            dynamic_instructions.append(
+                "السؤال استشارة اختيار بين بديلين سمّاهما السائل في هذا "
+                "الدور أو في سياق المحادثة السابق: قدّم موازنة قصيرة مفيدة "
+                "بين البديلين المذكورين أنفسهما — طبيعة كل منهما ومجالات "
+                "عمله — مستنداً إلى المقاطع الموثقة إن وجدت ومكمّلاً "
+                "بمعرفتك العامة، ثم بيّن أن الاختيار النهائي يعتمد على "
+                "ميول السائل وأهدافه. لا تطلب توضيح الاختيار، ولا تسأله "
+                "أيهما يقصد، ولا تجب عن موضوع آخر لم يذكره."
+            )
+        if query_rewrite.is_opinion_comment(question):
+            dynamic_instructions.append(
+                "هذا الدور وجهة نظر أو تعليق جدلي من السائل وليس طلب "
+                "معلومات جديداً: حاوره بودّ كصديق مطّلع — أقرّ بما في "
+                "كلامه من وجاهة، وأضف بإيجاز ما يوازن الصورة من المقاطع "
+                "أو من معرفتك العامة، ولا تقل «يرجى توضيح السؤال» ولا "
+                "تطلب إعادة الصياغة، واختم بعرض المساعدة في أسئلة الجامعة."
             )
         # قرار منتج معتمد (17/07): «البوت صديق الطالب» — السؤال المعرفي
         # العام خارج نطاق الجامعة يُجاب من المعرفة العامة بأدب، لا برسالة
