@@ -48,16 +48,28 @@ def _as_documents(documents: list | dict) -> list[dict]:
     return [dict(item) for item in values if isinstance(item, dict)]
 
 
-def _runtime_document_map() -> dict[str, list[dict]]:
-    """Read current published bytes without changing any collection."""
+def _runtime_document_map(
+    *, exclude_collections: Iterable[str] = ()
+) -> dict[str, list[dict]]:
+    """Read current published bytes without changing any collection.
+
+    A managed upload replaces the collection with the same name.  Its current
+    bytes are therefore the previous version of the incoming source, not a
+    competing authority.  Callers may exclude that collection while retaining
+    conflict checks against every other published source.
+    """
     # Tests exercise the pure preflight logic with isolated catalog doubles;
     # do not wait for a real Mongo server in that environment.
     if config.API_ENV == "testing":
         return {}
     result: dict[str, list[dict]] = {}
+    excluded = {str(name) for name in exclude_collections}
     try:
         for name in db.list_uploaded_collections():
-            if name in config.RAG_EXCLUDE_COLLECTIONS:
+            if (
+                name in config.RAG_EXCLUDE_COLLECTIONS
+                or str(name) in excluded
+            ):
                 continue
             docs = []
             for item in db.get_uploaded_collection(name).find({}):
@@ -84,7 +96,7 @@ def preflight(
         raise ValueError("المحتوى يجب أن يكون JSON object أو قائمة objects غير فارغة.")
     return data_quality.preflight_documents(
         docs,
-        _runtime_document_map(),
+        _runtime_document_map(exclude_collections={str(collection)}),
         incoming_source=str(collection),
     )
 
@@ -855,7 +867,9 @@ def publish(file_id: str, bot, actor_id: str, version: Optional[int] = None) -> 
 
     previous = entry.get("published_version")
     documents = list(target_doc.get("documents") or [])
-    existing_documents = _runtime_document_map()
+    existing_documents = _runtime_document_map(
+        exclude_collections={str(entry["collection"])}
+    )
     quality_report = data_quality.preflight_documents(
         documents,
         existing_documents,
