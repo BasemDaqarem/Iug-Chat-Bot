@@ -307,6 +307,24 @@
   box-shadow: 0 15px 36px rgba(26, 63, 45, .1);
 }
 
+/* إرشادات تحت صندوق الكتابة: خفيفة بصرياً كي لا تزاحم المحادثة، وتلتفّ
+   سطرين على الجوال بدل أن تقصّ نصّها. */
+.composer__hints {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 14px;
+  margin: 8px 2px 0;
+  color: var(--text-soft);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+.composer__hint strong {
+  color: var(--text);
+  font-weight: 700;
+}
+
 .composer input {
   min-width: 0;
   min-height: 48px;

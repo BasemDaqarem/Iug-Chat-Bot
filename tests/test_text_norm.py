@@ -30,3 +30,32 @@ class TestTokenize(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPhraseVariants(unittest.TestCase):
+    """«الذكاء الصناعي» و«الذكاء الاصطناعي» رسمان لمفهوم واحد: أُجيب السؤال
+    بصيغة وأُنكر بالأخرى (ثبت حياً من لقطتي المستخدم)."""
+
+    def test_ai_variant_folds_to_the_records_spelling(self):
+        self.assertEqual(
+            normalize_arabic("ما الفرق بين تخصص الذكاء الصناعي والنظم الذكية؟"),
+            "ما الفرق بين تخصص الذكاء الاصطناعي والنظم الذكيه؟",
+        )
+        self.assertIn("ذكاء اصطناعي", normalize_arabic("هندسة ذكاء صناعي"))
+        # «ذكا» بلا همزة شائعة على الجوال
+        self.assertIn("ذكاء اصطناعي", normalize_arabic("هندسة ذكا صناعي"))
+
+    def test_industrial_words_are_never_rewritten(self):
+        for text in (
+            "الهندسة الصناعية",
+            "الثانوية الصناعية",
+            "الفرع الصناعي",
+            "المنطقة الصناعية",
+        ):
+            self.assertNotIn("اصطناعي", normalize_arabic(text))
+
+    def test_canonical_spelling_stays_stable(self):
+        self.assertEqual(
+            normalize_arabic("هندسة الذكاء الاصطناعي"),
+            "هندسه الذكاء الاصطناعي",
+        )

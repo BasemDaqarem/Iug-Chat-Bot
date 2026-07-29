@@ -20,7 +20,9 @@ from app import auth as auth_service, config
 from app.api.frontend import register_frontend
 from app.api import middleware
 from app.api.errors import setup_error_handlers
-from app.api.routers import admin, auth, cache, chat, files, health, portal, sessions
+from app.api.routers import (
+    admin, auth, cache, chat, files, health, portal, sessions, whatsapp,
+)
 from app.chatbot import IUGChatbot
 from app.log import get_logger
 
@@ -107,6 +109,9 @@ def create_app(bot: Optional[IUGChatbot] = None) -> FastAPI:
     app.include_router(cache.router, prefix="/api")
     app.include_router(admin.router, prefix="/api")
     app.include_router(portal.router, prefix="/api")
+    # واتساب: بلا بادئة /api لأن Meta تستدعي المسار الجذر /webhook. النقطتان
+    # خاملتان تماماً ما لم تُضبط مفاتيح WHATSAPP_* (ترجعان 503/403).
+    app.include_router(whatsapp.router)
 
     # Static UI and human-friendly aliases are registered after every API
     # router so no frontend path can shadow /api or /health.

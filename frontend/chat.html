@@ -8,8 +8,8 @@
   <title>المساعد الجامعي — الجامعة الإسلامية بغزة</title>
   <link rel="icon" type="image/png" href="/app/assets/iug-logo.png?v=1" />
   <link rel="preload" as="image" href="/app/assets/iug-logo.png?v=1" fetchpriority="high" />
-  <link rel="stylesheet" href="/app/styles.css?v=14" />
-  <link rel="stylesheet" href="/app/chat.css?v=14" />
+  <link rel="stylesheet" href="/app/styles.css?v=15" />
+  <link rel="stylesheet" href="/app/chat.css?v=15" />
 </head>
 <body class="chat-body">
   <a class="skip-link" href="#scroll">تخطي إلى المحادثة</a>
@@ -69,8 +69,19 @@
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M3 11.5 21 3l-8.5 18-2.2-7.3L3 11.5Z"/></svg>
       </button>
     </form>
+
+    <!-- إرشادان دائمان: توقّع تحديث الصفحة بعد 20 سؤالاً حتى لا يفاجئ
+         المستخدمَ انقطاعُ المحادثة، وتذكيرٌ بأن وضوح الصياغة يحسّن الإجابة. -->
+    <p class="composer__hints" id="composerHints">
+      <span class="composer__hint">
+        ℹ️ سيتم تحديث الصفحة تلقائيًا بعد <strong>20</strong> سؤالًا وبدء محادثة جديدة.
+      </span>
+      <span class="composer__hint">
+        ✍️ صياغة السؤال بشكل واضح تضمن حصولك على أفضل إجابة من المساعد الذكي.
+      </span>
+    </p>
   </div>
 
-  <script src="/app/chat.js?v=14"></script>
+  <script src="/app/chat.js?v=15"></script>
 </body>
 </html>

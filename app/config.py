@@ -93,6 +93,27 @@ ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 # subject squatting / account-flood (see security report findings 1 & 6).
 ALLOW_PUBLIC_REGISTRATION = os.getenv("ALLOW_PUBLIC_REGISTRATION", "true").lower() == "true"
 
+# ── WhatsApp Cloud API (اختياري) ──────────────────────────────────────────
+# التكامل خامل تماماً ما لم تُضبط المفاتيح الثلاثة الأولى: بلا ضبطها لا يُسجَّل
+# أي سلوك جديد ويبقى الموقع كما هو. التوقيع (APP_SECRET) اختياري تقنياً
+# وإلزامي عملياً في الإنتاج: رابط الويبهوك عام، ومن يعرفه بلا تحقق توقيع
+# يستطيع حقن رسائل وحرق رصيد الـ LLM.
+WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
+WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN", "")
+WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
+WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "")
+WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v23.0")
+WHATSAPP_GRAPH_URL = os.getenv("WHATSAPP_GRAPH_URL", "https://graph.facebook.com")
+WHATSAPP_REQUEST_TIMEOUT_SECONDS = int(
+    os.getenv("WHATSAPP_REQUEST_TIMEOUT_SECONDS", "20")
+)
+# حدّ رسائل الدقيقة لكل رقم — يمنع إغراق البوت (كل رسالة = استدعاء LLM).
+# 10/دقيقة قرار المنتج: أسرع بكثير من إيقاع سائل حقيقي، ويكبح آلة إرسال.
+WHATSAPP_RATE_LIMIT_PER_MIN = int(os.getenv("WHATSAPP_RATE_LIMIT_PER_MIN", "10"))
+# وسقف يومي فوقه: حدّ الدقيقة وحده يسمح نظرياً بآلاف الأسئلة في اليوم من رقم
+# واحد، وكل سؤال يكلّف استدعاء LLM + تضمين. صفر = تعطيل السقف اليومي.
+WHATSAPP_RATE_LIMIT_PER_DAY = int(os.getenv("WHATSAPP_RATE_LIMIT_PER_DAY", "60"))
+
 # Optional one-time bootstrap for the first administrator. There is no public
 # admin-registration endpoint. Leave both empty after the account exists.
 ADMIN_BOOTSTRAP_ID = os.getenv("ADMIN_BOOTSTRAP_ID", "")

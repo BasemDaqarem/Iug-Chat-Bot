@@ -269,3 +269,23 @@ mongosh --quiet --eval 'db.getSiblingDB("iug_chatbot").embedding_index.countDocu
 
 **الجواب بطيء** — التأخير غالباً من المزوّد الخارجي لا من السيرفر: كل سؤال
 يستدعي OpenRouter حتى ست مرات (مخطط + توليد + مدقق).
+
+---
+
+## ربط رقم واتساب (اختياري)
+
+التكامل جاهز في المشروع وخامل ما لم تُضبط مفاتيح `WHATSAPP_*`. الخطوات
+كاملة — من إنشاء تطبيق Meta حتى أول رسالة — في
+[`docs/دليل_ربط_البوت_برقم_واتساب.md`](docs/دليل_ربط_البوت_برقم_واتساب.md).
+
+باختصار:
+
+1. اضبط في `.env` (أو لوحة Render): `WHATSAPP_VERIFY_TOKEN` و
+   `WHATSAPP_ACCESS_TOKEN` و`WHATSAPP_PHONE_NUMBER_ID` و`WHATSAPP_APP_SECRET`.
+2. في Meta: **WhatsApp → Configuration → Webhook** ← الرابط
+   `https://<النطاق>/webhook` ونفس الـ verify token، ثم **Subscribe** لحقل
+   `messages`.
+3. جرّب برسالة، وراقب سجل الخدمة: `📥 رسالة text …` ثم `📤 أُرسل الجزء 1/1 …`.
+
+النقطتان الوحيدتان المضافتان هما `GET /webhook` و`POST /webhook`؛ لم يتغير أي
+مسار قائم، والإجابة تأتي من نفس دالة الشات التي يستعملها الموقع.

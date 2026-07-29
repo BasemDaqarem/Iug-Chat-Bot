@@ -1539,3 +1539,35 @@ def test_narrative_intent_entity_reduces_to_faculty_for_digest_matching():
     from app.evidence_contract import _claim_entity_terms
 
     assert _claim_entity_terms("بقدر اتخصص طب") == ["طب"]
+
+
+def test_open_cutoff_list_question_keeps_no_entity_and_is_a_list():
+    """«معدلات القبول بالبكالوريوس لكل كلية» صنعت كياناً وهمياً «معدلات
+    البكالوريوس لكل» فصفّرت جدول المفاتيح وأنكرت وجوده (ثبت حياً T093)."""
+    for question in (
+        "ما هي معدلات القبول بالبكالوريوس لكل كلية؟",
+        "اعطني مفاتيح القبول لجميع الكليات",
+    ):
+        _, plan = build_query_plan(question, [])
+        claim = plan.claims[0]
+        assert claim.canonical_field == "admission_cutoff"
+        assert claim.entity is None
+        assert plan.is_list_question is True
+
+
+def test_bare_plural_departments_question_asks_for_programs():
+    """«شو أقسام أصول الدين؟» سقطت في الحقل العام فأُجيبت باسم الكلية وحده."""
+    _, plan = build_query_plan("شو أقسام أصول الدين؟", [])
+    assert plan.claims[0].canonical_field == "programs"
+
+
+def test_contact_verbs_route_to_contact_not_procedures():
+    """«كيف أتصل بالجامعة؟» أُجيبت بخطوات التسجيل بدل الهاتف والبريد."""
+    _, plan = build_query_plan("كيف أتصل بالجامعة؟", [])
+    assert plan.claims[0].canonical_field == "contact"
+
+
+def test_contact_verb_is_not_an_evidence_entity():
+    from app.evidence_contract import _claim_entity_terms
+
+    assert _claim_entity_terms("اتصل") == []
