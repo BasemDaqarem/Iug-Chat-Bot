@@ -850,6 +850,10 @@ class IUGChatbot:
             "scholarships": ["scholarship", "scholarship_policy"],
             "scholarship_rate": ["scholarship", "scholarship_policy"],
             "scholarship_retention": ["scholarship", "scholarship_policy"],
+            # ملاحظة مثبتة تجريبياً: قصر ادعاءات الأشخاص على سجلات المناصب
+            # (person_role/person_role_directory) يُصلح عمادات الخدمات لكنه
+            # يُجوّع فرع البريد في الأسئلة المركّبة («مين العميد وشو ايميل
+            # الكلية؟») فتتحول من ناجحة إلى مرفوضة — جُرّب وسُحب 2026-07-29.
             "procedures": ["procedure", "payment_method", "faq"],
             "documents": ["procedure", "faq", "admission_rule"],
             "requirements": [
@@ -869,9 +873,15 @@ class IUGChatbot:
         # fee claims are narrowed only by degree/record type here.  The
         # existing downstream cleanup + loose match + fee fallback remains
         # authoritative.
+        # سجلات الأشخاص تحمل جهتها في organizational_unit (وفي نص المنصب
+        # نفسه: «عميد كلية الطب»)، لا في حقلي program/faculty اللذين يطابقهما
+        # فلتر الكيان — فكان الفلتر يستبعد سجل العميد قبل الترتيب أصلاً
+        # فيُجاب «غير موثق» رغم وجود السجل حرفياً (ثبت حياً: 10 من 18 عميداً،
+        # بينما سؤال الدليل الجامع بلا كيان كان يسردهم كلهم صحيحين).
+        # الترتيب وشروط الكيان في عقد الأدلة تبقى هي الحكم بعد الاسترجاع.
         filter_entity = (
             None
-            if field_name == "fee"
+            if field_name in {"fee", "people", "contact"}
             else cleaned_entity or raw_entity
         )
         return {

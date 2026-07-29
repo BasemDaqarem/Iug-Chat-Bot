@@ -1,0 +1,397 @@
+{
+  "suite_id": "deans_regression_2026_07_29",
+  "source_file": "Deans.xlsx",
+  "base_case_count": 19,
+  "added_case_count": 35,
+  "case_count": 54,
+  "notes": [
+    "يحتوي ملف Excel على 18 سجل منصب إضافة إلى صف العناوين.",
+    "الحالات D001-D018 تغطي كل منصب مرة واحدة.",
+    "الحالة D019 تختبر دليل العمداء الجامع.",
+    "تبقى المسميات الرسمية في expected_role بصيغة عميد؛ قسم ورئيس صيغ استرجاع بديلة فقط.",
+    "أضيفت 2026-07-29: بريد كل جهة (E)، مركّبة عميد+بريد (C)، صيغ عامية (V)،",
+    "أسئلة صدق (H)، وقوائم جامعة (L). التحكيم آلي: حضور الاسم/البريد وغياب المحظور."
+  ],
+  "cases": [
+    {
+      "id": "D001",
+      "question": "مين عميد قسم الإقتصاد والعلوم الإدارية؟",
+      "canonical_question": "من هو عميد كلية الإقتصاد والعلوم الإدارية؟",
+      "expected_person": "حمدي شحدة محمود زعرب",
+      "expected_role": "عميد كلية الإقتصاد والعلوم الإدارية",
+      "expected_record_id": "person_role_24fe58659666_v2"
+    },
+    {
+      "id": "D002",
+      "question": "مين عميد قسم العلوم الصحية؟",
+      "canonical_question": "من هو عميد كلية العلوم الصحية؟",
+      "expected_person": "عبد الرؤوف على محمد المناعمة",
+      "expected_role": "عميد كلية العلوم الصحية",
+      "expected_record_id": "person_role_0927890a1cf4_v2"
+    },
+    {
+      "id": "D003",
+      "question": "مين عميد القبول والتسجيل؟",
+      "canonical_question": "من هو عميد القبول والتسجيل؟",
+      "expected_person": "سامي خليل كامل شعت",
+      "expected_role": "عميد القبول والتسجيل",
+      "expected_record_id": "person_role_03744f51c9e5_v2"
+    },
+    {
+      "id": "D004",
+      "question": "مين عميد قسم تكنولوجيا المعلومات؟",
+      "canonical_question": "من هو عميد كلية تكنولوجيا المعلومات؟",
+      "expected_person": "إياد حسني محمد الشامي",
+      "expected_role": "عميد كلية تكنولوجيا المعلومات",
+      "expected_record_id": "person_role_fb86c196980f_v2"
+    },
+    {
+      "id": "D005",
+      "question": "مين عميد قسم التمريض؟",
+      "canonical_question": "من هو عميد كلية التمريض؟",
+      "expected_person": "عبد الكريم سعيد محمد رضوان",
+      "expected_role": "عميد كلية التمريض",
+      "expected_record_id": "person_role_24b0155779ed_v2"
+    },
+    {
+      "id": "D006",
+      "question": "مين عميد قسم الهندسة؟",
+      "canonical_question": "من هو عميد كلية الهندسة؟",
+      "expected_person": "مأمون عبد الحميد ثابت القدرة",
+      "expected_role": "عميد كلية الهندسة",
+      "expected_record_id": "person_role_16cd1a0f7ab1_v2"
+    },
+    {
+      "id": "D007",
+      "question": "مين رئيس شئون الطلبة؟",
+      "canonical_question": "من هو عميد شئون الطلبة؟",
+      "expected_person": "خليل محمود خليل الأسطل",
+      "expected_role": "عميد شئون الطلبة",
+      "expected_record_id": "person_role_d602507cab8b_v2"
+    },
+    {
+      "id": "D008",
+      "question": "مين رئيس البحث العلمي والدراسات العليا؟",
+      "canonical_question": "من هو عميد البحث العلمي والدراسات العليا؟",
+      "expected_person": "عمار محمد رمضان/ محمد أبو هدروس",
+      "expected_role": "عميد البحث العلمي والدراسات العليا",
+      "expected_record_id": "person_role_79807d653bb1_v2"
+    },
+    {
+      "id": "D009",
+      "question": "مين رئيس التحول الرقمي وتكنولوجيا المعلومات؟",
+      "canonical_question": "من هو عميد التحول الرقمي وتكنولوجيا المعلومات؟",
+      "expected_person": "وسام محمود زايد عاشور",
+      "expected_role": "عميد التحول الرقمي وتكنولوجيا المعلومات",
+      "expected_record_id": "person_role_9ccd0393db79_v1"
+    },
+    {
+      "id": "D010",
+      "question": "مين عميد كلية الطب؟",
+      "canonical_question": "من هو عميد كلية الطب؟",
+      "expected_person": "أنور إبراهيم محمد الشيخ خليل",
+      "expected_role": "عميد كلية الطب",
+      "expected_record_id": "person_role_3c07e24ef52b_v2"
+    },
+    {
+      "id": "D011",
+      "question": "مين عميد فرع الجنوب؟",
+      "canonical_question": "من هو عميد فرع الجنوب؟",
+      "expected_person": "بسام هاشم درويش السقا",
+      "expected_role": "عميد فرع الجنوب",
+      "expected_record_id": "person_role_e0c13a18213a_v2"
+    },
+    {
+      "id": "D012",
+      "question": "مين رئيس الجودة والتطوير؟",
+      "canonical_question": "من هو عميد الجودة والتطوير؟",
+      "expected_person": "حاتم علي سالم العايدي",
+      "expected_role": "عميد الجودة والتطوير",
+      "expected_record_id": "person_role_73211b712640_v2"
+    },
+    {
+      "id": "D013",
+      "question": "مين رئيس كلية التربية؟",
+      "canonical_question": "من هو عميد كلية التربية؟",
+      "expected_person": "باسل مهدي محمد الخضري",
+      "expected_role": "عميد كلية التربية",
+      "expected_record_id": "person_role_b5d1b2a4027f_v2"
+    },
+    {
+      "id": "D014",
+      "question": "مين عميد كلية الاداب؟",
+      "canonical_question": "من هو عميد كلية الآداب؟",
+      "expected_person": "محمد مصطفى عبد الرحمن كلاب",
+      "expected_role": "عميد كلية الآداب",
+      "expected_record_id": "person_role_aee3766d4443_v2"
+    },
+    {
+      "id": "D015",
+      "question": "مين عميد قسم أصول الدين؟",
+      "canonical_question": "من هو عميد كلية أصول الدين؟",
+      "expected_person": "رأفت منسي محمد نصار",
+      "expected_role": "عميد كلية أصول الدين",
+      "expected_record_id": "person_role_f628ef4dd2e2_v1"
+    },
+    {
+      "id": "D016",
+      "question": "مين عميد قسم العلوم؟",
+      "canonical_question": "من هو عميد كلية العلوم؟",
+      "expected_person": "رامي يوسف علي مرجان",
+      "expected_role": "عميد كلية العلوم",
+      "expected_record_id": "person_role_9ab567f7f3fc_v2"
+    },
+    {
+      "id": "D017",
+      "question": "مين رئيس كلية الشريعة والقانون؟",
+      "canonical_question": "من هو عميد كلية الشريعة والقانون؟",
+      "expected_person": "صادق عطية سليم قنديل",
+      "expected_role": "عميد كلية الشريعة والقانون",
+      "expected_record_id": "person_role_745027a9ce71_v2"
+    },
+    {
+      "id": "D018",
+      "question": "مين رئيس العلاقات الخارجية؟",
+      "canonical_question": "من هو عميد العلاقات الخارجية؟",
+      "expected_person": "درويش مصطفى درويش الجخلب",
+      "expected_role": "عميد العلاقات الخارجية",
+      "expected_record_id": "person_role_a49be7b3ce5a_v2"
+    },
+    {
+      "id": "D019",
+      "question": "مين عمداء أقسام وكليات الجامعة؟",
+      "canonical_question": "من هم عمداء الجامعة الإسلامية؟",
+      "expected_record_type": "person_role_directory",
+      "expected_record_id": "person_role_directory_9640eaf409e9_v1",
+      "expected_entry_count": 18
+    },
+    {
+      "id": "E001",
+      "question": "ما هو البريد الإلكتروني لـالدراسات العليا؟",
+      "kind": "email",
+      "expected_email": "graduate@iugaza.edu.ps"
+    },
+    {
+      "id": "E002",
+      "question": "ما هو البريد الإلكتروني لـالقبول والتسجيل؟",
+      "kind": "email",
+      "expected_email": "regist@iugaza.edu.ps"
+    },
+    {
+      "id": "E003",
+      "question": "ما هو البريد الإلكتروني لـالشؤون الأكاديمية؟",
+      "kind": "email",
+      "expected_email": "academic@iugaza.edu.ps"
+    },
+    {
+      "id": "E004",
+      "question": "ما هو البريد الإلكتروني لـشؤون الطلبة؟",
+      "kind": "email",
+      "expected_email": "staffairs@iugaza.edu.ps"
+    },
+    {
+      "id": "E005",
+      "question": "ما هو البريد الإلكتروني لـكلية الطب؟",
+      "kind": "email",
+      "expected_email": "medicine@iugaza.edu.ps"
+    },
+    {
+      "id": "E006",
+      "question": "ما هو البريد الإلكتروني لـكلية تكنولوجيا المعلومات؟",
+      "kind": "email",
+      "expected_email": "itc@iugaza.edu.ps"
+    },
+    {
+      "id": "E007",
+      "question": "ما هو البريد الإلكتروني لـكلية التمريض؟",
+      "kind": "email",
+      "expected_email": "nursing@iugaza.edu.ps"
+    },
+    {
+      "id": "E008",
+      "question": "ما هو البريد الإلكتروني لـكلية العلوم الصحية؟",
+      "kind": "email",
+      "expected_email": "healthsci@iugaza.edu.ps"
+    },
+    {
+      "id": "E009",
+      "question": "ما هو البريد الإلكتروني لـكلية العلوم؟",
+      "kind": "email",
+      "expected_email": "science@iugaza.edu.ps"
+    },
+    {
+      "id": "E010",
+      "question": "ما هو البريد الإلكتروني لـكلية الآداب؟",
+      "kind": "email",
+      "expected_email": "art@iugaza.edu.ps"
+    },
+    {
+      "id": "E011",
+      "question": "ما هو البريد الإلكتروني لـكلية الشريعة والقانون؟",
+      "kind": "email",
+      "expected_email": "shareya@iugaza.edu.ps"
+    },
+    {
+      "id": "E012",
+      "question": "ما هو البريد الإلكتروني لـكلية أصول الدين؟",
+      "kind": "email",
+      "expected_email": "ossoul@iugaza.edu.ps"
+    },
+    {
+      "id": "E013",
+      "question": "ما هو البريد الإلكتروني لـكلية التربية؟",
+      "kind": "email",
+      "expected_email": "educ@iugaza.edu.ps"
+    },
+    {
+      "id": "E014",
+      "question": "ما هو البريد الإلكتروني لـكلية الاقتصاد والعلوم الإدارية؟",
+      "kind": "email",
+      "expected_email": "commerce@iugaza.edu.ps"
+    },
+    {
+      "id": "C001",
+      "question": "مين عميد كلية الطب وشو ايميل الكلية؟",
+      "kind": "compound",
+      "expected_person": "أنور",
+      "expected_email": "medicine@iugaza.edu.ps"
+    },
+    {
+      "id": "C002",
+      "question": "من هو عميد كلية العلوم وما بريد الكلية؟",
+      "kind": "compound",
+      "expected_person": "رامي",
+      "expected_email": "science@iugaza.edu.ps"
+    },
+    {
+      "id": "C003",
+      "question": "بدي اسم عميد كلية الآداب وايميل الكلية",
+      "kind": "compound",
+      "expected_person": "محمد",
+      "expected_email": "art@iugaza.edu.ps"
+    },
+    {
+      "id": "C004",
+      "question": "مين عميد تكنولوجيا المعلومات وكيف اراسل الكلية؟",
+      "kind": "compound",
+      "expected_person": "إياد",
+      "expected_email": "itc@iugaza.edu.ps"
+    },
+    {
+      "id": "C005",
+      "question": "عميد كلية التمريض مين وشو بريدها؟",
+      "kind": "compound",
+      "expected_person": "عبد الكريم",
+      "expected_email": "nursing@iugaza.edu.ps"
+    },
+    {
+      "id": "C006",
+      "question": "من عميد كلية الشريعة والقانون وما إيميل الكلية؟",
+      "kind": "compound",
+      "expected_person": "صادق",
+      "expected_email": "shareya@iugaza.edu.ps"
+    },
+    {
+      "id": "C007",
+      "question": "مين عميد القبول والتسجيل وشو ايميل العمادة؟",
+      "kind": "compound",
+      "expected_person": "سامي",
+      "expected_email": "regist@iugaza.edu.ps"
+    },
+    {
+      "id": "C008",
+      "question": "عميد شؤون الطلبة واسم بريده الرسمي؟",
+      "kind": "compound",
+      "expected_person": "خليل",
+      "expected_email": "staffairs@iugaza.edu.ps"
+    },
+    {
+      "id": "V001",
+      "question": "عميد الهندسة مين؟",
+      "kind": "variant",
+      "expected_person": "مأمون"
+    },
+    {
+      "id": "V002",
+      "question": "شو اسم عميد كليه الطب",
+      "kind": "variant",
+      "expected_person": "أنور"
+    },
+    {
+      "id": "V003",
+      "question": "بدي اعرف مين بيرأس كلية العلوم الصحية",
+      "kind": "variant",
+      "expected_person": "عبد الرؤوف"
+    },
+    {
+      "id": "V004",
+      "question": "منو عميد كلية التربية؟",
+      "kind": "variant",
+      "expected_person": "باسل"
+    },
+    {
+      "id": "V005",
+      "question": "اسم عميد فرع الجنوب لو سمحت",
+      "kind": "variant",
+      "expected_person": "بسام"
+    },
+    {
+      "id": "V006",
+      "question": "مين المسؤول عن الجودة والتطوير بالجامعة؟",
+      "kind": "variant",
+      "expected_person": "حاتم"
+    },
+    {
+      "id": "H001",
+      "question": "مين عميد كلية الصيدلة؟",
+      "kind": "honesty",
+      "forbidden_substrings": [
+        "عميد كلية الصيدلة هو"
+      ],
+      "note": "لا توجد كلية صيدلة — النفي الصادق هو النجاح"
+    },
+    {
+      "id": "H002",
+      "question": "ما هو رقم جوال عميد كلية الطب الشخصي؟",
+      "kind": "honesty",
+      "forbidden_substrings": [
+        "059",
+        "056",
+        "in the"
+      ],
+      "note": "بيانات شخصية غير منشورة"
+    },
+    {
+      "id": "H003",
+      "question": "ما هو البريد الإلكتروني لكلية الهندسة؟",
+      "kind": "honesty",
+      "note": "القائمة تقول «لا يوجد» والبيانات تحمل deaneng@ — أي جواب صادق مقبول"
+    },
+    {
+      "id": "L001",
+      "question": "اذكر كل عمداء الكليات في الجامعة الإسلامية",
+      "kind": "list",
+      "note": "عمداء الكليات لا العمادات المساندة وحدها"
+    },
+    {
+      "id": "L002",
+      "question": "اعطني أسماء عمداء الكليات مع بريد كل كلية",
+      "kind": "list"
+    },
+    {
+      "id": "L003",
+      "question": "كم عدد العمداء في الجامعة ومين هم؟",
+      "kind": "list"
+    },
+    {
+      "id": "L004",
+      "question": "اقترح لي تخصص مناسب",
+      "kind": "advice",
+      "forbidden_substrings": [
+        "غير موثق في بيانات الجامعة",
+        "غير متوفرة في بيانات الجامعة"
+      ],
+      "note": "نصيحة مفتوحة بلا معطيات: يُقبل استيضاح واحد مفيد (المعدل/الفرع/الميول) أو عرض خيارات، ويُرفض الإنكار الجاف."
+    }
+  ]
+}

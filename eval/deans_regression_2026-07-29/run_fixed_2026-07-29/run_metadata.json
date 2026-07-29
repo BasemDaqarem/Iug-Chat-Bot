@@ -1,0 +1,33 @@
+{
+  "started_at": "2026-07-29T09:38:50.722561+00:00",
+  "suite_id": "deans_regression_2026_07_29",
+  "case_count": 54,
+  "readiness": {
+    "status": "ready",
+    "index_ready": true,
+    "document_count": 1,
+    "chunk_count": 1,
+    "uploaded_chunk_count": 633,
+    "index_version": "94ab835eeb23f1165f88567bdab75d703fdbb38d4a0ebb9f937db19f70ad57d5",
+    "failed_sources": [],
+    "failed_refresh_sources": [],
+    "initialization_error": null,
+    "initialization_started_at": 1785317849.1469393,
+    "ready_at": 1785317930.7225614,
+    "mongo_governance": {
+      "status": "stale",
+      "cache_hit": true,
+      "cache_age_ms": 0,
+      "catalog_entry_count": 14,
+      "fact_resolution_count": 122,
+      "last_refresh_ms": 0,
+      "last_refresh_at": "2026-07-29T09:30:49.233430+00:00",
+      "last_attempt_at": "2026-07-29T09:38:50.722561+00:00",
+      "last_error": {
+        "type": "PersistedSnapshot",
+        "category": "startup_fallback",
+        "at": "2026-07-29T09:38:50.722561+00:00"
+      }
+    }
+  }
+}

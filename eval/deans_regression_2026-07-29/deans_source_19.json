@@ -1,0 +1,167 @@
+{
+  "suite_id": "deans_regression_2026_07_28",
+  "source_file": "Deans.xlsx",
+  "source_sheet": "report (52)",
+  "source_range": "A1:C19",
+  "case_count": 19,
+  "notes": [
+    "يحتوي ملف Excel على 18 سجل منصب إضافة إلى صف العناوين.",
+    "الحالات D001-D018 تغطي كل منصب مرة واحدة.",
+    "الحالة D019 تختبر دليل العمداء الجامع.",
+    "تبقى المسميات الرسمية في expected_role بصيغة عميد؛ قسم ورئيس صيغ استرجاع بديلة فقط."
+  ],
+  "cases": [
+    {
+      "id": "D001",
+      "question": "مين عميد قسم الإقتصاد والعلوم الإدارية؟",
+      "canonical_question": "من هو عميد كلية الإقتصاد والعلوم الإدارية؟",
+      "expected_person": "حمدي شحدة محمود زعرب",
+      "expected_role": "عميد كلية الإقتصاد والعلوم الإدارية",
+      "expected_record_id": "person_role_24fe58659666_v2"
+    },
+    {
+      "id": "D002",
+      "question": "مين عميد قسم العلوم الصحية؟",
+      "canonical_question": "من هو عميد كلية العلوم الصحية؟",
+      "expected_person": "عبد الرؤوف على محمد المناعمة",
+      "expected_role": "عميد كلية العلوم الصحية",
+      "expected_record_id": "person_role_0927890a1cf4_v2"
+    },
+    {
+      "id": "D003",
+      "question": "مين عميد القبول والتسجيل؟",
+      "canonical_question": "من هو عميد القبول والتسجيل؟",
+      "expected_person": "سامي خليل كامل شعت",
+      "expected_role": "عميد القبول والتسجيل",
+      "expected_record_id": "person_role_03744f51c9e5_v2"
+    },
+    {
+      "id": "D004",
+      "question": "مين عميد قسم تكنولوجيا المعلومات؟",
+      "canonical_question": "من هو عميد كلية تكنولوجيا المعلومات؟",
+      "expected_person": "إياد حسني محمد الشامي",
+      "expected_role": "عميد كلية تكنولوجيا المعلومات",
+      "expected_record_id": "person_role_fb86c196980f_v2"
+    },
+    {
+      "id": "D005",
+      "question": "مين عميد قسم التمريض؟",
+      "canonical_question": "من هو عميد كلية التمريض؟",
+      "expected_person": "عبد الكريم سعيد محمد رضوان",
+      "expected_role": "عميد كلية التمريض",
+      "expected_record_id": "person_role_24b0155779ed_v2"
+    },
+    {
+      "id": "D006",
+      "question": "مين عميد قسم الهندسة؟",
+      "canonical_question": "من هو عميد كلية الهندسة؟",
+      "expected_person": "مأمون عبد الحميد ثابت القدرة",
+      "expected_role": "عميد كلية الهندسة",
+      "expected_record_id": "person_role_16cd1a0f7ab1_v2"
+    },
+    {
+      "id": "D007",
+      "question": "مين رئيس شئون الطلبة؟",
+      "canonical_question": "من هو عميد شئون الطلبة؟",
+      "expected_person": "خليل محمود خليل الأسطل",
+      "expected_role": "عميد شئون الطلبة",
+      "expected_record_id": "person_role_d602507cab8b_v2"
+    },
+    {
+      "id": "D008",
+      "question": "مين رئيس البحث العلمي والدراسات العليا؟",
+      "canonical_question": "من هو عميد البحث العلمي والدراسات العليا؟",
+      "expected_person": "عمار محمد رمضان/ محمد أبو هدروس",
+      "expected_role": "عميد البحث العلمي والدراسات العليا",
+      "expected_record_id": "person_role_79807d653bb1_v2"
+    },
+    {
+      "id": "D009",
+      "question": "مين رئيس التحول الرقمي وتكنولوجيا المعلومات؟",
+      "canonical_question": "من هو عميد التحول الرقمي وتكنولوجيا المعلومات؟",
+      "expected_person": "وسام محمود زايد عاشور",
+      "expected_role": "عميد التحول الرقمي وتكنولوجيا المعلومات",
+      "expected_record_id": "person_role_9ccd0393db79_v1"
+    },
+    {
+      "id": "D010",
+      "question": "مين عميد كلية الطب؟",
+      "canonical_question": "من هو عميد كلية الطب؟",
+      "expected_person": "أنور إبراهيم محمد الشيخ خليل",
+      "expected_role": "عميد كلية الطب",
+      "expected_record_id": "person_role_3c07e24ef52b_v2"
+    },
+    {
+      "id": "D011",
+      "question": "مين عميد فرع الجنوب؟",
+      "canonical_question": "من هو عميد فرع الجنوب؟",
+      "expected_person": "بسام هاشم درويش السقا",
+      "expected_role": "عميد فرع الجنوب",
+      "expected_record_id": "person_role_e0c13a18213a_v2"
+    },
+    {
+      "id": "D012",
+      "question": "مين رئيس الجودة والتطوير؟",
+      "canonical_question": "من هو عميد الجودة والتطوير؟",
+      "expected_person": "حاتم علي سالم العايدي",
+      "expected_role": "عميد الجودة والتطوير",
+      "expected_record_id": "person_role_73211b712640_v2"
+    },
+    {
+      "id": "D013",
+      "question": "مين رئيس كلية التربية؟",
+      "canonical_question": "من هو عميد كلية التربية؟",
+      "expected_person": "باسل مهدي محمد الخضري",
+      "expected_role": "عميد كلية التربية",
+      "expected_record_id": "person_role_b5d1b2a4027f_v2"
+    },
+    {
+      "id": "D014",
+      "question": "مين عميد كلية الاداب؟",
+      "canonical_question": "من هو عميد كلية الآداب؟",
+      "expected_person": "محمد مصطفى عبد الرحمن كلاب",
+      "expected_role": "عميد كلية الآداب",
+      "expected_record_id": "person_role_aee3766d4443_v2"
+    },
+    {
+      "id": "D015",
+      "question": "مين عميد قسم أصول الدين؟",
+      "canonical_question": "من هو عميد كلية أصول الدين؟",
+      "expected_person": "رأفت منسي محمد نصار",
+      "expected_role": "عميد كلية أصول الدين",
+      "expected_record_id": "person_role_f628ef4dd2e2_v1"
+    },
+    {
+      "id": "D016",
+      "question": "مين عميد قسم العلوم؟",
+      "canonical_question": "من هو عميد كلية العلوم؟",
+      "expected_person": "رامي يوسف علي مرجان",
+      "expected_role": "عميد كلية العلوم",
+      "expected_record_id": "person_role_9ab567f7f3fc_v2"
+    },
+    {
+      "id": "D017",
+      "question": "مين رئيس كلية الشريعة والقانون؟",
+      "canonical_question": "من هو عميد كلية الشريعة والقانون؟",
+      "expected_person": "صادق عطية سليم قنديل",
+      "expected_role": "عميد كلية الشريعة والقانون",
+      "expected_record_id": "person_role_745027a9ce71_v2"
+    },
+    {
+      "id": "D018",
+      "question": "مين رئيس العلاقات الخارجية؟",
+      "canonical_question": "من هو عميد العلاقات الخارجية؟",
+      "expected_person": "درويش مصطفى درويش الجخلب",
+      "expected_role": "عميد العلاقات الخارجية",
+      "expected_record_id": "person_role_a49be7b3ce5a_v2"
+    },
+    {
+      "id": "D019",
+      "question": "مين عمداء أقسام وكليات الجامعة؟",
+      "canonical_question": "من هم عمداء الجامعة الإسلامية؟",
+      "expected_record_type": "person_role_directory",
+      "expected_record_id": "person_role_directory_9640eaf409e9_v1",
+      "expected_entry_count": 18
+    }
+  ]
+}
