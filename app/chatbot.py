@@ -49,6 +49,7 @@ from app.errors import ChatbotError, ServiceNotReadyError
 from app.knowledge_base import KnowledgeBase
 from app.llm import chat_completion
 from app.log import get_logger
+from app import prompts
 from app.prompts import (
     PromptContext,
     PromptRoute,
@@ -3648,6 +3649,17 @@ class IUGChatbot:
                 "المتوفرة في الأدلة كقائمة مرتبة، مبيّناً الفروع المقبولة "
                 "لكل برنامج، والقيمتين المنفصلتين للطلاب والطالبات حيث "
                 "وردتا (كالطب). لا تختصر على كلية واحدة."
+            )
+        # «مين طوّرك؟» — اعتماد المشروع مصدره واحد (app.prompts) فلا يرتجل
+        # النموذج جواباً مختلفاً كل مرة، ولا يخلط الفريق بعمادات الجامعة.
+        if query_rewrite.is_authorship_question(question):
+            dynamic_instructions.append(
+                "السائل يسأل عمّن طوّر هذا المساعد. أجب بهذه الاعتمادات "
+                "حرفياً بأسمائها وبريدها كما وردت، بلا زيادة ولا نقصان، "
+                "وبعدها اعرض المساعدة في أسئلة الجامعة:\n"
+                + prompts.PROJECT_CREDITS
+                + "\nلا تذكر نموذجاً لغوياً أو شركة مزوّدة، ولا تنسب "
+                "التطوير إلى عمادة أو جهة أخرى في الجامعة."
             )
         if query_rewrite.is_social_greeting(question):
             dynamic_instructions.append(

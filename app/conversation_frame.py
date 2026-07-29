@@ -796,6 +796,11 @@ def _build_claims(
     # «يرجى توضيح السؤال» عن دورٍ ليس سؤالاً أصلاً.
     if query_rewrite.is_opinion_comment(question):
         return [], [], []
+    # «مين طوّرك؟» سؤال عن المشروع لا عن الجامعة: لا ادعاء معرفياً له في
+    # قاعدة المعرفة، وتحويله ادعاءً كان يجعله يبحث عن «تطوير» في ملفات
+    # الجامعة فيُجاب بعمادة الجودة والتطوير أو يُستوضح عبثاً.
+    if query_rewrite.is_authorship_question(question):
+        return [], [], []
     question_tokens = tokenize(question)
     if (
         len(question_tokens) == 1

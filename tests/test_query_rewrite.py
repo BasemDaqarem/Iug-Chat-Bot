@@ -652,3 +652,59 @@ def test_application_verbs_carry_admission_intent():
     """«اريد ان اقدم ع الجامعة معدلي 44» أُجيب حياً بسياسة الفصل من القسم."""
     assert qr.has_admission_intent("اريد ان اقدم ع الجامعة معدلي 44")
     assert qr.has_admission_intent("بدي اسجل بالجامعة جبت 62")
+
+
+def test_authorship_questions_are_detected_across_phrasings():
+    """«مين طوّرك؟» كان يُترك للنموذج فيرتجل جواباً مختلفاً كل مرة."""
+    for question in (
+        "مين طورك؟", "من الذي صنعك؟", "مين برمجك", "من صممك",
+        "مين المطور تبعك", "فريق التطوير مين؟", "who made you",
+        "مين طور البوت", "من أنشأك",
+    ):
+        assert qr.is_authorship_question(question), question
+
+
+def test_authorship_detection_does_not_capture_university_topics():
+    """«من طوّر الخطة الدراسية؟» و«عمادة الجودة والتطوير» أسئلة جامعية."""
+    for question in (
+        "مين عميد كلية الطب؟",
+        "من طور الخطة الدراسية؟",
+        "ما هي عمادة الجودة والتطوير؟",
+        "كم مفتاح الطب؟",
+    ):
+        assert not qr.is_authorship_question(question), question
+
+
+def test_project_credits_carry_every_team_member():
+    from app.prompts import PROJECT_CREDITS
+
+    for fragment in (
+        "باسم حمدي دقارم", "basemdaqarem1@gmail.com",
+        "نزار يوسف القرم", "nizaryousef01@gmail.com",
+        "عبد الله شحادة",
+        "محمود كريزم", "Dev.Mahmoud.A.Kraizim", "mahmoud.kraizim@gmail.com",
+        "فريق تقني في الجامعة الإسلامية",
+    ):
+        assert fragment in PROJECT_CREDITS, fragment
+
+
+def test_team_emails_are_trusted_evidence_for_the_contact_guard():
+    """بلا ذلك يعدّ حارس العناوين بريد الفريق ملفَّقاً فيُعدم الجواب الصحيح."""
+    from app.answer_check import unsupported_emails
+
+    assert unsupported_emails(
+        "طوّر المساعد فريق تقني: basemdaqarem1@gmail.com ، "
+        "nizaryousef01@gmail.com ، mahmoud.kraizim@gmail.com",
+        [],
+    ) == []
+
+
+def test_authorship_detection_covers_the_project_by_name():
+    """«من صنع هذا البوت؟» فلتت من قائمة الصيغ فأُجيبت «غير موثق» (ثبت حياً)."""
+    for question in (
+        "من الذي صنع هذا البوت؟",
+        "مين طور هذا المساعد",
+        "مين عمل الشات بوت؟",
+        "من بنى هذا النظام",
+    ):
+        assert qr.is_authorship_question(question), question

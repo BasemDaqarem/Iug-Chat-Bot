@@ -13,6 +13,37 @@ from enum import Enum
 from typing import Iterable
 
 
+# ── اعتماد المشروع ────────────────────────────────────────────────────────
+# مصدر الحقيقة الوحيد لسؤال «من طوّرك؟». يُحقن نصاً في تعليمات التوليد،
+# ويُعدّ في الوقت نفسه دليلاً موثوقاً لحرّاس التحقق كي لا تُرفض عناوين
+# الفريق بوصفها بريداً ملفَّقاً (فهي ليست في قاعدة معرفة الجامعة).
+# أي تعديل على أسماء الفريق يحدث هنا وحده.
+PROJECT_TEAM = (
+    {"name": "المهندس باسم حمدي دقارم", "email": "basemdaqarem1@gmail.com"},
+    {"name": "المهندس نزار يوسف القرم", "email": "nizaryousef01@gmail.com"},
+    {"name": "المهندس عبد الله شحادة", "email": None},
+    {
+        "name": "المهندس محمود كريزم",
+        "email": "mahmoud.kraizim@gmail.com",
+        "signature": "Dev.Mahmoud.A.Kraizim",
+    },
+)
+
+PROJECT_CREDITS = "\n".join([
+    "طوّر هذا المساعد فريق تقني في الجامعة الإسلامية بغزة:",
+    *[
+        "- " + member["name"]
+        + (f" — {member['signature']}" if member.get("signature") else "")
+        + (f" — {member['email']}" if member.get("email") else "")
+        for member in PROJECT_TEAM
+    ],
+])
+
+CREDITS_CONTACT_EVIDENCE = " ".join(
+    member["email"] for member in PROJECT_TEAM if member.get("email")
+)
+
+
 class PromptRoute(str, Enum):
     GENERAL = "general"
     UPLOADED_FILES = "uploaded_files"

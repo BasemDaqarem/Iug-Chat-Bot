@@ -15,7 +15,7 @@
 import re
 from typing import Iterable, List
 
-from app import query_rewrite
+from app import prompts, query_rewrite
 from app.text_norm import normalize_arabic, tokenize
 
 _PERCENT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*[%٪]")
@@ -83,7 +83,10 @@ _DIGIT_TRANSLATION = str.maketrans(
     "01234567890123456789",
 )
 _TRUSTED_CONTACT_EVIDENCE = (
-    "https://www.iugaza.edu.ps/ هاتف +970-8-2644400 regist@iugaza.edu.ps"
+    "https://www.iugaza.edu.ps/ هاتف +970-8-2644400 regist@iugaza.edu.ps "
+    # بريد فريق التطوير ليس في قاعدة معرفة الجامعة، فبدونه هنا يعدّه حارس
+    # العناوين بريداً ملفَّقاً ويُعدم جواب «من طوّرك؟» الصحيح.
+    + prompts.CREDITS_CONTACT_EVIDENCE
 )
 _DELETE_REQUEST_MARKS = (
     "احذف", "امسح", "حذف", "مسح", "انسى", "انس ", "لا تخزن",
