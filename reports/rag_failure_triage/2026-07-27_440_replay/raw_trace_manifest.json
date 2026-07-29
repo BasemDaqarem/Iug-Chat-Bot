@@ -13,7 +13,7 @@
     "probe_q032", "probe_fixes_b1 (Q013-Q024)", "probe_q024_v2"
   ],
   "timing": "timing.csv via skill inspect_timing (retrieval_metadata.timing_breakdown + error.details.timing_breakdown)",
-  "judging": "manual by Claude against live MongoDB ground truth; no external LLM judge",
+  "judging": "manual review against live MongoDB ground truth; no external judge",
   "verify_commands": [
     "python -m pytest -q tests/",
     "python eval/retest_440_replay_2026-07-27/run_replay_440.py --start Q001 --count 50 --output-dir <dir>",

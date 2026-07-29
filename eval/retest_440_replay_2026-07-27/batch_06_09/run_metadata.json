@@ -1,6 +1,6 @@
 {
   "started_at": "2026-07-27T11:34:57.979876+00:00",
-  "source": "C:\\Users\\Mahmoud\\Claude\\Iug-Chat-Bot\\eval\\retest_440_adaptive_rag_v2_2026-07-21\\after_results.jsonl",
+  "source": "PROJECT_ROOT\\eval\\retest_440_adaptive_rag_v2_2026-07-21\\after_results.jsonl",
   "start": "Q251",
   "count": 190,
   "readiness": {

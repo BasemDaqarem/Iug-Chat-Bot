@@ -1,15 +1,18 @@
-# التغييرات المنفذة
+# Implemented Changes
 
-جميع التغييرات التالية منفذة ومغطاة باختبارات:
+All changes below have been implemented and are covered by tests:
 
-- فصل نوع المؤسسة عن أهلية القبول.
-- تحسين إحالات الحوار ونطاق القوائم السابقة.
-- تثبيت مرحلة التسجيل في كل استعلام claim.
-- ترشيح الأدلة حسب مرحلة دورة حياة الطالب.
-- عدم إدخال الدفع اللاحق في خطوات تقديم الطلب إلا عند طلبه.
-- منع الموارد الدقيقة غير المطلوبة والروابط المشوهة.
-- التحقق من رسائل النجاح وحالات الواجهة وحقول النماذج المستنتجة.
-- seed ثابت وحد إصلاح واحد للتوليد.
-- trace تشخيصي في الإجابات المرفوضة.
+- Separated institution type from admission eligibility.
+- Improved conversational references and prior-list scope handling.
+- Anchored the registration stage in every claim query.
+- Filtered evidence by the student's lifecycle stage.
+- Excluded post-admission payment from application steps unless explicitly
+  requested.
+- Prevented unrequested exact resources and malformed links from reaching
+  generation.
+- Validated inferred success messages, interface states, and form fields.
+- Added a fixed seed and limited generation to one repair attempt.
+- Included diagnostic traces in rejected responses.
 
-لا توجد إجابة نهائية مكتوبة في الكود؛ كل جواب للمستخدم ما زال يصوغه LLM من الأدلة المعتمدة.
+No final response is hard-coded. The LLM still generates every user-facing
+answer from approved evidence.

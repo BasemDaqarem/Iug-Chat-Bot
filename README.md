@@ -44,10 +44,9 @@ python server.py          # → http://127.0.0.1:8000/app (UI) and /docs (API do
 - Admin panel: `http://127.0.0.1:8000/app/admin.html` (requires an admin account)
 - Employee portal: logging in with an employee ID routes to the employee UI
 
-### Tests & evaluation
+### Evaluation
 
 ```bash
-PYTHONIOENCODING=utf-8 python -m pytest tests/ -q     # 316 tests
 PYTHONIOENCODING=utf-8 python eval/run_eval.py        # live golden eval (needs .env)
 ```
 
@@ -165,7 +164,6 @@ app/
 frontend/                ← lightweight RTL HTML/CSS/JS UIs:
                            index (login/register) · chat · admin · employee
 eval/run_eval.py         ← golden eval (run it after any prompt change)
-tests/                   ← 316 tests (security, roles, memory, retrieval, API…)
 docs/                    ← improvement and test reports
 ```
 
@@ -189,4 +187,6 @@ A semantic planner is conditional on ambiguity/compound requests, and a semantic
 
 No trusted-fact, admission, privacy, or final-answer-cache shortcut returns the user-facing answer directly. Deterministic services and retrieval prepare authorized evidence only; every user question reaches the LLM for final wording. Embedding caching remains enabled, while final-answer caching defaults to off (`LLM_ALWAYS_ANSWER=true`, `ANSWER_CACHE_ENABLED=false`).
 
-Run `python -m pytest -q` to verify the complete regression suite before deployment.
+The deployment-focused repository snapshot excludes automated test sources.
+Run the maintained regression suite in the development or CI environment
+before deploying a new application change.

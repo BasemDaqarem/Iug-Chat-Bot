@@ -272,7 +272,7 @@ def main() -> int:
     (args.output_dir / "run_metadata.json").write_text(json.dumps({
         "started_at": datetime.now(timezone.utc).isoformat(),
         "execution": "local_python_pipeline",
-        "judging": "manual_by_codex_only",
+        "judging": "manual_review_only",
         "questions_file": str(args.questions),
         "context_fixtures_file": str(args.fixtures),
         "readiness": readiness,

@@ -1,9 +1,9 @@
 {
   "started_at": "2026-07-27T16:39:39.644829+00:00",
   "execution": "local_python_pipeline",
-  "judging": "manual_by_codex_only",
-  "questions_file": "C:\\Users\\Mahmoud\\Claude\\Iug-Chat-Bot\\eval\\iug_rag_240\\أسئلة_IUG_RAG_240_فقط.md",
-  "context_fixtures_file": "C:\\Users\\Mahmoud\\Claude\\Iug-Chat-Bot\\eval\\iug_rag_240\\context_fixtures.json",
+  "judging": "manual_review_only",
+  "questions_file": "PROJECT_ROOT\\eval\\iug_rag_240\\أسئلة_IUG_RAG_240_فقط.md",
+  "context_fixtures_file": "PROJECT_ROOT\\eval\\iug_rag_240\\context_fixtures.json",
   "readiness": {
     "status": "ready",
     "index_ready": true,

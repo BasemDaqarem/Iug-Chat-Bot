@@ -1,55 +1,83 @@
-# ملخص فرز بنش الـ440 — 2026-07-27
+# 440-Question Benchmark Triage Summary — 2026-07-27
 
-**المنهجية:** إعادة تشغيل كاملة للبنشمارك المسجل (2026-07-21) عبر المسار
-الإنتاجي المحلي: 440 سؤالاً في 154 سيناريو بتواريخ محادثاتها المحفوظة حرفياً،
-على 4 دفعات مع فرز triage وإصلاح جذري بين الدفعات. التحكيم يدوي مقابل
-مونغو الحية بلا أي LLM خارجي، والتوقيت من `timing_breakdown` في الموضعين
-المطلوبين (بما فيه أخطاء الرفض).
+**Methodology:** A complete replay of the recorded benchmark from 2026-07-21
+through the local production pipeline: 440 questions across 154 scenarios,
+using the exact preserved conversation dates. The replay ran in four batches,
+with triage and root-cause fixes between batches. Results were reviewed
+manually against the live MongoDB data without an external LLM. Timing was
+measured from `timing_breakdown` at both required points, including rejected
+responses.
 
-## الأرقام النهائية
+## Final Results
 
-| | القيمة |
+| Metric | Result |
 |---|---|
-| المنفذ | **440/440** |
-| أجوبة مسلَّمة | **424 (96.4%)** |
-| رفض مسبَّب | 16 (3.6%) — ولا واحد بالرسالة العامة القديمة |
-| اختبارات الوحدة | **623 ناجحاً** (+8 انحدارات جديدة لإصلاحات الليلة) |
-| P50 زمن السؤال | ~6-7 ثوانٍ (كان ~32 ثانية قبل يومين) |
+| Executed | **440/440** |
+| Responses delivered | **424 (96.4%)** |
+| Explained rejections | 16 (3.6%); none used the previous generic rejection message |
+| Unit tests | **623 passed** (+8 new regression tests for the fixes completed during this run) |
+| Question latency P50 | ~6–7 seconds (down from ~32 seconds two days earlier) |
 
-توزيع الرفضات الـ16: قوائم مبتورة التغطية 3 · تعارض قيم مشروع (رسوم الهندسة
-متعددة البرامج — الرسالة المسبّبة أدت دورها) 2 · بيانات غير موجودة/مسودات 4 ·
-جودة توليد 20b مع حراس صائبين 4 · فولس-بوزتيف حراس أُصلحت بعد دفعتها
-وتحقق شفاؤها بالإعادة 2 · شبكة 1.
+Distribution of the 16 rejections: 3 incomplete list-coverage cases; 2
+conflicting project values (fees differed across engineering programs, where
+the explained rejection behaved as intended); 4 missing or draft-data cases;
+4 cases where the 20B model produced poor output and the guards correctly
+rejected it; 2 guard false positives that were fixed and verified by replay;
+and 1 network failure.
 
-## الجذور المصلحة في هذه الجلسة (9) — كلها عامة وبإصلاح أول طبقة خاطئة
+## Root Causes Fixed in This Run
 
-1. **كتالوج القبول يسقط المفاتيح النصية الموسومة** (`admissions.py`): «92%
-   للطلاب و93% للطالبات» تصير حقيقتين جندريتين؛ القيمة التحذيرية غير
-   الموسومة لا تُلتقط. أعاد كلية الطب للقوائم التجميعية وأسئلة الأهلية.
-2. **العلامة المنفية تبتلع التصنيف** (`conversation_frame`): تقنيع
-   «مش/ليس + كلمتين» — «عدد الكليات مش البرامج» → 11 كلية صحيحة.
-3. **علامات البرامج جمع فقط**: المفرد «برنامج/تخصص» + مدة الدراسة —
-   «شو اسم برنامج الطب؟» تحولت من استيضاح مخترع إلى «الطب البشري، 6 سنوات».
-4. **بنود التعليمات تصير ادعاءات**: «لا تخمّن» تُتخطى من البناء.
-5. **«طب» يسقط من فلتر طول الكيانات**: استثناء الحرفين + موقفات النفي
-   العامي (مفش/بينهم/راجع/جوابك) — «مفش طب بينهم؟» ما عادت تنكر الطب.
-6. **«طب» الكلامية الافتتاحية** (=طيّب) تُقص قبل أداة استفهام/شرط كي لا
-   تسحب سجلات الطب لأسئلة لا تخصها — دون مساس «الطب البشري».
-7. **سؤال الوجود العامي «في X كمان؟»**: «كمان/أيضاً» أداة استفهام، مع
-   استثناء ضيق لا يمس حماية «ما لون البطاقة».
-8. **حارس الواجهة المخترعة يرفض عبارات أكاديمية**: الرفض الآن يشترط مفردة
-   واجهة فعلية أو حالة سير عمل — أنهى 3 إعدامات (تحقق منها بالإعادة).
-9. **أوصاف حال السائل ككيانات إلزامية**: موقفات طالب/جديد/وافد/معدلي —
-   «رسوم طلب التحاق طالب جديد» من إحالة فارغة إلى «0 دينار (معفى 100%)».
+All nine fixes are general and target the earliest incorrect layer:
 
-## الموثق للجلسات القادمة (`proposed_changes.md`)
+1. **The admissions catalog dropped labeled textual keys**
+   (`admissions.py`): “92% for male students and 93% for female students” now
+   becomes two gender-specific facts, while an unlabeled warning value remains
+   excluded. This restored the Faculty of Medicine in aggregate lists and
+   eligibility questions.
+2. **Negation markers consumed classification terms**
+   (`conversation_frame`): masking “not/isn't + two words” now handles
+   “number of faculties, not programs” and returns the correct 11 faculties.
+3. **Program markers only covered plurals:** singular forms such as “program”
+   and “major,” together with study duration, are now recognized. “What is the
+   name of the medicine program?” changed from an invented clarification to
+   “Human Medicine, six years.”
+4. **Instruction clauses became claims:** directives such as “do not guess”
+   are now excluded during claim construction.
+5. **The Arabic word for medicine (`طب`) was removed by the entity-length
+   filter:** a two-character exception and colloquial-negation stop words
+   (`مفش`, `بينهم`, `راجع`, `جوابك`) prevent “Isn't medicine among them?” from
+   incorrectly denying that medicine exists.
+6. **Sentence-initial colloquial `طب` (“okay/well”)** is stripped before a
+   question or conditional marker so it does not retrieve medical records for
+   unrelated questions, without affecting the phrase “Human Medicine.”
+7. **Colloquial existence questions such as “Is there X as well?”:** “also”
+   is treated as a question marker through a narrow exception that preserves
+   the protection for questions such as “What color is the card?”
+8. **The invented-interface guard rejected academic phrases:** rejection now
+   requires an actual interface term or workflow state. This eliminated three
+   incorrect rejections, all verified by replay.
+9. **Descriptions of the questioner became mandatory entities:** stop words
+   for “student,” “new,” “incoming,” and “my GPA” changed “new-student
+   application fee” from an empty referral to “0 dinars (100% waived).”
 
-بوابة الاستيضاح تسبق الاسترجاع (~12 حالة — الأولوية الأولى وأعلاها خطراً) ·
-ميزانية التغطية للإصلاح التصحيحي في القوائم · حسم «المعادلة» بسياق الشهادة ·
-مقايضة provider_sort.
+## Items Documented for Future Work
 
-## قائمة البيانات لباسم (`data_coverage` — ليست عيوب كود)
+See `proposed_changes.md` for:
 
-102/105 سجل جهات اتصال بحالة draft (يحجب البريد والأسماء) · تعريف الدبلوم
-العالي · رابط دليل برامج البكالوريوس · مواعيد الشهادات الخارجية · توقيت
-طلب المنح · نموذج PDF للالتحاق (التقديم أونلاين فقط).
+- Moving the clarification gate after retrieval (~12 cases; highest-priority
+  and highest-risk item).
+- Increasing the corrective-generation coverage budget for list questions.
+- Resolving the meaning of “equivalency” using certificate context.
+- Evaluating the `provider_sort` tradeoff.
+
+## Data Follow-Up
+
+These `data_coverage` items are not code defects:
+
+- 102 of 105 contact records remain in draft status, hiding names and email
+  addresses.
+- A definition for postgraduate diploma programs.
+- A link to the undergraduate program guide.
+- Deadlines for external certificates.
+- Scholarship application timing.
+- The admission PDF form; applications are currently online only.

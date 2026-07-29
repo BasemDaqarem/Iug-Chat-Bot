@@ -1,38 +1,64 @@
-# تحليل وإصلاح أول خمس حالات
+# Analysis and Remediation of the First Five Cases
 
-التاريخ: 2026-07-26
+Date: 2026-07-26
 
-## النتيجة
+## Outcome
 
-- خط الأساس: 4/5 أخطاء فعلية أو حالات رفض، مع إجابة خاطئة في T001.
-- بعد الإصلاح: جولتان متتاليتان ناجحتان، 5/5 في `run_fixed_v4` و5/5 في `run_fixed_v5`.
-- أعيدت T003 منفردة بعد تشديد منع حقول النماذج المستنتجة ونجحت.
-- أعيدت T002 منفردة بعد فصل `list_scope` عن حقائق كتالوج البرامج؛ أصبحت `grounded` دون أي استرجاع.
-- اختبارات الانحدار المرتبطة: 255 passed.
+- Baseline: 4 of 5 cases contained actual errors or rejections, including an
+  incorrect answer in T001.
+- After remediation: two consecutive successful runs, with 5/5 passing in
+  both `run_fixed_v4` and `run_fixed_v5`.
+- T003 was replayed independently after inferred form-field checks were
+  tightened and passed.
+- T002 was replayed independently after `list_scope` was separated from
+  program-catalog facts. It became `grounded` without retrieval.
+- Related regression tests: 255 passed.
 
-## الأسباب المبكرة
+## Earliest Root Causes
 
-1. T001 صُنّفت كلمة «أهلية» كأهلية قبول، فبحث النظام في شروط القبول بدل نوع المؤسسة.
-2. T002 لم تُفهم «ذكرتهم» كإحالة للدور السابق، ولم يُحفظ أن الطلب السابق طلب مثالين فقط.
-3. T003–T005 كانت استعلامات الادعاء تفقد مرساة «طلب التحاق طالب جديد»، فتدخل أدلة التسجيل الفصلي والدراسة الخاصة والدفع اللاحق.
-4. رابط ناقص بصيغة `https:/...` كان يصل إلى التوليد، فيصححه النموذج من ذاكرته إلى رابط غير مسند.
-5. فاحص الإجابة كان يخلط بين اسم واجهة مختلق وبين ادعاء حفظ/إرسال الطلب، فيستبدل الخطوات كلها بجواب عام.
-6. ثبات الصياغة كان ضعيفًا لأن الطلب لا يرسل seed افتراضيًا، مع بقاء ضوضاء الأدلة سببًا أكبر لتقلب صحة المعنى.
+1. T001 classified the Arabic term for “eligibility” as admission eligibility,
+   causing the system to search admission requirements instead of institution
+   type.
+2. T002 did not interpret “the ones you mentioned” as a reference to the
+   previous turn and did not preserve that the earlier request asked for only
+   two examples.
+3. T003–T005 claim queries lost the “new-student admission application”
+   anchor, allowing evidence about semester registration, special study,
+   Moodle, and post-admission payment into the context.
+4. A malformed `https:/...` link reached generation, where the model corrected
+   it from memory into an unsupported URL.
+5. The answer validator conflated an invented interface name with a claim that
+   an application had been saved or submitted, replacing all supported steps
+   with a generic response.
+6. Wording stability was weak because requests had no default seed, although
+   noisy evidence remained the larger cause of semantic inconsistency.
 
-## الإصلاحات العامة
+## General Fixes
 
-- حقل مستقل `institution_type` بعقد دليل لا يقبل أدلة قبول عامة.
-- إحالة «ذكرتهم» وحالة متابعة قائمة الأمثلة اعتمادًا على دور المستخدم السابق فقط.
-- عقد `list_scope` مستقل حتى لا تظهر متابعة نطاق الأمثلة كـ`insufficient_evidence`.
-- إضافة مرساة مرحلة طلب الالتحاق إلى كل claim إجرائي.
-- ترشيح التسجيل الفصلي، Moodle، الدراسة الخاصة، والتجسير من مسار الطالب الجديد.
-- استبعاد مستحقات ما بعد القبول من سؤال «كيف أسجل؟» ما لم يطلب المستخدم الدفع أيضًا.
-- حجب الروابط والبريد والهاتف عن سياق التوليد إذا لم يطلبها المستخدم، ورفض الرابط ناقص الشرطة المائلة.
-- إصلاح مستقل لأسماء الواجهات مع الحفاظ على الخطوات المسندة.
-- رفض رسائل التأكيد وحالات الطلب وحقول النموذج المعتادة إذا لم ترد في الدليل.
-- `LLM_SEED=42` افتراضيًا، مع حد توليد: إجابة أولى + إصلاح واحد.
-- إرفاق trace وتوقيت الاسترجاع/التوليد حتى في حالات الرفض.
+- Added an independent `institution_type` field with an evidence contract that
+  does not accept general admission evidence.
+- Improved references such as “the ones you mentioned” and preserved
+  follow-up scope for example lists using only the previous user turn.
+- Added a separate `list_scope` contract so an example-scope follow-up is not
+  marked `insufficient_evidence`.
+- Added the admission-application stage anchor to every procedural claim.
+- Filtered semester registration, Moodle, special-study, and bridging evidence
+  from the new-student application path.
+- Excluded post-admission fees from “How do I apply?” unless the user also
+  asks about payment.
+- Hid exact links, email addresses, and phone numbers from generation context
+  unless requested, and rejected malformed single-slash URLs.
+- Added a dedicated interface-name correction while preserving supported
+  procedural steps.
+- Rejected confirmation messages, application states, and common inferred form
+  fields when they are absent from the evidence.
+- Set `LLM_SEED=42` by default and limited generation to an initial answer plus
+  one repair attempt.
+- Attached retrieval and generation traces and timing data even to rejected
+  responses.
 
-## ملاحظة الثبات
+## Stability Note
 
-لا يُشترط تطابق النص حرفيًا بين الجولات؛ المطلوب ثبات المعنى الصحيح. الجولتان الأخيرتان حافظتا على القرار الصحيح لكل الحالات الخمس، مع اختلافات صياغية فقط.
+The wording does not need to match exactly between runs; semantic correctness
+must remain stable. The final two runs preserved the correct decision for all
+five cases, with wording differences only.

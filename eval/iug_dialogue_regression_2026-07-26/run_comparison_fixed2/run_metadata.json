@@ -1,7 +1,7 @@
 {
   "started_at": "2026-07-28T10:27:11.382955+00:00",
-  "questions_file": "C:\\Users\\Mahmoud\\Claude\\Iug-Chat-Bot\\eval\\iug_dialogue_regression_2026-07-26\\أسئلة_اختبار_السياق_والتسجيل_فقط.md",
-  "context_fixtures_file": "C:\\Users\\Mahmoud\\Claude\\Iug-Chat-Bot\\eval\\iug_dialogue_regression_2026-07-26\\context_fixtures.json",
+  "questions_file": "PROJECT_ROOT\\eval\\iug_dialogue_regression_2026-07-26\\أسئلة_اختبار_السياق_والتسجيل_فقط.md",
+  "context_fixtures_file": "PROJECT_ROOT\\eval\\iug_dialogue_regression_2026-07-26\\context_fixtures.json",
   "case_count": 89,
   "readiness": {
     "status": "ready",

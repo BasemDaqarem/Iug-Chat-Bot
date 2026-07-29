@@ -4,7 +4,7 @@
 
 - Timestamp: `2026-07-27T07:59:22Z`
 - Repository revision: `d0ab1c526d1a55eebb722f79c29ada3cfb5ec337`
-- Branch: `codex/rag-failure-triage`
+- Branch: `rag-failure-triage`
 - Corpus/index version: `c11d037c6c0fa12053b415cbe705b0fb8db2102257b9e2eb7b5b642f97fd82a3`
 - Model: `openai/gpt-oss-20b`
 - Pipeline: `bounded-agentic-rag-v4`

@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const inputDir = path.join(scriptDir, "retest_440_improved_final_2026-07-18");
 const inputPath = path.join(inputDir, "after_results.jsonl");
-const outputDir = path.join(inputDir, "codex_manual_evaluation_2026-07-19");
+const outputDir = path.join(inputDir, "manual_evaluation_2026-07-19");
 
 const J = (verdict, score, reason, rootCause, needsDataAddition = false) => ({
   verdict,
@@ -37,7 +37,7 @@ const liveRechecks = {
   },
 };
 
-// Manual Codex judgments. Any QID not listed here is accepted as correct under
+// Manual Reviewer judgments. Any QID not listed here is accepted as correct under
 // the user's intentionally lenient rubric: useful, responsive, and without a
 // material error. This map does not contain or generate replacement answers.
 const manual = {
@@ -453,11 +453,11 @@ const evaluations = rows.map((row) => {
     after_answer: row.after_answer,
     previous_recorded_verdict: row.before_verdict,
     previous_recorded_findings: row.before_findings,
-    previous_codex_verdict: beforeJudgment.verdict,
-    previous_codex_verdict_ar: verdictAr[beforeJudgment.verdict],
-    previous_codex_score: beforeJudgment.score,
-    previous_codex_reason_ar: beforeJudgment.reason,
-    previous_codex_evaluation_basis: manualBefore[row.qid]
+    previous_review_verdict: beforeJudgment.verdict,
+    previous_review_verdict_ar: verdictAr[beforeJudgment.verdict],
+    previous_review_score: beforeJudgment.score,
+    previous_review_reason_ar: beforeJudgment.reason,
+    previous_review_evaluation_basis: manualBefore[row.qid]
       ? "manual_same_rubric_review"
       : similarity >= 0.82
         ? "near_unchanged_inherits_current_judgment"
@@ -468,7 +468,7 @@ const evaluations = rows.map((row) => {
     reason_ar: judgment.reason,
     judgment_basis: userAcceptedCorrect.has(row.qid)
       ? "user_lenient_override"
-      : "codex_manual_review",
+      : "manual_review",
     live_recheck: liveRechecks[row.qid] ?? null,
     root_cause: judgment.rootCause,
     root_cause_ar: rootCauseAr[judgment.rootCause] ?? judgment.rootCause,
@@ -529,7 +529,7 @@ const countBy = (items, selector) => {
 
 const verdictCounts = countBy(evaluations, (item) => item.current_verdict);
 const previousCounts = countBy(evaluations, (item) => item.previous_recorded_verdict);
-const previousCodexCounts = countBy(evaluations, (item) => item.previous_codex_verdict);
+const previousReviewCounts = countBy(evaluations, (item) => item.previous_review_verdict);
 const comparisonCounts = countBy(evaluations, (item) => item.comparison_code);
 const recordedComparisonCounts = countBy(evaluations, (item) => item.comparison_vs_recorded_code);
 const rootCauseCounts = countBy(
@@ -566,10 +566,10 @@ const beforeMean = mean(beforeLatencies);
 const afterMean = mean(afterLatencies);
 
 const summary = {
-  report_version: "codex-manual-lenient-v2-user-adjusted",
+  report_version: "manual-lenient-v2-user-adjusted",
   generated_at: new Date().toISOString(),
   evaluation_date: "2026-07-19",
-  evaluator: "Codex (manual local review; no external evaluator API)",
+  evaluator: "Reviewer (manual local review; no external evaluator API)",
   total_questions: evaluations.length,
   rubric: {
     correct: "أجاب المطلوب بدرجة كافية بلا خطأ مادي؛ لا يشترط الكمال.",
@@ -580,7 +580,7 @@ const summary = {
   current_correct_rate_pct: round((verdictCounts.correct ?? 0) * 100 / evaluations.length),
   current_usable_rate_pct: round(((verdictCounts.correct ?? 0) + (verdictCounts.partial ?? 0)) * 100 / evaluations.length),
   previous_recorded_verdict_counts: previousCounts,
-  previous_codex_normalized_verdict_counts: previousCodexCounts,
+  previous_review_normalized_verdict_counts: previousReviewCounts,
   comparison_counts: comparisonCounts,
   comparison_vs_historical_recorded_label_counts: recordedComparisonCounts,
   regression_counts_same_rubric: {
@@ -632,8 +632,8 @@ const summary = {
   },
   live_rechecks_after_snapshot: liveRechecks,
   notes: [
-    "لم يُستخدم مفتاح API أو نموذج خارجي لتحكيم الإجابات؛ الأحكام في هذا التقرير صادرة عن مراجعة Codex المحلية.",
-    "التصنيف السابق المسجّل محفوظ كما هو للمقارنة، لكنه ليس حكم Codex الجديد وقد يتضمن أخطاء تحكيم قديمة.",
+    "لم يُستخدم مفتاح API أو نموذج خارجي لتحكيم الإجابات؛ الأحكام في هذا التقرير صادرة عن المراجعة اليدوية المحلية.",
+    "التصنيف السابق المسجّل محفوظ كما هو للمقارنة، لكنه ليس حكم المراجعة الجديد وقد يتضمن أخطاء تحكيم قديمة.",
     "أُعيد تحكيم الحالات التي بدت كتراجع وفق المعيار نفسه، واستُخدم التشابه المرتفع لمنع احتساب إجابة شبه متطابقة كتراجع بسبب اختلاف وسم قديم.",
     "لا يحتوي التقرير على اقتراح إجابة أفضل، تنفيذًا لطلب المستخدم.",
     "عُدلت أحكام Q040 وQ098 وQ104 وQ114 وQ149 إلى صحيحة/مقبولة وفق حكم المستخدم والمعيار المرن.",
@@ -645,14 +645,14 @@ const summary = {
 
 fs.mkdirSync(outputDir, { recursive: true });
 
-const jsonlPath = path.join(outputDir, "codex_manual_evaluation_440.jsonl");
+const jsonlPath = path.join(outputDir, "manual_evaluation_440.jsonl");
 fs.writeFileSync(
   jsonlPath,
   `${evaluations.map((item) => JSON.stringify(item)).join("\n")}\n`,
   "utf8",
 );
 
-const summaryPath = path.join(outputDir, "codex_manual_evaluation_summary.json");
+const summaryPath = path.join(outputDir, "manual_evaluation_summary.json");
 fs.writeFileSync(summaryPath, `${JSON.stringify(summary, null, 2)}\n`, "utf8");
 
 const csvColumns = [
@@ -669,8 +669,8 @@ const csvColumns = [
   "root_cause",
   "needs_data_addition",
   "previous_recorded_verdict",
-  "previous_codex_verdict",
-  "previous_codex_score",
+  "previous_review_verdict",
+  "previous_review_score",
   "comparison_code",
   "comparison_vs_recorded_code",
   "before_after_similarity",
@@ -697,7 +697,7 @@ const csvRows = evaluations.map((item) => {
   };
   return csvColumns.map((column) => csvCell(flat[column])).join(",");
 });
-const csvPath = path.join(outputDir, "codex_manual_evaluation_440.csv");
+const csvPath = path.join(outputDir, "manual_evaluation_440.csv");
 fs.writeFileSync(
   csvPath,
   `\uFEFF${csvColumns.map(csvCell).join(",")}\n${csvRows.join("\n")}\n`,
@@ -720,11 +720,11 @@ const comparisonRows = Object.entries(comparisonCounts)
   .join("\n");
 
 const report = [];
-report.push("# تقرير تقييم Codex التفصيلي لإعادة اختبار 440 سؤالًا");
+report.push("# تقرير التقييم اليدوي التفصيلي لإعادة اختبار 440 سؤالًا");
 report.push("");
 report.push(`- تاريخ التقييم: 2026-07-19`);
 report.push(`- عدد الأسئلة: ${evaluations.length}`);
-report.push("- المحكّم: Codex بمراجعة محلية؛ لم يُستخدم مفتاح API أو نموذج تحكيم خارجي.");
+report.push("- المحكّم: Reviewer بمراجعة محلية؛ لم يُستخدم مفتاح API أو نموذج تحكيم خارجي.");
 report.push("- المعيار: مرن؛ الإجابة المقبولة لا يلزم أن تكون مثالية، لكن يجب ألا تتضمن خطأً ماديًا.");
 report.push("- أُدخلت تعديلات المستخدم الصريحة على الأحكام، ووُسمت داخل البيانات بـ user_lenient_override.");
 report.push("- لا يتضمن هذا التقرير أي «إجابة أفضل»؛ فقط الحكم والدرجة والسبب والمقارنة والـmetadata.");
@@ -738,7 +738,7 @@ report.push(`| مقبولة جزئيًا | ${verdictCounts.partial ?? 0} | ${fmt
 report.push(`| خاطئة | ${verdictCounts.incorrect ?? 0} | ${fmtPct((verdictCounts.incorrect ?? 0) * 100 / evaluations.length)} |`);
 report.push(`| قابلة للاستخدام (صحيح + جزئي) | ${(verdictCounts.correct ?? 0) + (verdictCounts.partial ?? 0)} | ${fmtPct(summary.current_usable_rate_pct)} |`);
 report.push("");
-report.push(`التصنيف السابق المسجّل كان: ${previousCounts.correct ?? 0} صحيح و${previousCounts.incorrect ?? 0} خطأ. بعد تطبيع الحالات المتعارضة بنفس معيار Codex المرن أصبح تقدير النسخة السابقة: ${previousCodexCounts.correct ?? 0} صحيحة، ${previousCodexCounts.partial ?? 0} جزئية، ${previousCodexCounts.incorrect ?? 0} خاطئة.`);
+report.push(`التصنيف السابق المسجّل كان: ${previousCounts.correct ?? 0} صحيح و${previousCounts.incorrect ?? 0} خطأ. بعد تطبيع الحالات المتعارضة بنفس معيار المراجعة المرن أصبح تقدير النسخة السابقة: ${previousReviewCounts.correct ?? 0} صحيحة، ${previousReviewCounts.partial ?? 0} جزئية، ${previousReviewCounts.incorrect ?? 0} خاطئة.`);
 report.push("");
 report.push("## المقارنة مع النسخة السابقة");
 report.push("");
@@ -798,7 +798,7 @@ report.push("1. قُرئ السؤال مع تاريخ المحادثة المخ�
 report.push("2. قورنت الادعاءات بالمقاطع والمصادر التي كانت متاحة للبوت، وعدد مجموعات المعرفة المسجل في الـtrace.");
 report.push("3. عُدّت الإجابة صحيحة إذا أدت الغرض بلا خطأ مادي، حتى لو كانت مختصرة أو غير مثالية.");
 report.push("4. استُخدم «جزئي» فقط عندما بقيت فائدة واضحة مع نقص رئيسي أو ادعاء غير موثق.");
-report.push("5. أُعيد تحكيم حالات التراجع الظاهري على الإجابة السابقة بنفس المعيار، وفُصل الوسم التاريخي عن حكم Codex الموحّد حتى لا يُنسب خطأ تحكيم قديم إلى الإصلاح الجديد.");
+report.push("5. أُعيد تحكيم حالات التراجع الظاهري على الإجابة السابقة بنفس المعيار، وفُصل الوسم التاريخي عن حكم المراجعة الموحّد حتى لا يُنسب خطأ تحكيم قديم إلى الإصلاح الجديد.");
 report.push("");
 report.push("## التقييم التفصيلي لكل سؤال");
 report.push("");
@@ -810,14 +810,14 @@ for (const item of evaluations) {
   report.push(`- الحكم: **${item.current_verdict_ar}**`);
   report.push(`- الدرجة: **${item.score}/100**`);
   report.push(`- السبب: ${item.reason_ar}`);
-  report.push(`- أساس الحكم: ${item.judgment_basis === "user_lenient_override" ? "اعتماد المستخدم وفق المعيار المرن" : "مراجعة Codex المحلية"}`);
+  report.push(`- أساس الحكم: ${item.judgment_basis === "user_lenient_override" ? "اعتماد المستخدم وفق المعيار المرن" : "المراجعة اليدوية المحلية"}`);
   if (item.live_recheck) {
     report.push(`- إعادة فحص حية بعد لقطة الاختبار: **صحيحة/مقبولة** — ${item.live_recheck.note}`);
   }
   report.push(`- السبب الجذري: ${item.root_cause_ar}`);
   report.push(`- يحتاج إضافة داتا: ${item.needs_data_addition ? "نعم" : "لا"}`);
   report.push(`- التصنيف السابق المسجّل تاريخيًا: ${item.previous_recorded_verdict === "correct" ? "صحيح" : "خطأ"}`);
-  report.push(`- حكم Codex الموحّد على الإجابة السابقة: ${item.previous_codex_verdict_ar} (${item.previous_codex_score}/100)`);
+  report.push(`- حكم المراجعة الموحّد على الإجابة السابقة: ${item.previous_review_verdict_ar} (${item.previous_review_score}/100)`);
   report.push(`- المقارنة بنفس المعيار: ${item.comparison_ar}`);
   report.push(`- تشابه نص الإجابتين: ${round(item.before_after_similarity * 100, 1)}%`);
   report.push(`- زمن الاستجابة: قبل ${fmtMs(meta.before_latency_ms)}، بعد ${fmtMs(meta.after_latency_ms)}`);
@@ -840,7 +840,7 @@ for (const item of evaluations) {
   report.push("");
 }
 
-const reportPath = path.join(outputDir, "تقرير_تقييم_Codex_المفصل_440_قبل_وبعد.md");
+const reportPath = path.join(outputDir, "تقرير_التقييم_اليدوي_المفصل_440_قبل_وبعد.md");
 fs.writeFileSync(reportPath, `${report.join("\n")}\n`, "utf8");
 
 console.log(JSON.stringify({

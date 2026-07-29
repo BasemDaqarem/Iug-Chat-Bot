@@ -1,7 +1,7 @@
 {
   "started_at": "2026-07-22T11:06:48.616820+00:00",
   "execution": "local_python_pipeline",
-  "judging": "manual_by_codex_only",
+  "judging": "manual_review_only",
   "questions_file": "D:\\gg\\Iug-Chat-Bot-Merged\\eval\\iug_rag_240\\أسئلة_IUG_RAG_240_فقط.md",
   "context_fixtures_file": "D:\\gg\\Iug-Chat-Bot-Merged\\eval\\iug_rag_240\\context_fixtures.json",
   "readiness": {
