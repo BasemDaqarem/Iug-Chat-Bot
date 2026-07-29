@@ -154,6 +154,10 @@ def _recency_key(value: str) -> tuple[int, int, int, int, int, int, int] | None:
 # على مستوى الجامعة، فتعدد قيمها عبر سجلات مختلفة ليس تعارضاً.
 _PER_ENTITY_FIELDS = frozenset({
     "admission_cutoff", "fee", "scholarship_rate", "scholarship_retention",
+    # البريد والرابط سمتان لكل جهة: «اسرد بريد كل كلية» يجمع 11 قيمة
+    # مختلفة لكيانات مختلفة، وكانت تُقرأ تعارضاً غير محسوم فيُرفض السؤال
+    # كله بدل أن تُسرد القائمة (ثبت حياً L002).
+    "contact", "link",
 })
 
 

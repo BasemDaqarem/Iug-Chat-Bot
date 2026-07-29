@@ -1,5 +1,5 @@
 {
-  "started_at": "2026-07-29T09:56:44.232993+00:00",
+  "started_at": "2026-07-29T10:21:22.792021+00:00",
   "suite_id": "deans_regression_2026_07_29",
   "case_count": 54,
   "readiness": {
@@ -12,8 +12,8 @@
     "failed_sources": [],
     "failed_refresh_sources": [],
     "initialization_error": null,
-    "initialization_started_at": 1785318881.787051,
-    "ready_at": 1785319004.2329936,
+    "initialization_started_at": 1785320374.557146,
+    "ready_at": 1785320482.7920213,
     "mongo_governance": {
       "status": "stale",
       "cache_hit": true,
@@ -21,12 +21,12 @@
       "catalog_entry_count": 14,
       "fact_resolution_count": 122,
       "last_refresh_ms": 0,
-      "last_refresh_at": "2026-07-29T09:50:35.363708+00:00",
-      "last_attempt_at": "2026-07-29T09:56:44.232993+00:00",
+      "last_refresh_at": "2026-07-29T10:14:22.560809+00:00",
+      "last_attempt_at": "2026-07-29T10:21:22.792021+00:00",
       "last_error": {
         "type": "PersistedSnapshot",
         "category": "startup_fallback",
-        "at": "2026-07-29T09:56:44.232993+00:00"
+        "at": "2026-07-29T10:21:22.792021+00:00"
       }
     }
   }

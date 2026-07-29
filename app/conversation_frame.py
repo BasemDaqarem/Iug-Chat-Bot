@@ -413,6 +413,8 @@ _CLAIM_MARKERS: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("contact", (
         "بريد", "ايميل", "إيميل", "هاتف", "تواصل", "اتواصل", "نتواصل",
         "اتصل", "الاتصال", "اتصال", "رقم الجامعه", "رقم الهاتف",
+        # «كيف أراسل الكلية؟» طلبُ عنوان تواصل لا إجراء إداري (ثبت حياً C004).
+        "اراسل", "نراسل", "يراسل", "راسل", "مراسله", "مراسلة",
     ), "exact_contact"),
     ("date", ("متى", "موعد", "تاريخ", "اخر يوم", "آخر يوم"), "date_or_schedule"),
     ("documents", ("وثائق", "اوراق", "أوراق", "مستندات"), "document_list"),
@@ -718,6 +720,31 @@ def _field_for_clause(clause: str) -> tuple[str, str, str]:
     return "general", "text", "explicit"
 
 
+# سماتُ كيانٍ واحد يسألها الناس مجتمعةً في جملة واحدة بلا فاصل صريح:
+# «عميد شؤون الطلبة واسم بريده الرسمي؟»، «أسماء العمداء مع بريد كل كلية».
+# هذه ليست مواضيع متنافسة يُختار أولها، بل وجوهٌ للطلب نفسه — وكان
+# _field_for_clause يعيد أولَ حقلٍ يطابق في الجدول فيبتلع «البريد» طلبَ
+# «العميد» بلا أثر، فيُجاب نصفُ السؤال أو يُرفض كله (ثبت حياً C008/L002).
+_FACET_FIELDS = ("people", "contact", "link")
+
+
+def _clause_facets(clause: str, primary_field: str) -> list[tuple[str, str]]:
+    """الحقول الإضافية التي يطلبها البند نفسه صراحةً، مع نوع جواب كلٍّ منها.
+
+    مقصورة على سمات الكيان (شخص/تواصل/رابط) عمداً: تعميمُها على كل الحقول
+    يضاعف الاسترجاع لأسئلة بسيطة تشترك في كلمات عامة، بينما هذه الثلاثة
+    وحدها هي التي تُطلب مع غيرها في جملة واحدة بلا أداة عطف فاصلة.
+    """
+    norm = normalize_arabic(clause)
+    facets: list[tuple[str, str]] = []
+    for field_name, markers, answer_type in _CLAIM_MARKERS:
+        if field_name == primary_field or field_name not in _FACET_FIELDS:
+            continue
+        if any(normalize_arabic(marker) in norm for marker in markers):
+            facets.append((field_name, answer_type))
+    return facets
+
+
 def _claim_query(clause: str, entity: str | None, field_name: str) -> str:
     values = [clause]
     if entity and normalize_arabic(entity) not in normalize_arabic(clause):
@@ -1012,6 +1039,29 @@ def _build_claims(
             resolution_source=resolution_source,
             confidence=resolution.confidence if resolution else 1.0,
         ))
+        # سمات الكيان المطلوبة في البند نفسه (اسم/بريد/رابط) تُصبح ادعاءات
+        # مستقلة باستعلاماتها: كل فرع يسترجع لنفسه بدل أن يبتلع أحدُهما الآخر.
+        for facet_field, facet_answer_type in _clause_facets(clause, field_name):
+            if any(
+                existing.canonical_field == facet_field
+                and existing.surface_text == clause
+                for existing in claims
+            ):
+                continue
+            claims.append(ClaimRequirement(
+                claim_id=f"claim_{len(claims) + 1}",
+                surface_text=clause,
+                canonical_field=facet_field,
+                # الشخص يُطلب بمنصبه لا بكيان البريد، والعكس: نترك ربط
+                # الكيان لعقد الأدلة كما في مسار الأشخاص/التواصل.
+                entity=None if facet_field in {"people", "contact"} else entity,
+                scope=dict(scope),
+                answer_type=facet_answer_type,
+                time_state=time_state,
+                retrieval_query=_claim_query(clause, None, facet_field),
+                resolution_source="facet",
+                confidence=1.0,
+            ))
     # استشارة اختيار بين بديلين مسمّيين («X أم Y .. أيهم أختار»): بنودها
     # المفردة كانت تبقى «غير محسومة» فيستوضح المخطط عن بديلين مذكورين
     # نصاً. ادعاء عام واحد على السؤال كله يوجّه الاسترجاع للبديلين معاً

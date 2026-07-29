@@ -1571,3 +1571,28 @@ def test_contact_verb_is_not_an_evidence_entity():
     from app.evidence_contract import _claim_entity_terms
 
     assert _claim_entity_terms("اتصل") == []
+
+
+def test_one_clause_asking_for_a_person_and_a_contact_yields_both_claims():
+    """«عميد شؤون الطلبة واسم بريده الرسمي؟» كان يُخطَّط ادعاءَ تواصلٍ واحداً
+    فيبتلع «البريد» طلبَ «العميد» ويُجاب نصف السؤال (ثبت حياً C008/L002)."""
+    _, plan = build_query_plan("عميد شؤون الطلبة واسم بريده الرسمي؟", [])
+    fields = {claim.canonical_field for claim in plan.claims}
+    assert {"people", "contact"} <= fields
+
+    _, listing = build_query_plan("اعطني أسماء عمداء الكليات مع بريد كل كلية", [])
+    assert {"people", "contact"} <= {
+        claim.canonical_field for claim in listing.claims
+    }
+
+
+def test_single_facet_questions_do_not_grow_extra_claims():
+    """التوسعة مقصورة على سمات الكيان: السؤال المفرد يبقى ادعاءً واحداً."""
+    for question, field in (
+        ("مين عميد كلية الطب؟", "people"),
+        ("ما هو البريد الإلكتروني لكلية الطب؟", "contact"),
+        ("كم رسوم كلية الطب؟", "fee"),
+    ):
+        _, plan = build_query_plan(question, [])
+        assert len(plan.claims) == 1, question
+        assert plan.claims[0].canonical_field == field
