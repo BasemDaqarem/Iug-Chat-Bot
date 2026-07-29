@@ -30,7 +30,7 @@ PROJECT_TEAM = (
 )
 
 PROJECT_CREDITS = "\n".join([
-    "طوّر هذا المساعد فريق تقني في الجامعة الإسلامية بغزة:",
+    "طوّر هذا المساعد طلاب ومهندسون من الجامعة الإسلامية بغزة، وهم:",
     *[
         "- " + member["name"]
         + (f" — {member['signature']}" if member.get("signature") else "")

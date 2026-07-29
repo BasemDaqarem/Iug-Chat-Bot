@@ -683,7 +683,7 @@ def test_project_credits_carry_every_team_member():
         "نزار يوسف القرم", "nizaryousef01@gmail.com",
         "عبد الله شحادة",
         "محمود كريزم", "Dev.Mahmoud.A.Kraizim", "mahmoud.kraizim@gmail.com",
-        "فريق تقني في الجامعة الإسلامية",
+        "طلاب ومهندسون من الجامعة الإسلامية بغزة",
     ):
         assert fragment in PROJECT_CREDITS, fragment
 
