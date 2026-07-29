@@ -682,7 +682,6 @@ def test_project_credits_carry_every_team_member():
         "باسم حمدي دقارم", "basemdaqarem1@gmail.com",
         "نزار يوسف القرم", "nizaryousef01@gmail.com",
         "عبد الله شحادة",
-        "محمود كريزم", "Dev.Mahmoud.A.Kraizim", "mahmoud.kraizim@gmail.com",
         "طلاب ومهندسون من الجامعة الإسلامية بغزة",
     ):
         assert fragment in PROJECT_CREDITS, fragment
@@ -694,7 +693,7 @@ def test_team_emails_are_trusted_evidence_for_the_contact_guard():
 
     assert unsupported_emails(
         "طوّر المساعد فريق تقني: basemdaqarem1@gmail.com ، "
-        "nizaryousef01@gmail.com ، mahmoud.kraizim@gmail.com",
+        "nizaryousef01@gmail.com",
         [],
     ) == []
 

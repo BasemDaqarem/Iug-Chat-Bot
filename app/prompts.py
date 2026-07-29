@@ -22,11 +22,6 @@ PROJECT_TEAM = (
     {"name": "المهندس باسم حمدي دقارم", "email": "basemdaqarem1@gmail.com"},
     {"name": "المهندس نزار يوسف القرم", "email": "nizaryousef01@gmail.com"},
     {"name": "المهندس عبد الله شحادة", "email": None},
-    {
-        "name": "المهندس محمود كريزم",
-        "email": "mahmoud.kraizim@gmail.com",
-        "signature": "Dev.Mahmoud.A.Kraizim",
-    },
 )
 
 PROJECT_CREDITS = "\n".join([
