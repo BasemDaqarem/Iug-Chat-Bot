@@ -348,6 +348,8 @@ def inherits_admission_intent(raw_question: str, base: str, expanded: str) -> bo
         return True
     if expanded == base or not has_admission_intent(expanded):
         return False
+    if asks_if_prior_admission_options_are_exhaustive(raw_question):
+        return True
     if is_pure_reference(raw_question) or len(tokenize(raw_question)) <= _SHORT_QUESTION_TOKENS:
         return True
     norm_base = normalize_arabic(base)
@@ -430,6 +432,48 @@ _ARABIC_DIGITS = str.maketrans(
     "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
     "01234567890123456789",
 )
+_BARE_GUEST_ADMISSION_RATE_RE = re.compile(
+    r"\s*(?:معدلي|نسبتي)\s*(?:هو|هي)?\s*[:=]?\s*"
+    r"([0-9]{2,3}(?:[.,][0-9]+)?)"
+    r"\s*(?:%|٪|بالمئه)?\s*[؟?!.،]*\s*"
+)
+
+
+def is_bare_admission_rate_statement(question: str) -> bool:
+    """A guest supplied only a percentage, with no competing GPA topic.
+
+    This deliberately excludes «معدلي الجامعي», scholarship retention, and
+    any longer question. The role-aware caller may safely expose the implied
+    programme-options intent to both planning and the LLM while retaining the
+    literal user turn in history.
+    """
+    normalized = normalize_arabic(question).translate(_ARABIC_DIGITS)
+    match = _BARE_GUEST_ADMISSION_RATE_RE.fullmatch(normalized)
+    if not match:
+        return False
+    try:
+        value = float(match.group(1).replace(",", "."))
+    except ValueError:
+        return False
+    return 0 <= value <= 100
+
+
+def expand_guest_admission_rate(question: str) -> str:
+    """Expand the common implied programme-options question for the RAG turn."""
+    if not is_bare_admission_rate_statement(question):
+        return question
+    base = question.strip().rstrip("؟?!.، ")
+    return f"{base} شو التخصصات المتاحة إلي؟"
+
+
+def effective_conversation_question(
+    question: str,
+    retrieval_question: str | None,
+) -> str:
+    """Let the LLM see the expanded intent only for a strictly bare rate."""
+    if retrieval_question and is_bare_admission_rate_statement(question):
+        return retrieval_question
+    return question
 
 
 def latest_academic_constraints(question: str, history: list) -> dict:
@@ -496,6 +540,39 @@ def wants_academic_programs(question: str) -> bool:
     return any(m in norm for m in _PROGRAMS_INTENT)
 
 
+_PERSONALIZED_PROGRAM_TAIL_RE = re.compile(
+    r"(?:المتاحه|المناسبه)\s+(?:الي|لي)"
+    r"(?:\s+(?:اذا|حسب(?:\s+معدلي)?))?\s*[؟?!.،]*$"
+)
+
+
+def asks_personalized_program_options(question: str) -> bool:
+    """A programme-options question whose missing value belongs to the user.
+
+    «الي» is also a dialect spelling of the relative «اللي», so it is accepted
+    only at the tail («التخصصات المتاحة الي»), not inside a self-contained
+    question such as «التخصصات المتاحة الي في كلية العلوم».
+    """
+    norm = normalize_arabic(question)
+    if not wants_academic_programs(norm):
+        return False
+    return bool(
+        _PERSONALIZED_PROGRAM_TAIL_RE.search(norm)
+        or any(mark in norm for mark in ("تناسبني", "بتناسبني"))
+    )
+
+
+def needs_academic_constraint_context(question: str, history: list) -> bool:
+    """Inherit only a fresh rate/branch for personalized programme options."""
+    if not asks_personalized_program_options(question):
+        return False
+    constraints = latest_academic_constraints("", history)
+    return (
+        constraints.get("rate") is not None
+        or constraints.get("branch") is not None
+    )
+
+
 # ── شكل الإجابة وتكلفة الاسترجاع ────────────────────────────────────────────
 # هذه ليست Resolvers لإجابات بعينها؛ هي إشارات عامة لشكل السؤال. القوائم
 # الشاملة تحتاج سياقاً أوسع، بينما الـreranker pointwise قد يرفع أفضل عنصر
@@ -503,6 +580,7 @@ def wants_academic_programs(question: str) -> bool:
 _COMPLETE_LIST_PHRASES = (
     "ما هي التخصصات المتاحه",
     "ما التخصصات المتاحه",
+    "شو التخصصات المتاحه",
     "جميع التخصصات",
     "كل التخصصات",
     "القائمه الكامله",
@@ -803,7 +881,9 @@ _ANAPHORA_TOKENS = {
     "القايمه",                                            # «تتغير القائمة؟»
     "الرقم", "رقمه", "رقمها", "مكانه", "مكانها",
     "شروطه", "شروطها", "رسومه", "رسومها", "رابطه", "رابطها",
-    "الطلبات", "هؤلاء",
+    # التطبيع يحوّل «هؤلاء» إلى «هولاء»؛ والصيغتان الدارجتان في غزة
+    # «هذول/هدول» إحالة صريحة إلى قائمة الدور السابق.
+    "الطلبات", "هؤلاء", "هولاء", "هذول", "هدول",
 }
 
 
@@ -814,6 +894,26 @@ def asks_if_prior_list_is_complete(question: str) -> bool:
         any(mark in norm for mark in ("ذكرتهم", "ذكرتها", "المذكور", "القائمه"))
         and any(mark in norm for mark in ("كل ", "كامل", "امثله", "مثال"))
     )
+
+
+def asks_if_prior_admission_options_are_exhaustive(question: str) -> bool:
+    """«بس هذول الي بقدر أفوتهم؟» asks about the prior eligibility list.
+
+    The conjunction is intentionally strict: a dialect list demonstrative,
+    an exclusivity marker, and an admission/enrolment verb must all be present.
+    Merely saying «هذول» remains an ordinary contextual reference.
+    """
+    tokens = set(tokenize(question))
+    has_list_reference = bool(tokens & {"هذول", "هدول", "هولاء"})
+    has_exclusivity = bool(tokens & {"بس", "فقط"})
+    has_enrolment = (
+        "بقدر" in tokens
+        and any(
+            token.startswith(("افوت", "ادخل", "انقبل"))
+            for token in tokens
+        )
+    )
+    return has_list_reference and has_exclusivity and has_enrolment
 
 
 def is_bounded_list_request(question: str) -> bool:
@@ -1134,7 +1234,12 @@ def with_history_context(question: str, history: list) -> str:
     Freshness gate: chaining happens ONLY onto a turn from the CURRENT sitting
     (is_fresh) — the history is persistent across days, and without this gate
     today's «أذكرهم» inherited yesterday's department-heads topic."""
-    if not history or not needs_history_context(question):
+    academic_constraint_followup = needs_academic_constraint_context(
+        question, history
+    )
+    if not history or not (
+        needs_history_context(question) or academic_constraint_followup
+    ):
         return question
     if not is_fresh(history[-1]):
         return question  # آخر دور من جلسة قديمة — لا وراثة موضوع

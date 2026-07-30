@@ -54,7 +54,7 @@ _TOPIC_MARKERS = (
 _REFERENCE_WORDS = {
     "الرقم", "رقمه", "رقمها", "مكانه", "مكانها", "شروطه", "شروطها",
     "رسومه", "رسومها", "رابطه", "رابطها", "الطلبات", "الطلبات السابقة",
-    "المذكور", "السابق", "هؤلاء", "هذه", "هذا",
+    "المذكور", "السابق", "هؤلاء", "هذول", "هدول", "هذه", "هذا",
     "الخطة", "الموعد", "الرابط", "القائمة", "المبلغ", "الجهة",
     "المفتاح", "مفتاحه", "مفتاحها",
 }
@@ -266,7 +266,13 @@ def classify_context_mode(question: str, history: list) -> str:
             CONTEXT_ASSISTANT_REFERENCE
             if has_fresh_anchor else CONTEXT_AMBIGUOUS
         )
-    if not query_rewrite.needs_history_context(question):
+    academic_constraint_followup = (
+        query_rewrite.needs_academic_constraint_context(question, history)
+    )
+    if (
+        not query_rewrite.needs_history_context(question)
+        and not academic_constraint_followup
+    ):
         return CONTEXT_INDEPENDENT
     if not has_fresh_anchor:
         return CONTEXT_AMBIGUOUS
@@ -379,6 +385,9 @@ _ENTITY_NOISE_TOKENS = {
     "التقديم", "تقديم", "الشرط", "شرط", "المبديي", "المبدئي",
     "مبديي", "مبدئي", "مبدييا", "مبدئيا", "مضمون", "مضمونه",
     "موكد", "مؤكد", "قبولي", "تسمح", "يسمح", "لي",
+    # ضمائر/روابط عامية لا كيانات برامج: «التخصصات المتاحة الي» كان يبني
+    # كياناً وهمياً اسمه «الي» فيفشل عقد الأدلة رغم وجود البرامج.
+    "الي", "اللي", "هذول", "هدول", "هولاء",
     "البيانات", "الحاليه", "الحالية",
     "لا", "يوجد", "امتحان", "الامتحان", "اختبار", "الاختبار",
     "خاص", "خاصه", "قبل",
@@ -821,7 +830,19 @@ def _build_claims(
     time_state = (
         "live" if _has_live_marker(question) or externally_live else "indexed"
     )
-    admission_intent = query_rewrite.has_admission_intent(question)
+    # The guest path may expand only the strictly bare «معدلي 69%» retrieval
+    # query into an admission-options question.  Let that role-aware hint shape
+    # the claim too; other rewritten questions keep their literal claim intent.
+    retrieval_admission_intent = bool(
+        retrieval_context
+        and normalize_arabic(retrieval_context) != normalize_arabic(question)
+        and query_rewrite.is_bare_admission_rate_statement(question)
+        and query_rewrite.has_admission_intent(retrieval_context)
+    )
+    admission_intent = (
+        query_rewrite.has_admission_intent(question)
+        or retrieval_admission_intent
+    )
     eligibility_comparison = bool(
         frame.rate is not None
         and any(marker in normalize_arabic(question) for marker in (
@@ -920,6 +941,19 @@ def _build_claims(
             # ``شهادتي من السعودية؛ شو أول خطوة؟``.  The fact remains in the
             # standalone retrieval query but is not an unresolved answer part.
             continue
+        prior_admission_options_scope = bool(
+            frame.followup
+            and (frame.rate is not None or frame.branch is not None)
+            and query_rewrite.asks_if_prior_admission_options_are_exhaustive(
+                question
+            )
+        )
+        if prior_admission_options_scope and field_name == "general":
+            # «بس هذول الي بقدر أفوتهم؟» asks whether the eligibility list
+            # produced under the inherited rate/branch is exhaustive.
+            field_name = "programs"
+            answer_type = "program_or_list"
+            resolution_source = "context"
         promoted_eligibility = False
         if (
             admission_intent
@@ -994,12 +1028,17 @@ def _build_claims(
             }
             or generic_requirement_reference
             or list_selection_reference
+            or prior_admission_options_scope
             or (
                 field_name == "admission_cutoff"
-                and any(marker in norm_question for marker in (
-                    "التخصصات", "البرامج", "الكليات", "شو التخصصات",
-                    *_OPEN_LIST_MARKERS,
-                ))
+                and (
+                    query_rewrite.is_bare_admission_rate_statement(question)
+                    or prior_admission_options_scope
+                    or any(marker in norm_question for marker in (
+                        "التخصصات", "البرامج", "الكليات", "شو التخصصات",
+                        *_OPEN_LIST_MARKERS,
+                    ))
+                )
             )
             # ادعاء الأهلية المرقّى من جملة سردية طويلة يُقصر كيانه على
             # كلمات الكليات — القصة كاملة كانت تصير «كياناً» إلزامياً لا
@@ -1162,7 +1201,11 @@ def build_query_plan(
     retrieval_question: str | None = None,
 ) -> tuple[ConversationFrame, QueryPlan]:
     seed = retrieval_question or question
-    frame = build_conversation_frame(seed, history)
+    planning_question = query_rewrite.effective_conversation_question(
+        question,
+        seed,
+    )
+    frame = build_conversation_frame(planning_question, history)
     contextual_history = (
         history
         if frame.context_mode in {
@@ -1176,7 +1219,7 @@ def build_query_plan(
     standalone_base = query_rewrite.positive_query(standalone_base)
     standalone = query_rewrite.add_canonical_terms(standalone_base)
     claims, unresolved_clauses, concept_resolutions = _build_claims(
-        question,
+        planning_question,
         contextual_history,
         frame,
         retrieval_context=seed,
@@ -1197,7 +1240,7 @@ def build_query_plan(
     # «كم ساعة الهندسة؟» has two common, materially different meanings:
     # credit-hour price and total plan hours.  With neither price nor plan
     # stated, retrieving either number is a guess; ask one short clarification.
-    norm_question = normalize_arabic(question)
+    norm_question = normalize_arabic(planning_question)
     bare_hour_question = bool(
         re.fullmatch(r"\s*كم\s+ساع(?:ه|ة)\s+.+?[؟?]?\s*", norm_question)
         and not any(marker in norm_question for marker in (
@@ -1300,7 +1343,7 @@ def build_query_plan(
     # بند مفاتيح بلا كلية = جدولٌ بطبيعته: إما «مفتاح التنسيق» عارياً، أو
     # سؤالٌ يطلب المفاتيح «لكل كلية». الأول كان يُجاب بصف واحد والثاني
     # بإنكار وجود الجدول أصلاً (ثبت حياً T071 وT093).
-    norm_full_question = normalize_arabic(question)
+    norm_full_question = normalize_arabic(planning_question)
     bare_cutoff_table_claim = (
         "تنسيق" in norm_full_question
         or any(marker in norm_full_question for marker in _OPEN_LIST_MARKERS)
@@ -1309,16 +1352,16 @@ def build_query_plan(
         for claim in claims
     )
     is_list = (
-        query_rewrite.wants_complete_list(question)
+        query_rewrite.wants_complete_list(planning_question)
         or inherited_list
         or bare_cutoff_table_claim
     )
     is_compound = (
-        query_rewrite.is_multi_part_question(question)
+        query_rewrite.is_multi_part_question(planning_question)
         or len(claims) + len(unresolved_clauses) > 1
         or len(frame.requested_fields) > 1
     )
-    exact = query_rewrite.requires_direct_evidence(question)
+    exact = query_rewrite.requires_direct_evidence(planning_question)
     advanced = frame.ambiguous or frame.followup or is_list or is_compound or exact
     route = "advanced_rag" if advanced else "fast_rag"
     expected = (

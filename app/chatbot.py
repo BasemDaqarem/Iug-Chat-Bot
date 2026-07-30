@@ -168,6 +168,22 @@ def _is_student_introduction(question: str) -> bool:
     ))
 
 
+def _allow_unbounded_admission_textual_support(
+    *,
+    targeted_digest: bool,
+    rate: float | None,
+) -> bool:
+    """Whether unfiltered narrative admission chunks may accompany a digest.
+
+    A numeric, entityless discovery question (``معدلي 77``) already has a
+    structured table filtered to ``cutoff <= rate``.  Reintroducing narrative
+    competitive-admission records after that filter defeats it and can pull
+    the answer toward an ineligible programme.  Named-program questions and
+    unfiltered admission-table questions still need their narrative evidence.
+    """
+    return targeted_digest or rate is None
+
+
 class IUGChatbot:
 
     SENSITIVE_MARKER = SENSITIVE_MARKER
@@ -1287,8 +1303,14 @@ class IUGChatbot:
         client_history: list | None = None,
     ) -> tuple[str, np.ndarray | None, dict]:
         """Generate, validate, and (when needed) repair one final LLM answer."""
+        conversation_question = str(
+            prepared.get("retrieval_metadata", {}).get(
+                "conversation_question"
+            )
+            or question
+        )
         user_message, q_vec, history_turn_ids = self._build_user_message(
-            question,
+            conversation_question,
             session_id,
             client_history,
             user_constraints_only=bool(
@@ -1831,7 +1853,7 @@ class IUGChatbot:
                     if not post_retry_issues:
                         initial_decision = decision
                         repaired_verifier = run_semantic_verifier(
-                            question=question,
+                        question=question,
                             answer=answer,
                             evidence=validation_sources,
                             claim_coverage=contract_metadata.get(
@@ -2386,9 +2408,11 @@ class IUGChatbot:
         uploaded files merged into a single global ranking — the LLM only
         ever sees the best top-K chunks overall.
 
-        retrieval_question, when given, replaces the literal question FOR THE
-        SEARCH ONLY (e.g. «رئيس قسمي» expanded with the student's major); the
-        LLM, history, and cache always see what the student actually typed.
+        retrieval_question normally replaces the literal question for search
+        only (e.g. «رئيس قسمي» expanded with the student's major). The narrow
+        guest form «معدلي N» is the exception: its implied programme-options
+        wording also becomes the current conversation question seen by the
+        LLM, while history still records what the user actually typed.
         """
         trace_id = trace_id or uuid4().hex
         trace_token = retrieval.begin_trace()
@@ -2597,6 +2621,10 @@ class IUGChatbot:
             history,
             retrieval_question=retrieval_question,
         )
+        conversation_question = query_rewrite.effective_conversation_question(
+            question,
+            retrieval_question,
+        )
         conversation_only = _is_student_introduction(question)
         semantic_planner = {
             "called": False,
@@ -2799,6 +2827,7 @@ class IUGChatbot:
         admission_table = False
         admission_digest = False
         admission_faculties: list[str] = []
+        admission_textual_support_count = 0
         rerank_guard_passed = False
         rerank_attempted = False
         rerank_status = "not_requested"
@@ -3052,6 +3081,16 @@ class IUGChatbot:
                             chunk for chunk in textual_support
                             if _matches_specific_entity(chunk)
                         ]
+                    if not _allow_unbounded_admission_textual_support(
+                        targeted_digest=targeted_digest,
+                        rate=active_constraints.get("rate"),
+                    ):
+                        # The structured digest above is already bounded by
+                        # the user's rate.  Do not append a competitive record
+                        # outside that bound (medicine was reintroduced here
+                        # for every bare rate and sometimes dominated the
+                        # otherwise correct options table).
+                        textual_support = []
                     active_branch = active_constraints.get("branch")
                     if (
                         active_branch is not None
@@ -3060,6 +3099,7 @@ class IUGChatbot:
                         # الشرط النصي المتاح حالياً هو طب/علمي؛ لا نحقنه
                         # في سؤال أدبي فيعيد جذب النموذج إلى الفرع القديم.
                         textual_support = []
+                    admission_textual_support_count = len(textual_support)
                     focused_set = set(all_focused)
                     list_from_digest = (
                         query_rewrite.has_admission_intent(base_question)
@@ -3650,6 +3690,18 @@ class IUGChatbot:
                 "لكل برنامج، والقيمتين المنفصلتين للطلاب والطالبات حيث "
                 "وردتا (كالطب). لا تختصر على كلية واحدة."
             )
+        if query_rewrite.asks_if_prior_admission_options_are_exhaustive(
+            question
+        ):
+            dynamic_instructions.append(
+                "«بقدر أفوتهم» هنا تعني «يمكنني الالتحاق بهذه التخصصات»، "
+                "ولا تعني تفويت برنامج أو مادة. أجب هل القائمة السابقة "
+                "تغطي الخيارات التي يتيحها المعدل الموروث من ناحية المفتاح "
+                "الرقمي فقط، ثم قل إن الفرع غير المذكور قد يستبعد بعضها "
+                "واطلب تحديده. لا تستبدل قائمة البرامج بكليات، ولا تقل إن "
+                "أي تخصص داخل الكليات المذكورة متاح، ولا تكرر القائمة. "
+                "لا تغيّر معنى الفعل ولا تنتقل إلى الامتحانات أو تفويت المواد."
+            )
         # «مين طوّرك؟» — اعتماد المشروع مصدره واحد (app.prompts) فلا يرتجل
         # النموذج جواباً مختلفاً كل مرة، ولا يخلط الفريق بعمادات الجامعة.
         if query_rewrite.is_authorship_question(question):
@@ -3870,7 +3922,13 @@ class IUGChatbot:
         retrieval_metadata = {
             "base_query": base_question,
             "search_query": search_question,
+            "conversation_question": conversation_question,
             "admission_intent": admission_intent,
+            "admission_digest": admission_digest,
+            "admission_faculties": list(admission_faculties),
+            "admission_textual_support_count": (
+                admission_textual_support_count
+            ),
             "coverage_requested": coverage_requested,
             "target_k": target_k,
             "fetch_k": fetch_k,
@@ -4057,7 +4115,13 @@ class IUGChatbot:
 
         private_context = None
         retrieval_question = question
-        if principal.role != Role.GUEST and not safety_directive:
+        if principal.role == Role.GUEST:
+            # «معدلي 69%» من زائر غالباً سؤال قبول ناقص لفظياً. نوسّع
+            # سياق الدور وبمطابقة صارمة؛ المعدل الجامعي والمنح لا يمسان.
+            retrieval_question = query_rewrite.expand_guest_admission_rate(
+                question
+            )
+        elif not safety_directive:
             account = auth.find_account(principal.subject)
             private_context = build_private_context(principal, question, account=account)
             if principal.role == Role.STUDENT:
@@ -4115,7 +4179,12 @@ class IUGChatbot:
 
         private_context = None
         retrieval_question = question
-        if principal.role != Role.GUEST and not safety_directive:
+        if principal.role == Role.GUEST:
+            # Keep the blocking and streaming role-aware paths identical.
+            retrieval_question = query_rewrite.expand_guest_admission_rate(
+                question
+            )
+        elif not safety_directive:
             account = auth.find_account(principal.subject)
             private_context = build_private_context(principal, question, account=account)
             if principal.role == Role.STUDENT:
