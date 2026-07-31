@@ -230,9 +230,29 @@ def _domains(text: str) -> list[str]:
 def _active_topic(question: str, history: list) -> str | None:
     texts = [question] + list(reversed(_fresh_user_turns(history)))
     for text in texts:
-        norm = normalize_arabic(text)
+        normalized_tokens = []
+        for raw_token in tokenize(text):
+            token = normalize_arabic(raw_token)
+            if token.startswith("و") and len(token) > 4:
+                token = token[1:]
+            if token.startswith("ال") and len(token) > 4:
+                token = token[2:]
+            normalized_tokens.append(token)
         for marker in _TOPIC_MARKERS:
-            if normalize_arabic(marker) in norm:
+            normalized_marker = normalize_arabic(marker)
+            # الموضوع كلمة/عبارة مستقلة، لا محارف داخل فعل آخر:
+            # «أستخرجها» كانت تطابق «تخرج» فتلوّث سؤال إفادة الطالب
+            # بموضوع التخرج رغم أن السائل طالب حالي.
+            if (
+                (" " in normalized_marker and normalized_marker in normalize_arabic(text))
+                or (
+                    " " not in normalized_marker
+                    and any(
+                        token.startswith(normalized_marker)
+                        for token in normalized_tokens
+                    )
+                )
+            ):
                 return marker
     return None
 
@@ -431,8 +451,11 @@ _CLAIM_MARKERS: tuple[tuple[str, tuple[str, ...], str], ...] = (
         "شرط", "شروط", "متطلبات", "اهليه", "أهلية",
         "امتحان", "الامتحان", "اختبار", "الاختبار",
         "تحتاج ترجمه", "تحتاج ترجمة", "مطلوب ترجمه", "مطلوب ترجمة",
-        "هل تقبل", "تقبلونه", "تقبلها", "حد ", "اقل علامه",
+        "هل تقبل", "هل يقبل", "تقبلونه", "تقبلها", "حد ", "اقل علامه",
         "أقل علامة", "علامه للمساق", "علامة للمساق",
+        # المقابلة المطلوبة شرط/سياسة قبول، لا بند عام غامض. إدراجها هنا
+        # لا يثبت أن كل البرامج تشترط مقابلة؛ بل يوجّه استرجاع سجل الشرط.
+        "مقابله", "مقابلة",
         # Policy/decision questions are requirements too.  Treating these
         # clauses as ``general`` made the planner ask the user to clarify the
         # exact thing they had already specified (refund/classification).
@@ -789,6 +812,33 @@ def _has_live_marker(question: str) -> bool:
     return False
 
 
+_SAME_TURN_REFERENCE_WORDS = frozenset({
+    "البديل", "الحل", "الاجراء", "الخطوه", "الطريقه", "المطلوب",
+    "منه", "منها", "عنه", "عنها", "له", "لها", "به", "بها",
+    "عليه", "عليها", "بدله", "بدلها",
+})
+_SAME_TURN_REFERENCE_VERB_RE = re.compile(
+    r"(?<!\w)(?:استخرج|استخرِج|احصل|أحصل|ارسل|أرسل|اسلم|أسلم|"
+    r"اقدم|أقدم|اطبع|أطبع)(?:ه|ها)(?!\w)"
+)
+
+
+def _needs_same_turn_context(clause: str) -> bool:
+    """Whether a question clause points to a descriptive clause before it.
+
+    This is deliberately limited to context written in the *same* user turn;
+    it never opens stale conversation history. Examples include
+    ``فقدت الشهادة؛ هل يقبل كشف بدلاً منها؟`` and
+    ``أحتاج إفادة طالب؛ كيف أستخرجها؟``.
+    """
+    norm = normalize_arabic(clause)
+    tokens = set(tokenize(norm))
+    return bool(
+        tokens.intersection(_SAME_TURN_REFERENCE_WORDS)
+        or _SAME_TURN_REFERENCE_VERB_RE.search(norm)
+    )
+
+
 def _build_claims(
     question: str,
     history: list,
@@ -865,6 +915,7 @@ def _build_claims(
         "rate": frame.rate,
         "transfer_scope": frame.transfer_scope,
     }
+    same_turn_context: list[str] = []
     for clause_index, clause in enumerate(clauses):
         norm_clause = normalize_arabic(clause)
         clause_tokens = set(tokenize(clause))
@@ -906,6 +957,21 @@ def _build_claims(
             )
         else:
             field_name, answer_type, resolution_source = _field_for_clause(clause)
+        same_turn_reference = bool(
+            same_turn_context and _needs_same_turn_context(clause)
+        )
+        claim_text = (
+            "؛ ".join([*same_turn_context, clause])
+            if same_turn_reference else clause
+        )
+        if same_turn_reference and key_field is None:
+            contextual_field, contextual_answer_type, _ = _field_for_clause(
+                claim_text
+            )
+            if contextual_field != "general":
+                field_name = contextual_field
+                answer_type = contextual_answer_type
+                resolution_source = "same_turn_context"
         if (
             frame.followup
             and field_name == "requirements"
@@ -921,6 +987,9 @@ def _build_claims(
         declarative_case_fact = norm_clause.startswith((
             "شهادتي ", "دفعت ", "قدمت ", "سجلت ", "ارسلت ", "أرسلت ",
             "انا دفعت ", "أنا دفعت ",
+            # وصف عائق يقيّد السؤال التالي، لا طلب مستقل:
+            # «لا أستطيع حضور المقابلة؛ ما البديل؟».
+            "لا استطيع ", "لا أستطيع ", "لا يمكنني ", "ما بقدر ",
         ))
         descriptive_context = bool(
             len(clauses) > 1
@@ -940,6 +1009,8 @@ def _build_claims(
             # A semicolon often separates case facts from the actual request:
             # ``شهادتي من السعودية؛ شو أول خطوة؟``.  The fact remains in the
             # standalone retrieval query but is not an unresolved answer part.
+            # Keep it for a referential clause later in this *same* turn.
+            same_turn_context.append(clause)
             continue
         prior_admission_options_scope = bool(
             frame.followup
@@ -974,6 +1045,7 @@ def _build_claims(
             field_name == "general"
             and len(clauses) > 1
             and not existence_followup
+            and not same_turn_reference
         ):
             # In a multipart request, an unclassified clause must not borrow
             # arbitrary evidence through the permissive ``general`` field.
@@ -1027,6 +1099,7 @@ def _build_claims(
                 "list_scope", "faculties",
             }
             or generic_requirement_reference
+            or (same_turn_reference and field_name == "requirements")
             or list_selection_reference
             or prior_admission_options_scope
             or (
@@ -1046,7 +1119,9 @@ def _build_claims(
             # يحتفظ بكيانه الغني عبر المسار المعتاد أدناه.
             else _eligibility_faculty_entity(clause)
             if promoted_eligibility and len(tokenize(clause)) > 9
-            else personalized_entity or _claim_entity(clause, question, context)
+            else personalized_entity or _claim_entity(
+                claim_text, question, context
+            )
         )
         # In ``دفعت رسوم طلب الالتحاق؛ هل أستردها؟`` the noun lives in the
         # declarative case clause while the request carries only a pronoun.
@@ -1079,7 +1154,7 @@ def _build_claims(
             scope=dict(scope),
             answer_type=answer_type,
             time_state=time_state,
-            retrieval_query=_claim_query(clause, entity, field_name),
+            retrieval_query=_claim_query(claim_text, entity, field_name),
             resolution_source=resolution_source,
             confidence=resolution.confidence if resolution else 1.0,
         ))

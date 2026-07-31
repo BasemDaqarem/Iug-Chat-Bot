@@ -513,6 +513,65 @@ class UploadedFilesStore:
         return result
 
     def candidate_metadata_for_chunks(self, chunks: List[str]) -> list[dict]:
+        def record_payload(record: ChunkRecord) -> dict:
+            return {
+                "chunk_id": record.chunk_id,
+                "parent_id": record.parent_id,
+                "source": record.source,
+                "doc_index": record.doc_index,
+                "kind": record.kind,
+                **record.metadata,
+            }
+
+        def v2_payload(name: str, meta: dict) -> dict:
+            return {
+                "chunk_id": f"{meta.get('canonical_id')}#chunk0",
+                "parent_id": meta.get("canonical_id"),
+                "source": name,
+                "doc_index": None,
+                "kind": meta.get("record_type"),
+                "canonical_id": meta.get("canonical_id"),
+                "record_type": meta.get("record_type"),
+                "domain": meta.get("domain"),
+                "faculty": meta.get("faculty"),
+                "program": meta.get("program"),
+                "degree_level": meta.get("degree_level"),
+                "verified_at": meta.get("verified_at"),
+            }
+
+        def compact(value: str) -> str:
+            return " ".join(normalize_arabic(value).split())
+
+        def identity_signature(value: str) -> str:
+            """Stable source/title/answer prefix surviving field projection.
+
+            Structured projection, resource redaction and context trimming can
+            change an evidence string after retrieval. Exact text lookup then
+            loses its canonical ID even though the source record is still
+            visibly present. A short semantic-free signature restores only
+            observability; it never changes ranking or answer evidence.
+            """
+            lines = []
+            for raw in value.splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                if line.startswith((
+                    "[chunk_id:", "[المقطع ", "[سياق السجل الأب]",
+                    "النطاق:", "ملاحظات:", "التواصل:", "المصدر:",
+                    "السريان:", "بيانات منظمة:", "data.",
+                )):
+                    continue
+                lines.append(line)
+                # Source + title + first answer line are sufficiently specific.
+                if len(lines) >= 3:
+                    break
+            if len(lines) < 2:
+                return ""
+            if len(lines) >= 3:
+                lines[2] = lines[2][:180]
+            return compact("\n".join(lines))
+
         with self._state_lock:
             lookup = {
                 record.text: record
@@ -526,37 +585,126 @@ class UploadedFilesStore:
             for name, metas in self._v2_meta.items():
                 for chunk_text, meta in zip(self._chunks.get(name, []), metas):
                     v2_lookup[chunk_text] = (name, meta)
+            known_entries: list[tuple[str, dict, str]] = []
+            known_texts = set()
+            for records in self._chunk_records.values():
+                for record in records:
+                    known_entries.append((
+                        record.text,
+                        record_payload(record),
+                        identity_signature(record.text),
+                    ))
+                    known_texts.add(record.text)
+            for chunk_text, (name, meta) in v2_lookup.items():
+                if chunk_text in known_texts:
+                    continue
+                known_entries.append((
+                    chunk_text,
+                    v2_payload(name, meta),
+                    identity_signature(chunk_text),
+                ))
         result = []
         for chunk in chunks:
             record = lookup.get(chunk)
             if record is not None:
-                result.append({
-                    "chunk_id": record.chunk_id,
-                    "parent_id": record.parent_id,
-                    "source": record.source,
-                    "doc_index": record.doc_index,
-                    "kind": record.kind,
-                    **record.metadata,
-                })
+                result.append(record_payload(record))
                 continue
             v2_hit = v2_lookup.get(chunk)
             if v2_hit is not None:
                 name, meta = v2_hit
-                result.append({
-                    "chunk_id": f"{meta.get('canonical_id')}#chunk0",
-                    "parent_id": meta.get("canonical_id"),
-                    "source": name,
-                    "doc_index": None,
-                    "kind": meta.get("record_type"),
-                    "canonical_id": meta.get("canonical_id"),
-                    "record_type": meta.get("record_type"),
-                    "domain": meta.get("domain"),
-                    "faculty": meta.get("faculty"),
-                    "program": meta.get("program"),
-                    "degree_level": meta.get("degree_level"),
-                    "verified_at": meta.get("verified_at"),
-                })
+                result.append(v2_payload(name, meta))
                 continue
+            # The chunk may be a projected or trimmed envelope containing one
+            # or more original evidence records. Keep one aligned metadata row
+            # for downstream deduplication and expose every constituent inside
+            # it for diagnostics/evaluation.
+            compact_chunk = compact(chunk)
+            matches: list[tuple[int, int, dict]] = []
+            for original, metadata, signature in known_entries:
+                position = chunk.find(original)
+                strength = len(original)
+                if position < 0 and signature:
+                    position = compact_chunk.find(signature)
+                    strength = len(signature)
+                if position >= 0:
+                    matches.append((position, -strength, metadata))
+            matches.sort(key=lambda item: (item[0], item[1]))
+            constituents = []
+            seen_ids = set()
+            for _position, _strength, metadata in matches:
+                identity = (
+                    metadata.get("chunk_id")
+                    or metadata.get("canonical_id")
+                    or (
+                        metadata.get("source"),
+                        metadata.get("doc_index"),
+                        metadata.get("kind"),
+                    )
+                )
+                if identity in seen_ids:
+                    continue
+                seen_ids.add(identity)
+                constituents.append(dict(metadata))
+            if constituents:
+                primary = dict(constituents[0])
+                primary["metadata_match"] = "constituent_signature"
+                primary["constituents"] = constituents
+                primary["canonical_ids"] = list(dict.fromkeys(
+                    str(item.get("canonical_id"))
+                    for item in constituents
+                    if item.get("canonical_id")
+                ))
+                result.append(primary)
+                continue
+            # Structured admission facts are computed from the canonical
+            # programme catalogue, so their displayed text is intentionally
+            # not an original v2 evidence string. Restore observability by
+            # matching only an exact programme + degree inside the same
+            # source. This does not affect retrieval scores or prompt content.
+            if (
+                "نتيجه قبول منظمه" in compact_chunk
+                or "الحد الادني" in compact_chunk
+            ):
+                degree_markers = {
+                    "bachelor": ("بكالوريوس", "bachelor"),
+                    "masters": ("ماجستير", "masters", "master"),
+                    "phd": ("دكتوراه", "phd", "doctorate"),
+                }
+                structured_matches = []
+                for _original, metadata, _signature in known_entries:
+                    if metadata.get("record_type") != "academic_program":
+                        continue
+                    program = compact(str(metadata.get("program") or ""))
+                    source = compact(str(metadata.get("source") or ""))
+                    degree = str(metadata.get("degree_level") or "")
+                    markers = degree_markers.get(degree, (degree,))
+                    if (
+                        not program
+                        or program not in compact_chunk
+                        or (source and source not in compact_chunk)
+                        or (
+                            degree
+                            and not any(
+                                compact(marker) in compact_chunk
+                                for marker in markers if marker
+                            )
+                        )
+                    ):
+                        continue
+                    structured_matches.append(dict(metadata))
+                if structured_matches:
+                    primary = dict(structured_matches[0])
+                    primary["metadata_match"] = "structured_admission_fact"
+                    primary["constituents"] = [
+                        dict(item) for item in structured_matches
+                    ]
+                    primary["canonical_ids"] = list(dict.fromkeys(
+                        str(item.get("canonical_id"))
+                        for item in structured_matches
+                        if item.get("canonical_id")
+                    ))
+                    result.append(primary)
+                    continue
             result.append({
                 "chunk_id": None, "parent_id": None, "source": None,
                 "doc_index": None, "kind": None,

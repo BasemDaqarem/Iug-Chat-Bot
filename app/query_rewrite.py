@@ -263,6 +263,55 @@ def project_requested_exact_resources(
     return projected, removed
 
 
+_SELF_DISCLAIMER_RE = re.compile(
+    r"(?:هذا\s+)?السجل\s+لا\s+(?:يحدد|يجيب\s+عن)\s+([^.\n؛]+)"
+)
+_SELF_DISCLAIMER_STOPWORDS = {
+    "هذا", "السجل", "يحدد", "يجيب", "عن", "جهة", "خطوات", "اصل",
+}
+
+
+def remove_self_disclaimed_chunks(
+    question: str,
+    chunks: list[str],
+) -> tuple[list[str], int]:
+    """Drop evidence that explicitly says it does not answer this topic.
+
+    Neighboring guardrail FAQs are valuable recall candidates, but a record
+    can also contain a scoped disclaimer such as «هذا السجل لا يحدد جهة
+    معادلة المساقات».  If at least two meaningful terms from that disclaimer
+    occur in the current question, keeping the record invites the model to
+    replace an exact procedure with the neighboring general policy.
+    """
+    question_terms = {
+        token
+        for token in tokenize(normalize_arabic(question))
+        if len(token) >= 3 and token not in _SELF_DISCLAIMER_STOPWORDS
+    }
+    if not question_terms:
+        return list(chunks), 0
+    kept: list[str] = []
+    removed = 0
+    for chunk in chunks:
+        disclaims_topic = False
+        normalized = normalize_arabic(chunk)
+        for match in _SELF_DISCLAIMER_RE.finditer(normalized):
+            disclaimer_terms = {
+                token
+                for token in tokenize(match.group(1))
+                if len(token) >= 3
+                and token not in _SELF_DISCLAIMER_STOPWORDS
+            }
+            if len(question_terms & disclaimer_terms) >= 2:
+                disclaims_topic = True
+                break
+        if disclaims_topic:
+            removed += 1
+        else:
+            kept.append(chunk)
+    return kept, removed
+
+
 # نية القبول قد تأتي بلا فعل «يقبلني»: «التخصصات المتاحة لمعدلي 85» —
 # اجتماع (معدل + تخصص/كلية) يكفي دليلاً أن المقصود مفاتيح القبول. فحص احتوائي
 # على النص المطبَّع كي تصمد أمام حروف الجر الملتصقة (لمعدلي، بالتخصصات...).
@@ -1279,6 +1328,10 @@ _ENTITY_INTENT_TAILS = frozenset({
     "معدلات", "المعدلات", "بكالوريوس", "البكالوريوس", "ماجستير",
     "الماجستير", "دكتوراه", "الدكتوراه", "دبلوم", "الدبلوم",
     "لكل", "جميع", "لجميع", "كافه", "كل",
+    # أوصاف الجمهور ليست جزءاً من اسم البرنامج: «الطب البشري للطلاب
+    # والطالبات» يجب أن يطابق برنامج «الطب البشري» نفسه.
+    "طلاب", "الطلاب", "طالبات", "الطالبات", "ذكور", "الذكور",
+    "اناث", "الاناث",
 })
 
 

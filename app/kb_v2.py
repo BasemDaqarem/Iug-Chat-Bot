@@ -471,7 +471,12 @@ def flat_metadata(record: dict) -> dict:
     if isinstance(student_status, (list, tuple)):
         student_status = "، ".join(str(v) for v in student_status)
     raw_level = str(
-        scope.get("degree_level") or data.get("degree_level") or ""
+        data.get("degree_level")
+        if (
+            record.get("record_type") == "academic_program"
+            and data.get("degree_level")
+        )
+        else scope.get("degree_level") or data.get("degree_level") or ""
     ).strip().lower()
     return {
         "canonical_id": record.get("canonical_id"),
@@ -603,6 +608,26 @@ def build_projection(
         record = _clean(raw)
         if not is_indexable(record, today=today):
             continue
+        # Some imported academic-program rows carry a stale degree in
+        # ``scope`` while their title, answer and structured ``data`` agree on
+        # the real degree.  Metadata filtering reads scope first, so the stale
+        # value can hide the exact programme and force an unrelated fallback.
+        # Reconcile only the in-memory projection; the uploaded source record
+        # remains byte-for-byte untouched.
+        if (
+            record.get("record_type") == "academic_program"
+            and (record.get("data") or {}).get("degree_level")
+        ):
+            scope = record.setdefault("scope", {})
+            scope_level = str(scope.get("degree_level") or "").strip().lower()
+            data_level = str(
+                record["data"]["degree_level"]
+            ).strip().lower()
+            if (
+                _DEGREE_LEVEL_MAP.get(scope_level, scope_level)
+                != _DEGREE_LEVEL_MAP.get(data_level, data_level)
+            ):
+                scope["degree_level"] = data_level
         meta = flat_metadata(record)
         version = meta.get("version") or 1
         record_type = str(record.get("record_type") or "")

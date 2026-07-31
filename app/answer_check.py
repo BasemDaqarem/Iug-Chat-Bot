@@ -735,6 +735,198 @@ def unsupported_application_fee_refund_claim(
     return not uncertainty
 
 
+def unresolved_policy_overclaim(
+    answer: str,
+    sources: Iterable[str],
+    *,
+    question: str = "",
+) -> bool:
+    """Preserve an explicit knowledge-gap guard instead of deciding policy.
+
+    Some FAQ records intentionally say that the available data cannot decide
+    whether an exception is allowed, forbidden, required, or not required.
+    A draft that turns that into a categorical yes/no answer is unsupported
+    even when all of its words individually occur in the evidence.
+    """
+    evidence = normalize_arabic("\n".join(sources))
+    guarded = any(mark in evidence for mark in (
+        "عدم وجود سياسه موثقه لا يعني المنع ولا القبول",
+        "لا يمكن من البيانات الحاليه الجزم",
+        "لا يمكن الجزم بان",
+        "لا تحسم الملفات الحاليه",
+        "لا تثبت او تنفي",
+        "لا تتضمن الملفات الحاليه سياسه تثبت او تنفي",
+        "لا تثبت الملفات الحاليه",
+    ))
+    if not guarded:
+        return False
+    # Nearby knowledge-gap records are deliberately kept for recall.  Their
+    # guard must not turn an unrelated procedural/classification question
+    # (for example «كيف أصدق شهادة؟») into an uncertainty response merely
+    # because both records mention a secondary certificate.  Apply this
+    # policy check only to an actual permission/exception question.
+    if question:
+        norm_question = normalize_arabic(question)
+        asks_policy_decision = (
+            "هل" in norm_question
+            or "بديل" in norm_question
+            or "مسموح" in norm_question
+            or "ممنوع" in norm_question
+            or (
+                any(mark in norm_question for mark in (
+                    "كتاب قبول", "اثبات قبول", "خطاب قبول",
+                ))
+                and any(mark in norm_question for mark in (
+                    "سفاره", "فيزا", "تاشيره",
+                ))
+            )
+        )
+        if not asks_policy_decision:
+            return False
+    norm_answer = normalize_arabic(answer)
+    preserves_uncertainty = any(mark in norm_answer for mark in (
+        "لا يمكن الجزم",
+        "لا يمكن تاكيد",
+        "لا تحسم",
+        "لا تحدد",
+        "لا تثبت او تنفي",
+        "غير موثق ما اذا",
+        "لا توجد سياسه موثقه تحدد",
+        "البيانات لا تحسم",
+    ))
+    if preserves_uncertainty:
+        return False
+    categorical = any(mark in norm_answer for mark in (
+        "مسموح",
+        "ممنوع",
+        "لا يسمح",
+        "غير مسموح",
+        "يقبل",
+        "لا يقبل",
+        "غير مقبول",
+        "لا يلزم",
+        "غير مطلوب",
+        "ليس مطلوب",
+        "لا يحتاج",
+        "يشترط",
+        "لا تصدر",
+        "تصدر الجامعه",
+        "للحصول علي كتاب قبول",
+        "للحصول علي اثبات قبول",
+        "يجب عليك طلبه",
+        "اطلبه من",
+    ))
+    return categorical or norm_answer.strip(" .،؛!؟") in {"لا", "نعم"}
+
+
+def missing_personalized_admission_rate_lead(
+    question: str,
+    answer: str,
+) -> bool:
+    """A personalized options list should identify the rate it applied."""
+    constraints = query_rewrite.latest_academic_constraints(question, [])
+    rate = constraints.get("rate")
+    if rate is None:
+        return False
+    personalized = (
+        query_rewrite.is_bare_admission_rate_statement(question)
+        or (
+            query_rewrite.has_admission_intent(question)
+            and query_rewrite.wants_academic_programs(question)
+        )
+    )
+    if not personalized:
+        return False
+    expected = f"{float(rate):g}"
+    lead = answer[:260].translate(_DIGIT_TRANSLATION)
+    return not bool(
+        re.search(rf"(?<![\d.]){re.escape(expected)}(?![\d.])", lead)
+    )
+
+
+_COHORT_SCOPE_RE = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})\s*(?:او\s+|ف)?(اقل|اعل[ىي])"
+)
+_COHORT_RATE_RE = re.compile(
+    r"(?:ال)?معدل(?:ه|ها)?(?:\s+التراكمي)?"
+    r"[^0-9]{0,32}(\d{2,3})\s*%?\s*(?:ف?اعل[ىي])?"
+)
+
+
+def _cohort_rate_thresholds(text: str) -> dict[tuple[str, str], set[int]]:
+    normalized = normalize_arabic(text).translate(_DIGIT_TRANSLATION)
+    scopes = list(_COHORT_SCOPE_RE.finditer(normalized))
+    result: dict[tuple[str, str], set[int]] = {}
+    for index, scope_match in enumerate(scopes):
+        end = (
+            scopes[index + 1].start()
+            if index + 1 < len(scopes) else len(normalized)
+        )
+        segment = normalized[scope_match.end():end]
+        values = {
+            int(match.group(1))
+            for match in _COHORT_RATE_RE.finditer(segment)
+        }
+        if values:
+            direction = (
+                "فأقل" if "اقل" in scope_match.group(2) else "فأعلى"
+            )
+            key = (scope_match.group(1), direction)
+            result.setdefault(key, set()).update(values)
+    return result
+
+
+def contradicted_cohort_rate_thresholds(
+    answer: str, sources: Iterable[str]
+) -> List[str]:
+    """Keep a rate threshold attached to its own student-number cohort."""
+    expected: dict[tuple[str, str], set[int]] = {}
+    for source in sources:
+        for key, values in _cohort_rate_thresholds(source).items():
+            expected.setdefault(key, set()).update(values)
+    claimed = _cohort_rate_thresholds(answer)
+    errors: List[str] = []
+    for key, values in claimed.items():
+        supported = expected.get(key)
+        # Conflicting evidence is handled elsewhere; this guard acts only
+        # where every source agrees on one cohort-specific threshold.
+        if not supported or len(supported) != 1 or values <= supported:
+            continue
+        year, direction = key
+        errors.append(
+            f"{year} {direction}: ذُكر {sorted(values)} "
+            f"والدليل يسند {sorted(supported)}"
+        )
+    return errors
+
+
+_ROUTING_SEQUENCE_RE = re.compile(
+    r"(?:ثم|وبعد ذلك|في النهايه)\s+[^.\n،؛]{0,55}"
+    r"(?:يراجع|تراجع|يرفع|ترفع|يحال|تحال|يحيل|تحيل|"
+    r"يوافق|توافق|يعتمد|تعتمد)"
+)
+
+
+def invented_routing_sequence(
+    answer: str, sources: Iterable[str]
+) -> List[str]:
+    """Reject a made-up approval chain from a routing-only FAQ record."""
+    evidence = normalize_arabic("\n".join(sources))
+    if not any(mark in evidence for mark in (
+        "جهات بدء للمعامله فقط",
+        "توجيه لبدء المعامله",
+        "لا توثق البيانات الحاليه تسلسل المراجعه",
+    )):
+        return []
+    norm_answer = normalize_arabic(answer)
+    invented = []
+    for match in _ROUTING_SEQUENCE_RE.finditer(norm_answer):
+        phrase = match.group(0).strip()
+        if phrase and phrase not in evidence and phrase not in invented:
+            invented.append(phrase)
+    return invented
+
+
 def vague_admission_groups(answer: str, sources: Iterable[str]) -> List[str]:
     """وجود أسماء البرامج في الجدول يمنع اختصارها بـ«جميع البرامج/وغيرها»."""
     source_list = list(sources)
@@ -1518,6 +1710,13 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
             + "؛ ".join(count_errors)
             + " — راجع العدد والقائمة معاً."
         )
+    cohort_rate_errors = contradicted_cohort_rate_thresholds(answer, evidence)
+    if cohort_rate_errors:
+        found.append(
+            "نقلتَ شرط معدل من فئة رقم جامعي إلى فئة أخرى: "
+            + "؛ ".join(cohort_rate_errors)
+            + " — حافظ على كل عتبة معدل داخل صف فئة الرقم الجامعي نفسها."
+        )
     if false_absence_claim(
         answer,
         evidence,
@@ -1545,6 +1744,25 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
             "استنتجتَ حكم استرداد رسوم طلب الالتحاق من إعفاء أو معلومة "
             "مجاورة، مع أن المستخدم دفع فعلاً ولا توجد سياسة استرداد مباشرة "
             "في الدليل — صرّح بأن الاسترداد غير موثق ووجّه للقبول والتسجيل."
+        )
+    if missing_personalized_admission_rate_lead(question, answer):
+        found.append(
+            "قائمة الخيارات الشخصية لم تذكر معدل المستخدم في مقدمتها — ابدأ "
+            "بجملة قصيرة مثل «البرامج التي يتيحها معدل المستخدم المذكور» "
+            "مع نقل الرقم نفسه من السؤال، ثم اعرض القائمة المسندة."
+        )
+    if unresolved_policy_overclaim(answer, evidence, question=question):
+        found.append(
+            "حوّلتَ غياب سياسة موثقة إلى حكم قطعي بالسماح أو المنع أو عدم "
+            "الاشتراط — قل إن البيانات الحالية لا تحسم الحكم، ثم اذكر جهة "
+            "التحقق الواردة في الدليل."
+        )
+    routing_sequence = invented_routing_sequence(answer, evidence)
+    if routing_sequence:
+        found.append(
+            "أضفتَ سلسلة مراجعة/إحالة/موافقة إلى سجل يحدد جهة بدء المعاملة "
+            "فقط: " + "، ".join(routing_sequence)
+            + " — اذكر جهة البدء ولا تستنتج من عندك من يراجع أو يعتمد نهائياً."
         )
     broken = violated_exclusions(answer, excluded)
     if broken:

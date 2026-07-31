@@ -871,7 +871,14 @@ class IUGChatbot:
             # (person_role/person_role_directory) يُصلح عمادات الخدمات لكنه
             # يُجوّع فرع البريد في الأسئلة المركّبة («مين العميد وشو ايميل
             # الكلية؟») فتتحول من ناجحة إلى مرفوضة — جُرّب وسُحب 2026-07-29.
-            "procedures": ["procedure", "payment_method", "faq"],
+            # إجراءات القبول الخارجية (التصديق/المعادلة/تصنيف الشهادة)
+            # محفوظة أيضاً كسجلات admission_knowledge/admission_rule. حصر
+            # الحقل في procedure/faq كان يخفي الدليل المطابق ثم يسمح لسجل
+            # FAQ جديد قريب لغوياً أن يحتل السياق.
+            "procedures": [
+                "procedure", "payment_method", "faq",
+                "admission_knowledge", "admission_rule",
+            ],
             "documents": ["procedure", "faq", "admission_rule"],
             "requirements": [
                 "academic_program", "program_catalog", "admission_rule",
@@ -1247,7 +1254,8 @@ class IUGChatbot:
             "أنت طبقة الصياغة النهائية لمساعد الجامعة. أجب بالعربية بإيجاز. "
             "المادة الموثوقة أدناه هي المصدر الوحيد المسموح؛ لا تضف رقماً أو "
             "اسماً أو رابطاً أو إجراءً غير موجود فيها. أجب عن المطلوب وحده "
-            "ولا تضف خدمة أو نفيًا أو مثالاً لم يسأل عنه المستخدم. "
+            "ولا تضف خدمة أو نفيًا أو مثالاً لم يسأل عنه المستخدم. لا تكرر "
+            "السؤال ولا تكتب عنواناً مثل «السؤال». "
         )
         if strict:
             system += (
@@ -1446,6 +1454,7 @@ class IUGChatbot:
         issues = answer_issues(answer)
         post_retry_issues: list[str] = []
         safe_llm_fallback = False
+        gap_phrasing_question = question
 
         def _is_workflow_status_issue(issue: str) -> bool:
             """Distinguish a fabricated save/submission status from a UI label.
@@ -1463,6 +1472,9 @@ class IUGChatbot:
             )
             unresolved_refund_policy = any(
                 "حكم استرداد رسوم طلب الالتحاق" in issue for issue in issues
+            )
+            unresolved_knowledge_gap = any(
+                "غياب سياسة موثقة" in issue for issue in issues
             )
             source_metadata_gap = (
                 query_rewrite.is_source_metadata_followup(question)
@@ -1483,6 +1495,34 @@ class IUGChatbot:
                 _is_workflow_status_issue(issue) for issue in issues
             )
             normalized_question = normalize_arabic(question)
+            visa_letter_gap_question = (
+                any(
+                    marker in normalized_question
+                    for marker in (
+                        "كتاب قبول", "اثبات قبول", "خطاب قبول",
+                    )
+                )
+                and any(
+                    marker in normalized_question
+                    for marker in ("سفاره", "فيزا", "تاشيره")
+                )
+            )
+            if visa_letter_gap_question:
+                gap_phrasing_question = (
+                    "ما حدود المعلومات الموثقة في بيانات الجامعة بخصوص "
+                    "كتاب أو إثبات القبول للسفارة والفيزا، وما جهة التحقق؟"
+                )
+            elif unresolved_knowledge_gap:
+                # A yes/no wording tempts smaller models to turn an explicit
+                # knowledge gap into a categorical decision even when the
+                # repair evidence forbids that.  Keep the user's subject in
+                # view, but ask the phrasing model for the documented boundary
+                # instead of asking it to decide the policy again.
+                gap_phrasing_question = (
+                    "اشرح حدود ما تثبته البيانات الحالية وما لا تحسمه بشأن "
+                    "الحالة الآتية، ثم اذكر جهة التحقق دون حكم بنعم أو لا: "
+                    f"{question}"
+                )
             workflow_status_question = any(
                 marker in normalized_question
                 for marker in (
@@ -1504,7 +1544,10 @@ class IUGChatbot:
                     "المستخدم إلى عمادة القبول والتسجيل لحسم معاملته."
                 )
                 answer = self._safe_llm_answer(
-                    question,
+                    (
+                        gap_phrasing_question
+                        if unresolved_knowledge_gap else question
+                    ),
                     safe_evidence,
                     max_tokens=generation_max_tokens,
                     strict=True,
@@ -1520,7 +1563,39 @@ class IUGChatbot:
                     "كان المستخدم يحتاج كتاب قبول فيراجع القبول والتسجيل."
                 )
                 answer = self._safe_llm_answer(
-                    question,
+                    (
+                        gap_phrasing_question
+                        if unresolved_knowledge_gap else question
+                    ),
+                    safe_evidence,
+                    max_tokens=generation_max_tokens,
+                    strict=True,
+                )
+                generation_count += 1
+                safe_llm_fallback = True
+                post_retry_issues = answer_issues(answer)
+            elif unresolved_knowledge_gap:
+                safe_evidence = (
+                    (
+                        "صغ جواباً يذكر صراحةً كتاب/إثبات القبول للسفارة أو "
+                        "الفيزا، ويقول إن البيانات الحالية لا يمكنها تأكيد "
+                        "ما إذا كانت الجامعة تصدره. لا تبدأ بنعم أو لا. وجّه "
+                        "السائل إلى عمادة القبول والتسجيل للتحقق، ولا تقل إن "
+                        "الكتاب يصدر أو إنه لا يصدر، ولا تخترع طريقة أو حقولاً."
+                    )
+                    if visa_letter_gap_question
+                    else (
+                        "المعنى الوحيد المسموح في الجواب: لا يمكن تأكيد الحكم "
+                        "الذي يسأل عنه المستخدم من البيانات الحالية؛ غياب "
+                        "السياسة لا يثبت النعم ولا النفي. ابدأ صراحةً بعبارة "
+                        "«لا يمكن تأكيد… من البيانات الحالية»، ثم وجّه المستخدم "
+                        "إلى الجهة المختصة الواردة في الأدلة للتحقق. لا تقل "
+                        "«نعم» أو «لا»، ولا تثبت السماح أو المنع أو قبول البديل "
+                        "أو الاشتراط، ولا تضف حقولاً أو خطوات من الذاكرة."
+                    )
+                )
+                answer = self._safe_llm_answer(
+                    gap_phrasing_question,
                     safe_evidence,
                     max_tokens=generation_max_tokens,
                     strict=True,
@@ -1556,7 +1631,10 @@ class IUGChatbot:
                     )
                 )
                 answer = self._safe_llm_answer(
-                    question,
+                    (
+                        gap_phrasing_question
+                        if unresolved_knowledge_gap else question
+                    ),
                     safe_evidence,
                     max_tokens=generation_max_tokens,
                     strict=True,
@@ -1689,6 +1767,22 @@ class IUGChatbot:
                     self._source_metadata_fallback(prepared["chunks"])
                     if query_rewrite.is_source_metadata_followup(question)
                     else (
+                        (
+                            "اذكر كتاب/إثبات القبول للسفارة أو الفيزا حرفياً، "
+                            "وقل إن البيانات الحالية لا يمكنها تأكيد ما إذا "
+                            "كانت الجامعة تصدره، ثم وجّه إلى عمادة القبول "
+                            "والتسجيل. لا تقل نعم أو لا ولا تثبت الإصدار."
+                        )
+                        if visa_letter_gap_question
+                        else (
+                            "ابدأ حرفياً بمعنى: «لا يمكن تأكيد الحكم المطلوب "
+                            "من البيانات الحالية». لا تستخدم نعم أو لا، ولا "
+                            "تثبت الإصدار أو السماح أو المنع أو الاشتراط. "
+                            "اختم فقط بطلب التحقق من الجهة المختصة."
+                        )
+                    )
+                    if unresolved_knowledge_gap
+                    else (
                         "المتاح فقط: لا توجد علامة واجهة موثقة للحفظ أو "
                         "الإرسال. اطلب من المستخدم مراجعة طلبه في البوابة، "
                         "ثم التواصل مع عمادة القبول والتسجيل إذا بقي الأمر "
@@ -1709,7 +1803,10 @@ class IUGChatbot:
                     )
                 )
                 answer = self._safe_llm_answer(
-                    question,
+                    (
+                        gap_phrasing_question
+                        if unresolved_knowledge_gap else question
+                    ),
                     safe_evidence,
                     max_tokens=generation_max_tokens,
                     strict=True,
@@ -1948,13 +2045,31 @@ class IUGChatbot:
             ] if resolved_ids else []
             if not supported and contract_metadata.get("sufficient"):
                 supported = list(prepared["chunks"])
-            if supported:
+            knowledge_gap_remaining = any(
+                "غياب سياسة موثقة" in issue
+                for issue in post_retry_issues
+            )
+            if knowledge_gap_remaining:
                 safe_evidence = (
-                    "أجب فقط بما تثبته الأدلة التالية حرفياً، وصرّح نصاً بأن "
-                    "بقية المطلوب غير موثق في بيانات الجامعة الحالية دون "
-                    "تخمينه ودون اختراع قيمة أو رابط أو خطوة:\n\n"
-                    + "\n\n".join(supported)
+                    "اذكر موضوع السؤال نفسه، وقل صراحةً إن البيانات الحالية "
+                    "لا يمكنها تأكيد الحكم، ثم وجّه إلى الجهة المختصة. لا "
+                    "تستخدم نعم أو لا، ولا تثبت الإصدار أو السماح أو المنع."
                 )
+            elif supported:
+                if contract_metadata.get("missing_fields"):
+                    safe_evidence = (
+                        "أجب فقط بما تثبته الأدلة التالية حرفياً، وصرّح نصاً "
+                        "بأن بقية المطلوب غير موثق في بيانات الجامعة الحالية "
+                        "دون تخمينه ودون اختراع قيمة أو رابط أو خطوة:\n\n"
+                        + "\n\n".join(supported)
+                    )
+                else:
+                    safe_evidence = (
+                        "أجب فقط بما تثبته الأدلة التالية حرفياً. المطلوب "
+                        "مسند فيها؛ لا تضف عبارة عامة تزعم أن بقية المطلوب "
+                        "غير موثق، ولا تخترع قيمة أو رابطاً أو خطوة:\n\n"
+                        + "\n\n".join(supported)
+                    )
             else:
                 safe_evidence = (
                     "المعلومة المطلوبة غير موثقة في بيانات الجامعة الحالية. "
@@ -1962,7 +2077,11 @@ class IUGChatbot:
                     "والتسجيل (regist@iugaza.edu.ps) دون اختراع أي معلومة."
                 )
             answer = self._safe_llm_answer(
-                question,
+                (
+                    gap_phrasing_question
+                    if knowledge_gap_remaining
+                    else question
+                ),
                 safe_evidence,
                 max_tokens=generation_max_tokens,
                 strict=True,
@@ -3175,6 +3294,7 @@ class IUGChatbot:
 
         registration_stage_filter_applied = False
         exact_resources_removed = 0
+        self_disclaimed_removed = 0
 
         def _filter_registration_stage(values: list[str]) -> list[str]:
             nonlocal registration_stage_filter_applied
@@ -3187,6 +3307,13 @@ class IUGChatbot:
             return filtered
 
         relevant_chunks = _filter_registration_stage(relevant_chunks)
+        relevant_chunks, removed_disclaimers = (
+            query_rewrite.remove_self_disclaimed_chunks(
+                base_question,
+                relevant_chunks,
+            )
+        )
+        self_disclaimed_removed += removed_disclaimers
 
         # ── وعي المرحلة الأكاديمية ──
         # سجلات رسوم الدراسات العليا (65 سجلاً غنياً بكلمات «برامج/تخصصات»)
@@ -3337,6 +3464,13 @@ class IUGChatbot:
                     search_question, relevant_chunks
                 )
             relevant_chunks = _filter_registration_stage(relevant_chunks)
+            relevant_chunks, removed_disclaimers = (
+                query_rewrite.remove_self_disclaimed_chunks(
+                    base_question,
+                    relevant_chunks,
+                )
+            )
+            self_disclaimed_removed += removed_disclaimers
 
         # Exact identifiers are projected by claim.  A procedural question
         # that did not request a link/contact must not expose malformed or
@@ -3553,6 +3687,13 @@ class IUGChatbot:
                     )
                 extra_chunks = _filter_excluded_chunks(extra_chunks)
                 extra_chunks = _filter_registration_stage(extra_chunks)
+                extra_chunks, removed_disclaimers = (
+                    query_rewrite.remove_self_disclaimed_chunks(
+                        base_question,
+                        extra_chunks,
+                    )
+                )
+                self_disclaimed_removed += removed_disclaimers
                 extra_chunks, retry_resources_removed = (
                     query_rewrite.project_requested_exact_resources(
                         extra_chunks,
@@ -3609,6 +3750,93 @@ class IUGChatbot:
             max_chars=context_budget,
         )
         dynamic_instructions: list[str] = []
+        normalized_validation_evidence = [
+            normalize_arabic(chunk) for chunk in validation_chunks
+        ]
+        uncertainty_guardrail_evidence = any(
+            any(marker in normalized for marker in (
+                "عدم وجود سياسه موثقه لا يعني المنع ولا القبول",
+                "لا يمكن من البيانات الحاليه الجزم",
+                "لا يمكن الجزم بان",
+                "لا تحسم الملفات الحاليه",
+                "لا تثبت او تنفي",
+            ))
+            for normalized in normalized_validation_evidence
+        )
+        policy_decision_question = any(
+            marker in normalize_arabic(question)
+            for marker in ("هل", "بديل", "مسموح", "ممنوع")
+        ) or (
+            any(
+                marker in normalize_arabic(question)
+                for marker in ("كتاب قبول", "اثبات قبول", "خطاب قبول")
+            )
+            and any(
+                marker in normalize_arabic(question)
+                for marker in ("سفاره", "فيزا", "تاشيره")
+            )
+        )
+        if uncertainty_guardrail_evidence and policy_decision_question:
+            dynamic_instructions.append(
+                "الدليل يصرّح بأن الحكم غير موثق: قل بوضوح إن البيانات لا "
+                "تحسم السماح أو المنع، ولا تحوّل غياب السياسة إلى «مسموح» "
+                "أو «ممنوع» أو إلى نفي شرط. إذا ذكر الدليل متطلباً عاماً "
+                "موثقاً مرتبطاً بالحالة فاذكره قبل بيان الاستثناء غير "
+                "المحسوم، ثم اذكر جهة التحقق الواردة."
+            )
+        norm_program_overview = normalize_arabic(question)
+        general_program_overview = bool(
+            any(
+                claim.canonical_field == "programs"
+                for claim in plan.claims
+            )
+            and any(marker in norm_program_overview for marker in (
+                "معلومات", "نبذه", "نبذة", "تفاصيل عامه", "تفاصيل عامة",
+            ))
+            and not any(marker in norm_program_overview for marker in (
+                "مختبر", "معمل", "مرافق", "تجهيزات",
+            ))
+        )
+        if general_program_overview:
+            dynamic_instructions.append(
+                "السائل طلب معلومات عامة عن برنامج محدد: ابدأ باسم البرنامج "
+                "كما ورد في سجل البرنامج الأكاديمي المطابق، ثم انقل الحقول "
+                "المتاحة مثل الكلية والمرحلة ورسوم الساعة وفروع الثانوية "
+                "ومفتاح القبول. لا تجعل غياب قائمة المختبرات محور الجواب ما "
+                "لم يطلبها."
+            )
+        max_hours_table_evidence = bool(
+            any(
+                marker in normalize_arabic(question)
+                for marker in ("الحد الاقصى للساعات", "الحد الاعلى للساعات")
+            )
+            and any("2017" in value and "2018" in value
+                    for value in normalized_validation_evidence)
+        )
+        if max_hours_table_evidence:
+            dynamic_instructions.append(
+                "جدول الحد الأقصى للساعات يفصل فئات الرقم الجامعي وشروط "
+                "المعدل: انقل كل فئة وشرطها من السطر نفسه، ولا تنقل عتبة "
+                "المعدل من فئة إلى أخرى أو تدمج صفين."
+            )
+        if admission_table and active_constraints.get("rate") is not None:
+            dynamic_instructions.append(
+                "ابدأ الجواب بجملة قصيرة قبل القائمة تذكر معدل المستخدم "
+                f"نفسه ({active_constraints['rate']:g}%) وتوضح أن القائمة "
+                "هي البرامج أو الكليات التي يحقق مفتاحها بهذا المعدل. لا "
+                "تحذف الرقم من المقدمة."
+            )
+        if (
+            "معادله المساقات" in normalize_arabic(question)
+            or "معادله مساق" in normalize_arabic(question)
+        ):
+            dynamic_instructions.append(
+                "السؤال عن معادلة المساقات تحديداً: استخدم دليل معادلة "
+                "المساقات والـFAQ المطابق، وابدأ الجواب بعبارة «معادلة "
+                "المساقات». تجاهل أي سجل يصرّح بنفسه أنه لا يحدد جهة معادلة "
+                "المساقات، ولا تستبدل الدليل المطابق بسياسة الاستثناءات "
+                "الأكاديمية العامة."
+            )
         if safety_directive:
             dynamic_instructions.extend([
                 safety_directive,
@@ -3945,6 +4173,7 @@ class IUGChatbot:
             ),
             "list_scope_followup": list_scope_followup,
             "exact_resources_removed": exact_resources_removed,
+            "self_disclaimed_removed": self_disclaimed_removed,
             "context_chunk_count": len(prompt_chunks),
             "context_chars_before_pack": sum(map(len, validation_chunks)),
             "context_chars_after_pack": sum(map(len, prompt_chunks)),
