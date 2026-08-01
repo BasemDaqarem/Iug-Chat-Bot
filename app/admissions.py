@@ -145,6 +145,23 @@ def _year_from(node: dict, inherited: str) -> str:
     for key in ("effective_year", "academic_year", "year"):
         if value := _scalar(node.get(key)):
             return value
+    # Some canonical programme records keep the effective academic year in
+    # their authoritative answer text instead of a dedicated year field.  A
+    # year-qualified query used to filter those facts out even though the
+    # exact year was present in the record.  Infer only when the record has a
+    # single unambiguous academic year; explicit fields above always win and
+    # records that mention multiple years remain intentionally unqualified.
+    answer_text = _scalar(node.get("answer_text"))
+    if answer_text:
+        academic_years = list(dict.fromkeys(
+            f"{start}/{end}"
+            for start, end in re.findall(
+                r"(20\d{2})\s*[/\-]\s*(20\d{2})",
+                answer_text,
+            )
+        ))
+        if len(academic_years) == 1:
+            return academic_years[0]
     return inherited
 
 

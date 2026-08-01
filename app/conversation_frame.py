@@ -381,7 +381,7 @@ _ACADEMIC_ENTITY_MARKERS = (
     "شريعه", "شريعة", "اقتصاد", "تكنولوجيا", "بكالوريوس", "ماجستير",
 )
 _ENTITY_NOISE_TOKENS = {
-    "ما", "وما", "ماذا", "وماذا", "كم", "وكم", "كيف", "وكيف", "هل",
+    "ما", "وما", "ماذا", "وماذا", "كم", "وكم", "كام", "وكام", "كيف", "وكيف", "هل",
     "وهل", "متى", "ومتى", "اين", "وين", "من", "مين", "شو", "وشو",
     "ايش", "وايش", "اعطني", "اعطيني", "اريد", "بدي", "ممكن",
     "يمكن", "التي", "الذي", "اذا", "كان", "تكون", "عن", "في", "على",
@@ -756,6 +756,16 @@ def _latest_academic_anchor(history: list) -> str | None:
 def _academic_entity_phrase(text: str | None) -> str | None:
     if not text:
         return None
+    normalized_text = normalize_arabic(text)
+    medicine_context = bool(
+        re.search(r"(?:^|\s)(?:ال)?طب(?:\s|$)", normalized_text)
+    )
+    medicine_only_noise = {
+        # لا نزيل هذه الكلمات عالمياً؛ قد تكون مهمة لاسترجاع أسئلة الشهادات.
+        # في سؤال طب مُسمّى هي سياق للسؤال وليست جزءاً من اسم البرنامج.
+        "استطيع", "تستطيع", "يستطيع", "نستطيع", "التقدم",
+        "توجيهي", "التوجيهي", "ثانويه", "الثانويه",
+    }
     values = []
     for token in tokenize(text):
         normalized = normalize_arabic(token)
@@ -766,7 +776,12 @@ def _academic_entity_phrase(text: str | None) -> str | None:
         elif (
             normalized.startswith("ل")
             and len(normalized) >= 4
-            and _academic_context(normalized[1:])
+            and (
+                _academic_context(normalized[1:])
+                or (medicine_context and normalized[1:] in {
+                    "توجيهي", "التوجيهي", "ثانويه", "الثانويه",
+                })
+            )
         ):
             normalized = normalized[1:]
         elif normalized.startswith("و") and len(normalized) > 4:
@@ -777,6 +792,7 @@ def _academic_entity_phrase(text: str | None) -> str | None:
             (len(normalized) < 3 and normalized not in {"it", "cs", "ai", "طب"})
             or normalized.isdigit()
             or normalized in _ENTITY_NOISE_TOKENS
+            or (medicine_context and normalized in medicine_only_noise)
             or normalized in values
         ):
             continue

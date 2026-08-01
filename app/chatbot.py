@@ -2840,6 +2840,7 @@ class IUGChatbot:
             )
         structured_chunks: list[str] = []
         structured_source: str | None = None
+        admission_textual_support_count = 0
 
         trusted_answer = self._trusted_direct_answer(question)
         if trusted_answer:
@@ -2886,6 +2887,15 @@ class IUGChatbot:
                     + admission.answer
                 )
                 structured_chunks.extend(admission.top_chunks)
+                # A structured percentage can be only a preliminary gate for
+                # a competitive programme.  Keep the exact resolved record's
+                # bounded narrative (aptitude test, competition, etc.) even
+                # when the agent correctly skips a redundant broad search.
+                structured_support = (
+                    self._uploaded.admission_textual_support(admission)
+                )
+                structured_chunks.extend(structured_support)
+                admission_textual_support_count = len(structured_support)
                 structured_source = "structured_admission_llm"
                 # Exact structured evidence may let the bounded agent skip a
                 # redundant general search for a single-field question.
@@ -2946,7 +2956,6 @@ class IUGChatbot:
         admission_table = False
         admission_digest = False
         admission_faculties: list[str] = []
-        admission_textual_support_count = 0
         rerank_guard_passed = False
         rerank_attempted = False
         rerank_status = "not_requested"
@@ -3218,7 +3227,10 @@ class IUGChatbot:
                         # الشرط النصي المتاح حالياً هو طب/علمي؛ لا نحقنه
                         # في سؤال أدبي فيعيد جذب النموذج إلى الفرع القديم.
                         textual_support = []
-                    admission_textual_support_count = len(textual_support)
+                    admission_textual_support_count = max(
+                        admission_textual_support_count,
+                        len(textual_support),
+                    )
                     focused_set = set(all_focused)
                     list_from_digest = (
                         query_rewrite.has_admission_intent(base_question)
@@ -3766,6 +3778,28 @@ class IUGChatbot:
         normalized_validation_evidence = [
             normalize_arabic(chunk) for chunk in validation_chunks
         ]
+        competitive_preliminary_gate = bool(
+            any(
+                claim.canonical_field == "admission_cutoff"
+                for claim in plan.claims
+            )
+            and any(
+                "اختبار القدرات" in value
+                and "تنافسي" in value
+                and any(
+                    marker in value
+                    for marker in ("للتقدم", "تقديم الطلب", "شرط للتقدم")
+                )
+                for value in normalized_validation_evidence
+            )
+        )
+        if competitive_preliminary_gate:
+            dynamic_instructions.append(
+                "الدليل يصف النسبة كحد أدنى للتقدم قبل اختبار في قبول "
+                "تنافسي: لا تختصرها إلى قبول نهائي. اذكر في الجواب نفسه "
+                "أنها للتقدم، واختبار القدرات، وأن القبول النهائي تنافسي "
+                "أو غير مضمون، وانقل الفرع وطريقة الاحتساب إن وردا في الدليل."
+            )
         uncertainty_guardrail_evidence = any(
             any(marker in normalized for marker in (
                 "عدم وجود سياسه موثقه لا يعني المنع ولا القبول",

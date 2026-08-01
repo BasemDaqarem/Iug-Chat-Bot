@@ -12,7 +12,13 @@ from app.conversation_frame import (
     CONTEXT_INDEPENDENT,
     build_query_plan,
 )
-from app.admissions import AdmissionFact
+from app.admissions import (
+    AdmissionFact,
+    AdmissionResolution,
+    extract_admission_facts,
+)
+from app.chunking import ChunkRecord
+from app import answer_check
 from app.rbac import Principal
 from app.uploaded_files import UploadedFilesStore
 
@@ -212,6 +218,143 @@ def test_named_program_and_unfiltered_admission_questions_keep_textual_support()
         targeted_digest=False,
         rate=None,
     )
+
+
+def test_admission_year_is_inferred_from_one_unambiguous_answer_year():
+    docs = [{
+        "faculty_name": "كلية الطب",
+        "program_name": "الطب البشري",
+        "degree": "بكالوريوس",
+        "answer_text": (
+            "الحد الأدنى للتقدم لكلية الطب للعام 2026/2027 هو 90%."
+        ),
+        "admission_criteria": {
+            "min_high_school_percentage": 90,
+            "allowed_high_school_branches": ["علمي"],
+        },
+    }]
+
+    facts = extract_admission_facts("academic_programs", docs)
+
+    assert facts
+    assert {fact.effective_year for fact in facts} == {"2026/2027"}
+
+
+def test_admission_year_is_not_guessed_when_answer_mentions_two_years():
+    docs = [{
+        "faculty_name": "كلية الطب",
+        "program_name": "الطب البشري",
+        "degree": "بكالوريوس",
+        "answer_text": "مقارنة 2025/2026 مع 2026/2027.",
+        "admission_criteria": {
+            "min_high_school_percentage": 90,
+            "allowed_high_school_branches": ["علمي"],
+        },
+    }]
+
+    facts = extract_admission_facts("academic_programs", docs)
+
+    assert facts
+    assert {fact.effective_year for fact in facts} == {""}
+
+
+def test_structured_competitive_fact_keeps_exact_record_narrative():
+    store = UploadedFilesStore()
+    fact = AdmissionFact(
+        faculty="كلية الطب",
+        program="الطب البشري",
+        degree="بكالوريوس",
+        branches=("علمي",),
+        min_percentage=90,
+        source="academic_programs",
+        path="doc[7].data.admission_criteria.min_high_school_percentage",
+        effective_year="2026/2027",
+        doc_index=7,
+    )
+    matching = ChunkRecord(
+        text=(
+            "الحد الأدنى للتقدم 90%. يتيح تقديم الطلب ودخول اختبار "
+            "القدرات، والقبول النهائي تنافسي."
+        ),
+        chunk_id="medicine#chunk0",
+        parent_id="medicine#parent",
+        source="academic_programs",
+        doc_index=7,
+        kind="overview",
+        parent_text="",
+        metadata={},
+    )
+    unrelated = ChunkRecord(
+        text="برنامج آخر بحد أدنى رقمي فقط.",
+        chunk_id="other#chunk0",
+        parent_id="other#parent",
+        source="academic_programs",
+        doc_index=8,
+        kind="overview",
+        parent_text="",
+        metadata={},
+    )
+    store._chunk_records = {"academic_programs": [matching, unrelated]}
+    resolution = AdmissionResolution("الطب: 90%", (fact,))
+
+    support = store.admission_textual_support(resolution)
+
+    assert support == [matching.text]
+
+
+def test_competitive_preliminary_threshold_requires_full_current_caveat():
+    source = (
+        "الحد الأدنى للتقدم للعام 2026/2027 هو 90% للفرع العلمي. "
+        "يتيح تقديم الطلب ودخول اختبار القدرات، والقبول النهائي تنافسي."
+    )
+    incomplete = "مفتاح الطب للعام 2026/2027 هو 90% للفرع العلمي."
+    complete = (
+        "الحد الأدنى للتقدم هو 90% للفرع العلمي، ويتيح تقديم الطلب ودخول "
+        "اختبار القدرات، ولا يعني القبول النهائي؛ فالقبول تنافسي."
+    )
+
+    assert answer_check.missing_competitive_admission_caveat(
+        "كم مفتاح قبول الطب؟", incomplete, [source]
+    )
+    assert not answer_check.missing_competitive_admission_caveat(
+        "كم مفتاح قبول الطب؟", complete, [source]
+    )
+    issues = answer_check.problems(
+        incomplete,
+        sources=[source],
+        excluded=[],
+        asked_level="bachelor",
+        question="كم مفتاح قبول الطب؟",
+        entity_terms=["الطب"],
+        evidence_sufficient=True,
+    )
+    assert any("الحد الأدنى للتقدم" in issue for issue in issues)
+    assert all("91%" not in issue and "2025/2026" not in issue for issue in issues)
+
+
+def test_dialect_cutoff_question_keeps_only_the_program_as_entity():
+    frame, plan = build_query_plan(
+        "تنسيق الطب كام لتوجيهي 2026/2027؟",
+        [],
+    )
+
+    [claim] = plan.claims
+    assert frame.degree_level == "bachelor"
+    assert claim.canonical_field == "admission_cutoff"
+    assert claim.entity == "الطب"
+    assert plan.is_list_question is False
+
+
+def test_named_eligibility_question_does_not_put_verbs_in_program_entity():
+    frame, plan = build_query_plan(
+        "معدلي 89% هل أستطيع التقدم لكلية الطب؟",
+        [],
+    )
+
+    [claim] = plan.claims
+    assert frame.rate == 89
+    assert claim.canonical_field == "admission_cutoff"
+    assert claim.entity == "الطب"
 
 
 def test_rate_filtered_digest_keeps_program_names_for_the_llm():

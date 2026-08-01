@@ -459,8 +459,13 @@ CASES = [
         "regression",
         "كم مفتاح قبول الطب البشري للطلاب والطالبات؟",
         expected_ids=["academic_program_9e36358d3252"],
-        answer_groups=[["الطب البشري"], ["95"]],
-        forbidden_answer=["92", "93"],
+        answer_groups=[
+            ["الطب البشري"],
+            ["90"],
+            ["اختبار القدرات"],
+            ["تنافسي", "لا يضمن القبول", "لا يعني القبول النهائي"],
+        ],
+        forbidden_answer=["92", "93", "95"],
         max_metadata_rank=5,
     ),
     case(

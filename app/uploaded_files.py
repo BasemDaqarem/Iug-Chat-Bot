@@ -871,6 +871,69 @@ class UploadedFilesStore:
             log.warning("⚠️  Structured admission lookup failed: %s", exc)
             return None
 
+    def admission_textual_support(
+        self,
+        resolution: AdmissionResolution,
+        *,
+        max_chunks: int = 2,
+    ) -> List[str]:
+        """Return bounded narrative evidence for the exact resolved facts.
+
+        Numeric admission facts deliberately stay compact.  Some programmes,
+        however, attach an additional competitive step or aptitude test to
+        that number.  When structured lookup short-circuits general search,
+        retain the matching source record's narrative so the answer model does
+        not present a preliminary threshold as final admission.  Selection is
+        by source + raw document index, never by a broad semantic search.
+        """
+        if max_chunks <= 0 or not resolution.facts:
+            return []
+
+        narrative_markers = (
+            "تنافسي",
+            "تنافسيه",
+            "اختبار القدرات",
+            "شرط للتقدم",
+            "لا يضمن القبول",
+            "لا يعني القبول النهائي",
+            "لا يوجد معدل ثابت",
+            "حسب المنافسه",
+        )
+        wanted = list(dict.fromkeys(
+            (fact.source, fact.doc_index)
+            for fact in resolution.facts
+            if fact.source and fact.doc_index >= 0
+        ))
+        support: List[str] = []
+        with self._state_lock:
+            for source, doc_index in wanted:
+                records = self._chunk_records.get(source, [])
+                candidates = [
+                    record.text
+                    for record in records
+                    if record.doc_index == doc_index
+                ]
+                if not candidates:
+                    candidates = [
+                        chunk
+                        for chunk, candidate_doc_index in zip(
+                            self._chunks.get(source, []),
+                            self._chunk_doc_indexes.get(source, []),
+                        )
+                        if candidate_doc_index == doc_index
+                    ]
+                for chunk in candidates:
+                    normalized = normalize_arabic(chunk)
+                    if not any(
+                        marker in normalized for marker in narrative_markers
+                    ):
+                        continue
+                    if chunk not in support:
+                        support.append(chunk)
+                    if len(support) >= max_chunks:
+                        return support
+        return support
+
     def list_files(self) -> List[dict]:
         with self._state_lock:
             return [

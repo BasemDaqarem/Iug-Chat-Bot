@@ -1527,6 +1527,32 @@ def missing_competitive_admission_caveat(
     source_blob = normalize_arabic("\n".join(sources))
     if not any(mark in source_blob for mark in ("تنافسي", "يتغير", "متغير")):
         return False
+    norm_answer = normalize_arabic(answer)
+    preliminary_gate = (
+        "اختبار القدرات" in source_blob
+        and any(
+            marker in source_blob
+            for marker in ("للتقدم", "تقديم الطلب", "شرط للتقدم")
+        )
+    )
+    if preliminary_gate:
+        has_application_scope = any(
+            marker in norm_answer
+            for marker in ("للتقدم", "تقديم الطلب", "شرط للتقدم")
+        )
+        has_aptitude_test = "اختبار القدرات" in norm_answer
+        has_final_caveat = any(
+            marker in norm_answer
+            for marker in (
+                "تنافسي",
+                "لا يضمن القبول",
+                "لا يعني القبول النهائي",
+                "القبول النهائي ليس مضمون",
+            )
+        )
+        return not (
+            has_application_scope and has_aptitude_test and has_final_caveat
+        )
     source_years = [
         (int(m.group(1)), int(m.group(2)))
         for m in _ACADEMIC_YEAR_RE.finditer(source_blob)
@@ -1534,7 +1560,6 @@ def missing_competitive_admission_caveat(
     if not source_years:
         return False
     latest_source_year = max(source_years)
-    norm_answer = normalize_arabic(answer)
     answer_years = [
         (int(m.group(1)), int(m.group(2)))
         for m in _ACADEMIC_YEAR_RE.finditer(norm_answer)
@@ -1981,9 +2006,9 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
         )
     if missing_competitive_admission_caveat(question, answer, evidence):
         found.append(
-            "عرضتَ مفتاح الطب التنافسي المؤرخ كأنه رقم ثابت — اذكر أن 91% "
-            "هو مرجع عام 2025/2026 فقط، وأن المفتاح تنافسي ومتغير ولا يضمن "
-            "القبول النهائي."
+            "عرضتَ شرط التقدم أو مفتاح الطب كأنه قبول نهائي ثابت — ارجع إلى "
+            "أحدث دليل ظاهر، وميّز بين الحد الأدنى للتقدم وأي اختبار مطلوب "
+            "وبين القبول النهائي التنافسي؛ لا تستخدم نسبة أو سنة قديمة."
         )
     if wrong_external_certificate_order(question, answer, evidence):
         found.append(
