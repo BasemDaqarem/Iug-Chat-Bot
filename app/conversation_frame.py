@@ -260,7 +260,10 @@ def _active_topic(question: str, history: list) -> str | None:
 def _reference(question: str, history: list) -> str | None:
     tokens = set(tokenize(question))
     reference_tokens = {normalize_arabic(word) for word in _REFERENCE_WORDS}
-    if not tokens.intersection(reference_tokens):
+    if not (
+        tokens.intersection(reference_tokens)
+        or query_rewrite.is_bare_pronominal_reference(question)
+    ):
         return None
     previous = _fresh_user_turns(history)
     return previous[-1] if previous else None
@@ -1021,6 +1024,13 @@ def _build_claims(
     # الجامعة فيُجاب بعمادة الجودة والتطوير أو يُستوضح عبثاً.
     if query_rewrite.is_authorship_question(question):
         return [], [], []
+    if (
+        query_rewrite.is_bare_pronominal_reference(question)
+        and not frame.followup
+    ):
+        # بلا مرجع مستخدم حديث لا يوجد موضوع صالح للاسترجاع.  نترك الجواب
+        # النهائي للـLLM لكنه يتلقى حالة استيضاح بدل أدلة عشوائية.
+        return [], [question.strip()], []
     question_tokens = tokenize(question)
     if (
         len(question_tokens) == 1
@@ -1118,6 +1128,21 @@ def _build_claims(
             )
         else:
             field_name, answer_type, resolution_source = _field_for_clause(clause)
+        if (
+            frame.followup
+            and query_rewrite.is_bare_pronominal_reference(question)
+        ):
+            # الضمير الخالص يطلب نفس *نوع* معلومة آخر سؤال مستخدم واضح.
+            # نرث الحقل فقط؛ لا نرث جواب المساعد ولا أي قيمة منه.
+            for anchor in reversed(_fresh_user_turns(history)):
+                inherited_field, inherited_answer_type, _ = _field_for_clause(
+                    anchor
+                )
+                if inherited_field != "general":
+                    field_name = inherited_field
+                    answer_type = inherited_answer_type
+                    resolution_source = "context"
+                    break
         same_turn_reference = bool(
             same_turn_context and _needs_same_turn_context(clause)
         )
@@ -1442,6 +1467,10 @@ def build_query_plan(
         seed,
     )
     frame = build_conversation_frame(planning_question, history)
+    unanchored_bare_reference = bool(
+        frame.context_mode == CONTEXT_AMBIGUOUS
+        and query_rewrite.is_bare_pronominal_reference(planning_question)
+    )
     contextual_history = (
         history
         if frame.context_mode in {
@@ -1610,7 +1639,7 @@ def build_query_plan(
         if len(claims) == 1
         else _EXPECTED_BY_DOMAIN.get(frame.domains[0], "text")
     )
-    needs_semantic_planner = bool(
+    needs_semantic_planner = False if unanchored_bare_reference else bool(
         unresolved_clauses
         or frame.ambiguous
         or any(item.source == "semantic" for item in concept_resolutions)

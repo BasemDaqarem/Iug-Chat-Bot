@@ -1005,6 +1005,57 @@ _ANAPHORA_TOKENS = {
     "الطلبات", "هؤلاء", "هولاء", "هذول", "هدول",
 }
 
+# ضمير منفصل مع أداة سؤال، بلا أي موضوع صريح، لا يمكن أن يُفهم وحده:
+# «ما هم؟/شو هي؟/هم؟».  لا نضيف «هم/هي/هو» إلى قائمة الإحالة العامة؛
+# وجودها في سؤال مكتمل مثل «ما هي رسوم التسجيل؟» لا يبرر وراثة التاريخ.
+_BARE_REFERENCE_PRONOUNS = frozenset({"هو", "هي", "هم", "هن", "هما"})
+_BARE_REFERENCE_INTERROGATIVES = frozenset({
+    "ما", "ماذا", "شو", "ايش", "مين", "من",
+})
+_BARE_REFERENCE_DISCOURSE_TAILS = frozenset({
+    "بالضبط", "تحديدا", "طيب", "يعني",
+})
+_CONJOINED_REFERENCE_INTERROGATIVES = {
+    "وما": "ما",
+    "وماذا": "ماذا",
+    "وشو": "شو",
+    "وايش": "ايش",
+    "ومين": "مين",
+    "ومن": "من",
+}
+
+
+def is_bare_pronominal_reference(question: str) -> bool:
+    """Return true only when the whole turn is an unanchored pronoun phrase.
+
+    This deliberately recognizes a grammatical shape, not the mere presence
+    of a pronoun.  Thus ``ما هم؟`` depends on dialogue context, while
+    ``ما هي رسوم التسجيل؟`` and ``من هم عمداء الكليات؟`` remain independent.
+    """
+    tokens = [normalize_arabic(token) for token in tokenize(question)]
+    while tokens and tokens[-1] in _BARE_REFERENCE_DISCOURSE_TAILS:
+        tokens.pop()
+    if not tokens:
+        return False
+    tokens[0] = _CONJOINED_REFERENCE_INTERROGATIVES.get(
+        tokens[0], tokens[0]
+    )
+    if len(tokens) == 1:
+        return tokens[0] in _BARE_REFERENCE_PRONOUNS
+    if len(tokens) != 2:
+        return False
+    first, second = tokens
+    return bool(
+        (
+            first in _BARE_REFERENCE_INTERROGATIVES
+            and second in _BARE_REFERENCE_PRONOUNS
+        )
+        or (
+            first in _BARE_REFERENCE_PRONOUNS
+            and second in _BARE_REFERENCE_INTERROGATIVES
+        )
+    )
+
 
 def asks_if_prior_list_is_complete(question: str) -> bool:
     """Whether this turn asks about the scope of the previously shown list."""
@@ -1070,6 +1121,8 @@ def has_reference_tokens(question: str) -> bool:
     (ثبت عملياً: أول زائر يسأل «اذكرهم» كان جوابه العشوائي يُكاش للجميع)."""
     tokens = tokenize(question)
     token_set = set(tokens)
+    if is_bare_pronominal_reference(question):
+        return True
     if token_set & _ANAPHORA_TOKENS:
         return True
     # Common nouns are referential only in short/elliptical questions.  A
@@ -1086,7 +1139,10 @@ def is_pure_reference(question: str) -> bool:
     tokens = tokenize(question)
     return (
         0 < len(tokens) <= _SHORT_QUESTION_TOKENS
-        and bool(set(tokens) & _ANAPHORA_TOKENS)
+        and bool(
+            set(tokens) & _ANAPHORA_TOKENS
+            or is_bare_pronominal_reference(question)
+        )
     )
 
 
