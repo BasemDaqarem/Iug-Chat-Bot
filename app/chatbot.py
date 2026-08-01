@@ -3295,6 +3295,7 @@ class IUGChatbot:
         registration_stage_filter_applied = False
         exact_resources_removed = 0
         self_disclaimed_removed = 0
+        request_direction_removed = 0
 
         def _filter_registration_stage(values: list[str]) -> list[str]:
             nonlocal registration_stage_filter_applied
@@ -3306,7 +3307,17 @@ class IUGChatbot:
             )
             return filtered
 
+        def _filter_request_direction(values: list[str]) -> list[str]:
+            nonlocal request_direction_removed
+            filtered, removed = query_rewrite.filter_request_action_chunks(
+                base_question,
+                values,
+            )
+            request_direction_removed += removed
+            return filtered
+
         relevant_chunks = _filter_registration_stage(relevant_chunks)
+        relevant_chunks = _filter_request_direction(relevant_chunks)
         relevant_chunks, removed_disclaimers = (
             query_rewrite.remove_self_disclaimed_chunks(
                 base_question,
@@ -3464,6 +3475,7 @@ class IUGChatbot:
                     search_question, relevant_chunks
                 )
             relevant_chunks = _filter_registration_stage(relevant_chunks)
+            relevant_chunks = _filter_request_direction(relevant_chunks)
             relevant_chunks, removed_disclaimers = (
                 query_rewrite.remove_self_disclaimed_chunks(
                     base_question,
@@ -3687,6 +3699,7 @@ class IUGChatbot:
                     )
                 extra_chunks = _filter_excluded_chunks(extra_chunks)
                 extra_chunks = _filter_registration_stage(extra_chunks)
+                extra_chunks = _filter_request_direction(extra_chunks)
                 extra_chunks, removed_disclaimers = (
                     query_rewrite.remove_self_disclaimed_chunks(
                         base_question,
@@ -4174,6 +4187,10 @@ class IUGChatbot:
             "list_scope_followup": list_scope_followup,
             "exact_resources_removed": exact_resources_removed,
             "self_disclaimed_removed": self_disclaimed_removed,
+            "request_action_direction": (
+                query_rewrite.request_action_direction(base_question)
+            ),
+            "request_direction_removed": request_direction_removed,
             "context_chunk_count": len(prompt_chunks),
             "context_chars_before_pack": sum(map(len, validation_chunks)),
             "context_chars_after_pack": sum(map(len, prompt_chunks)),

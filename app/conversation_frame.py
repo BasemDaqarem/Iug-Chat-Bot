@@ -281,6 +281,8 @@ def classify_context_mode(question: str, history: list) -> str:
     )
     if query_rewrite.is_correction(question):
         return CONTEXT_CORRECTION if has_fresh_anchor else CONTEXT_AMBIGUOUS
+    if query_rewrite.continues_correction_context(question, history):
+        return CONTEXT_CORRECTION if has_fresh_anchor else CONTEXT_AMBIGUOUS
     if query_rewrite.is_assistant_response_reference(question):
         return (
             CONTEXT_ASSISTANT_REFERENCE
@@ -472,7 +474,7 @@ _CLAIM_MARKERS: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ), "person_and_role"),
     ("scholarships", ("منحه", "منحة", "منح", "اعفاء", "إعفاء"), "eligibility_or_list"),
     ("procedures", (
-        "خطوة", "خطوات", "كيف", "اجراء", "إجراء", "تسجيل", "تأجيل",
+        "خطوة", "خطوات", "اجراء", "إجراء", "تسجيل", "تأجيل",
         "انسحاب", "تحويل", "طلب الالتحاق", "رقم الجلوس", "رقم الهوية",
         "ينفع", "استخدام الهوية", "استخدام الهويه", "يصدقها", "تصديقها",
         # معادلة المساقات وسياق الطالب المحوَّل: «شو المعادلات اللي بيقدر
@@ -517,8 +519,139 @@ _FIELD_QUERY_EXPANSIONS = {
 }
 
 
+_REGISTRATION_ACTION_TOKENS = frozenset({
+    "اسجل", "بسجل", "نسجل", "يسجل", "تسجل", "سجلت",
+})
+_DEFERRAL_ACTION_TOKENS = frozenset({
+    "اجل", "اجلت", "باجل", "ناجل", "ياجل", "تاجل", "اجيل", "اوجل",
+})
+_DEFERRAL_OBJECT_MARKERS = (
+    "فصل", "دراسه", "دراسة", "مساق", "سنه", "سنة", "الجامعه", "الجامعة",
+)
+_DOCUMENT_ACTION_OBJECT_MARKERS = (
+    "افاده", "إفادة", "كشف", "شهاده", "شهادة", "وثيقه", "وثيقة",
+    "وثائق", "ورقه", "ورقة", "اوراق", "أوراق", "مستند", "طلب",
+    "معامله", "معاملة", "التحاق",
+)
+_SCHEDULE_LOOKUP_ACTION_TOKENS = frozenset({
+    "اعرف", "اشوف", "بشوف", "الاقي", "بلاقي", "اجد",
+})
+_SCHEDULE_OBJECT_MARKERS = (
+    "جدول", "مواعيد المحاضرات", "مواعيد الامتحانات",
+)
+_FIRST_PERSON_HOW_ACTION_PREFIXES = (
+    # أفعال معاملة/بوابة عامة. المطابقة على الفعل نفسه لا على حرف «أ»؛
+    # وإلا صارت أسماء مثل «أخبار/أداء/أجواء/أقسام/أسعار» إجراءات.
+    "اعمل", "اسوي", "انشئ", "افتح", "اقدم", "اتقدم", "اعبي",
+    "املا", "ارفق", "ارفع", "ارسل", "ادخل", "استخدم", "احصل",
+    "استخرج", "اصدر", "اطبع", "احمل", "انزل", "ادفع", "اسدد",
+    "اختار", "اغير", "اعدل", "احذف", "الغي", "اسحب", "اراجع",
+    "اتابع", "اتاكد", "استعلم", "استفسر", "اتواصل", "احجز",
+    "اجدد", "احول", "انقل", "اضيف", "اثبت", "اوقع", "اعتمد",
+    "اطلب", "اعرف", "اطلع",
+)
+_PROCEDURE_REQUEST_CONTEXT_MARKERS = (
+    "كيف", "وين", "اين", "أين", "بدي", "اريد", "أريد", "عايز",
+    "حاب", "خطوه", "خطوة", "خطوات", "طريقه", "طريقة",
+)
+
+
+def _has_procedure_request_context(clause: str) -> bool:
+    norm = normalize_arabic(clause)
+    return any(
+        normalize_arabic(marker) in norm
+        for marker in _PROCEDURE_REQUEST_CONTEXT_MARKERS
+    )
+
+
+def _query_expansion(field_name: str, clause: str) -> str | None:
+    """Choose retrieval vocabulary, including the direction of request actions."""
+    if field_name != "procedures":
+        return _FIELD_QUERY_EXPANSIONS.get(field_name)
+    direction = query_rewrite.request_action_direction(clause)
+    if direction == "creation":
+        return "تقديم الطلب خطوات التقديم"
+    if direction == "cancellation":
+        return "إلغاء الطلب خطوات الإلغاء والجهة المسؤولة"
+    return _FIELD_QUERY_EXPANSIONS["procedures"]
+
+
+def _has_first_person_how_action(tokens: list[str]) -> bool:
+    """Recognize a bounded administrative verb after ``كيف``.
+
+    Arabic nouns and adjectives commonly begin with alef, so the initial
+    letter alone is not grammatical evidence of a first-person action.
+    """
+    normalized_prefixes = tuple(
+        normalize_arabic(prefix) for prefix in _FIRST_PERSON_HOW_ACTION_PREFIXES
+    )
+    for index, token in enumerate(tokens):
+        if token != "كيف":
+            continue
+        for candidate in tokens[index + 1:index + 4]:
+            candidate = re.sub(r"^ا{2,}", "ا", candidate)
+            if any(candidate.startswith(prefix) for prefix in normalized_prefixes):
+                return True
+    return False
+
+
+def _has_procedure_action(clause: str) -> bool:
+    """Detect an actual administrative action without treating bare «كيف» as one."""
+    token_list = tokenize(clause)
+    tokens = set(token_list)
+    # خطأ لوحة مفاتيح شائع بعد همزة الاستفهام/المتكلم: «اأجل» تصبح
+    # «ااجل» بعد التطبيع. نصححه لأغراض مطابقة فعل الإجراء فقط.
+    action_tokens = tokens.union(
+        re.sub(r"^ا{2,}", "ا", token) for token in tokens
+    )
+    norm = normalize_arabic(clause)
+    if query_rewrite.request_action_direction(clause):
+        return True
+    if _has_first_person_how_action(token_list):
+        return True
+    if action_tokens.intersection(_REGISTRATION_ACTION_TOKENS):
+        return True
+    if any(
+        token.startswith(("انسحب", "ينسحب", "بنسحب"))
+        for token in action_tokens
+    ):
+        return True
+    if (
+        _has_procedure_request_context(clause)
+        and any(
+            token.startswith(("استخرج", "استخراج", "اطلع"))
+            for token in action_tokens
+        )
+    ):
+        return True
+    if action_tokens.intersection(_DEFERRAL_ACTION_TOKENS) and any(
+        normalize_arabic(marker) in norm for marker in _DEFERRAL_OBJECT_MARKERS
+    ):
+        return True
+    if action_tokens.intersection(_SCHEDULE_LOOKUP_ACTION_TOKENS) and any(
+        normalize_arabic(marker) in norm for marker in _SCHEDULE_OBJECT_MARKERS
+    ):
+        return True
+    document_action = any(
+        token.startswith(("اصدق", "صدق", "احصل", "اصدر", "اقدم", "ارفع"))
+        for token in action_tokens
+    )
+    return (
+        document_action
+        and _has_procedure_request_context(clause)
+        and any(
+            normalize_arabic(marker) in norm
+            for marker in _DOCUMENT_ACTION_OBJECT_MARKERS
+        )
+    )
+
+
 def split_request_clauses(question: str) -> list[str]:
     """Split explicit request parts without treating ordinary Arabic ``و`` as a separator."""
+    # ثلاث نقاط/علامة الحذف وقفة كتابية داخل الجملة، لا حدّ سؤال جديد.
+    # فصلها كان يحول «كيف الدوام... وجاهي أم عن بعد» إلى إجراء + بديل
+    # غير محسوم، وكذلك يقص تفسير التصحيح «بسبب الحرب... أصبح التعليم...».
+    question = re.sub(r"\s*(?:\.{2,}|…+)\s*", " ", question)
     clauses = []
     for value in _CLAUSE_BREAK_RE.split(question):
         cleaned = value.strip(" \t\r\n،,:.-؟?!؛;")
@@ -548,6 +681,22 @@ def split_request_clauses(question: str) -> list[str]:
         else:
             merged.append(clause)
     clauses = merged
+    # بديل قصير بعد نقطة مفردة تابع للسؤال السابق، لا طلب مستقل:
+    # «كيف الدوام؟ وجاهي أم عن بعد» يبقى سؤالاً واحداً.  الاشتراط بوجود
+    # أداة بدائل وبقصر الذيل يمنع دمج سؤال ثانٍ مكتمل بلا علاقة.
+    merged_alternatives: list[str] = []
+    for clause in clauses:
+        tokens = tokenize(clause)
+        is_short_alternative = bool(
+            len(tokens) <= 6
+            and set(tokens).intersection({"ام", "أم", "او", "أو", "ولا"})
+            and not set(tokens).intersection(_INTERROGATIVE_TOKENS)
+        )
+        if merged_alternatives and is_short_alternative:
+            merged_alternatives[-1] += " " + clause
+        else:
+            merged_alternatives.append(clause)
+    clauses = merged_alternatives
     return clauses or ([question.strip()] if question.strip() else [])
 
 
@@ -744,7 +893,19 @@ def _field_for_clause(clause: str) -> tuple[str, str, str]:
         marker in norm for marker in ("منحه", "المنحه", "اعفاء")
     ):
         return "scholarship_rate", "numeric_percentage", "explicit"
+    # «هل يقبل الأدبي في الطب؟» أهلية فرع مسمّى لبرنامج، ودليلها جدول
+    # مفاتيح القبول والفروع لا سجل «متطلبات» عام. هذا يبقى عاماً لكل
+    # الفروع والتخصصات، ولا يتأثر بذيل تنسيق مثل «جاوب نعم أو لا».
+    if re.search(
+        r"(?:يقبل|تقبل)\w*\s+(?:الفرع\s+)?"
+        r"(?:العلمي|علمي|الادبي|ادبي|الشرعي|شرعي|"
+        r"الصناعي|صناعي|التجاري|تجاري)(?:\s|$)",
+        norm,
+    ):
+        return "admission_cutoff", "eligibility_or_list", "explicit"
     for field_name, markers, answer_type in _CLAIM_MARKERS:
+        if field_name == "procedures" and _has_procedure_action(clause):
+            return field_name, answer_type, "explicit"
         if any(normalize_arabic(marker) in norm for marker in markers):
             return field_name, answer_type, "explicit"
     if re.search(r"(?:^|\s)(?:كم|عدد)\s+(?:ال)?كليه(?:\s|$)", norm):
@@ -781,7 +942,7 @@ def _claim_query(clause: str, entity: str | None, field_name: str) -> str:
     values = [clause]
     if entity and normalize_arabic(entity) not in normalize_arabic(clause):
         values.append(entity)
-    expansion = _FIELD_QUERY_EXPANSIONS.get(field_name)
+    expansion = _query_expansion(field_name, clause)
     query = " — ".join(dict.fromkeys(value for value in values if value))
     if expansion:
         query += f" ({expansion})"
@@ -1382,7 +1543,10 @@ def build_query_plan(
     # pull admission documents merely because it contains «مفتاح».
     canonical_additions = []
     for claim in claims:
-        expansion = _FIELD_QUERY_EXPANSIONS.get(claim.canonical_field)
+        expansion = _query_expansion(
+            claim.canonical_field,
+            claim.surface_text,
+        )
         if expansion and expansion not in canonical_additions:
             canonical_additions.append(expansion)
     if canonical_additions:

@@ -312,6 +312,76 @@ def remove_self_disclaimed_chunks(
     return kept, removed
 
 
+# اتجاه الإجراء جزء من معنى الاستعلام لا من الجواب. «اعمل/أنشئ طلب» لا
+# يجوز أن يغذّي التوليد بسجل موضوعه الوحيد «قدمت الطلب بالخطأ وأريد إلغاءه».
+# المطابقة عامة لكل أنواع الطلبات، ولا تحتوي أسماء خدمات أو canonical IDs.
+_REQUEST_TOKENS = frozenset({"طلب", "الطلب", "طلبات", "الطلبات"})
+_REQUEST_CREATION_PREFIXES = (
+    "اعمل", "بعمل", "اسوي", "انشئ", "انشاء", "افتح", "اقدم",
+    "قدم", "تقديم", "اعبي", "امل", "ارفع",
+)
+_NORMALIZED_REQUEST_CREATION_PREFIXES = tuple(
+    normalize_arabic(prefix) for prefix in _REQUEST_CREATION_PREFIXES
+)
+_REQUEST_CANCELLATION_MARKERS = (
+    "الغي", "الغاء", "الغائه", "الغيه", "احذف", "حذف",
+    "اسحب الطلب", "سحب الطلب", "اتراجع عن الطلب",
+)
+_CANCELLATION_EVIDENCE_MARKERS = (
+    "ارغب بالغائه", "ارغب في الغائه", "يمكنك الغاء",
+    "بامكانك الغاء", "الغاء الطلب", "لالغائه", "لطلب الغائه",
+)
+_CREATION_EVIDENCE_MARKERS = (
+    "يمكنك تقديم طلب", "تقديم طلب من خلال", "قم بتقديم طلب",
+    "انشاء طلب", "اختر طلب", "تعبئه الطلب",
+)
+
+
+def request_action_direction(question: str) -> str | None:
+    """Return creation/cancellation for an explicit administrative request."""
+    norm = normalize_arabic(question)
+    tokens = {
+        re.sub(r"^ا{2,}", "ا", token) for token in tokenize(question)
+    }
+    if not tokens.intersection(_REQUEST_TOKENS):
+        return None
+    if any(normalize_arabic(marker) in norm for marker in _REQUEST_CANCELLATION_MARKERS):
+        return "cancellation"
+    if any(
+        token.startswith(_NORMALIZED_REQUEST_CREATION_PREFIXES)
+        for token in tokens
+    ):
+        return "creation"
+    return None
+
+
+def filter_request_action_chunks(
+    question: str,
+    chunks: list[str],
+) -> tuple[list[str], int]:
+    """Remove evidence whose sole action direction contradicts the request.
+
+    Creation questions drop cancellation-only FAQs. Mixed records that also
+    document how to submit/create the request remain available. Cancellation
+    questions keep the cancellation evidence unchanged.
+    """
+    if request_action_direction(question) != "creation":
+        return list(chunks), 0
+    kept: list[str] = []
+    removed = 0
+    for chunk in chunks:
+        norm = normalize_arabic(chunk)
+        cancellation_only = (
+            any(normalize_arabic(marker) in norm for marker in _CANCELLATION_EVIDENCE_MARKERS)
+            and not any(normalize_arabic(marker) in norm for marker in _CREATION_EVIDENCE_MARKERS)
+        )
+        if cancellation_only:
+            removed += 1
+        else:
+            kept.append(chunk)
+    return kept, removed
+
+
 # نية القبول قد تأتي بلا فعل «يقبلني»: «التخصصات المتاحة لمعدلي 85» —
 # اجتماع (معدل + تخصص/كلية) يكفي دليلاً أن المقصود مفاتيح القبول. فحص احتوائي
 # على النص المطبَّع كي تصمد أمام حروف الجر الملتصقة (لمعدلي، بالتخصصات...).
@@ -1038,19 +1108,118 @@ _CORRECTION_STARTS = (
     "انا بسال عن", "انا بحكي عن", "سوالي عن", "سؤالي عن",
     "مش قصدي", "مو قصدي", "ليس قصدي", "لا اقصد", "بل اقصد",
     "تصحيح", "قصدي",
+    # اعتراض صريح على نتيجة الدور السابق.  يبقى ضمن مسار التصحيح
+    # الموجود (ذاكرة المستخدم فقط)، فلا يعاد حقن جواب المساعد الخاطئ
+    # في البرومت ولا يتحول إلى حقيقة جديدة.
+    "كلامك مش صحيح", "كلامك غير صحيح", "كلامك غلط",
+    "ردك مش صحيح", "ردك غير صحيح", "ردك غير دقيق", "ردك غلط",
+    "جوابك مش صحيح", "جوابك غير صحيح", "جوابك غير دقيق", "جوابك غلط",
+    "اجابتك مش صحيحه", "اجابتك غير صحيحه", "اجابتك غير دقيقه",
+    "اجابتك غلط", "الإجابة السابقة غير صحيحة", "الاجابه السابقه غلط",
+    "المعلومه السابقه مش صحيحه", "المعلومه السابقه غير صحيحه",
+    "المعلومه السابقه غير دقيقه", "المعلومه السابقه غلط",
+    "هذا الرد مش صحيح", "هذا الرد غير صحيح", "هذا الكلام مش صحيح",
+)
+
+_CORRECTION_EXPLANATION_STARTS = (
+    "بسبب ", "لان ", "والسبب ", "السبب ان ", "فعليا ",
+    "في الواقع ", "المقصود ", "يعني ",
+)
+
+_ASSISTANT_OBJECTION_TARGETS = (
+    "كلامك", "حكيك", "ردك", "جوابك", "اجابتك",
+    "المعلومه السابقه", "الجواب السابق", "الرد السابق",
+    "هذا الكلام", "هالكلام", "هذا الرد", "هالرد",
+    "المعلومه اللي حكيتها", "اللي حكيته", "اللي حكيته قبل",
+)
+_ASSISTANT_OBJECTION_VERDICTS = (
+    "مش صحيح", "مو صحيح", "غير صحيح", "غلط", "خاطئ", "خاطيه",
+    "مش دقيق", "غير دقيق", "مش مضبوط", "غير مضبوط",
+)
+
+# كلمات خطاب/ربط لا تثبت وحدها استمرار الموضوع.  لا نعتمد embeddings أو
+# LLM هنا: التطابق اللفظي المقيد يكفي لفتح سلسلة المستخدم الحديثة فقط.
+_CONTEXT_OVERLAP_STOPWORDS = frozenset({
+    "انا", "انت", "انتا", "انتي", "هو", "هي", "هذا", "هذه", "ذلك",
+    "اللي", "الذي", "التي", "على", "عن", "في", "من", "الى", "مع",
+    "بسبب", "لان", "السبب", "والسبب", "فعليا", "الواقع", "المقصود",
+    "يعني", "اصبح", "صار", "صارت", "معظم", "كلامك", "ردك", "جوابك",
+    "اجابتك", "صحيح", "صحيحه", "غلط", "غير", "دقيق", "دقيقه",
+    "بخصوص", "طريقه", "السابق", "السابقه", "الجامعه", "الاسلاميه",
+    "غزه", "بعد",
+})
+
+# عبارات أكاديمية يضيع معناها عند إسقاط حروف الجر أو فحص كلمة واحدة فقط.
+# هذه ليست intents ولا حقائق؛ هي جسور سياق عامة بين تصحيح وتفسيره التالي.
+_CONTEXT_ANCHOR_PHRASES = (
+    "عن بعد", "طلب الالتحاق", "معدل القبول", "سعر الساعه",
+    "كلمه المرور", "الخطه الدراسيه", "رقم الجلوس",
 )
 
 
 def is_correction(question: str) -> bool:
-    """Whether the current turn explicitly repairs the previous user turn."""
+    """Whether the current turn explicitly repairs the preceding context."""
     norm = normalize_arabic(question)
+    assistant_objection = bool(
+        any(
+            normalize_arabic(target) in norm
+            for target in _ASSISTANT_OBJECTION_TARGETS
+        )
+        and any(
+            normalize_arabic(verdict) in norm
+            for verdict in _ASSISTANT_OBJECTION_VERDICTS
+        )
+    )
     return (
         any(
             norm.startswith(normalize_arabic(mark))
             for mark in _CORRECTION_STARTS
         )
+        or assistant_objection
         or bool(re.match(r"^لا[\s،,]+قبل\b", norm))
     )
+
+
+def continues_correction_context(question: str, history: list) -> bool:
+    """A short explanation immediately continuing a fresh correction.
+
+    The gate is deliberately conjunctive: the preceding user turn must be an
+    explicit correction, the current turn must start as an explanation, and
+    it must overlap a recent user-authored anchor.  Thus an unrelated factual
+    statement after a correction cannot inherit the old topic.
+    """
+    if not history or not is_fresh(history[-1]):
+        return False
+    previous = str(history[-1].get("user") or "").strip()
+    if not previous or not is_correction(previous):
+        return False
+    norm = normalize_arabic(question).strip()
+    if not any(norm.startswith(start) for start in _CORRECTION_EXPLANATION_STARTS):
+        return False
+
+    current_terms = {
+        token for token in tokenize(question)
+        if len(token) >= 3 and token not in _CONTEXT_OVERLAP_STOPWORDS
+    }
+    current_phrases = {
+        phrase for phrase in _CONTEXT_ANCHOR_PHRASES if phrase in norm
+    }
+    for turn in reversed(history[-4:]):
+        if not is_fresh(turn):
+            continue
+        anchor = str(turn.get("user") or "").strip()
+        if not anchor:
+            continue
+        anchor_norm = normalize_arabic(anchor)
+        anchor_terms = {
+            token for token in tokenize(anchor)
+            if len(token) >= 3 and token not in _CONTEXT_OVERLAP_STOPWORDS
+        }
+        if current_terms.intersection(anchor_terms):
+            return True
+        if any(phrase in anchor_norm for phrase in current_phrases):
+            return True
+    return False
 
 
 def is_assistant_response_reference(question: str) -> bool:
@@ -1286,8 +1455,11 @@ def with_history_context(question: str, history: list) -> str:
     academic_constraint_followup = needs_academic_constraint_context(
         question, history
     )
+    correction_continuation = continues_correction_context(question, history)
     if not history or not (
-        needs_history_context(question) or academic_constraint_followup
+        needs_history_context(question)
+        or academic_constraint_followup
+        or correction_continuation
     ):
         return question
     if not is_fresh(history[-1]):
