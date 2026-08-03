@@ -6,8 +6,11 @@ the URL) and surface the provider's own reason, so failures are actionable.
 """
 
 import json
+import math
+import queue
+import threading
 import time
-from typing import Iterator
+from typing import Callable, Iterator
 
 import requests
 
@@ -22,29 +25,81 @@ log = get_logger("llm")
 _sleep = time.sleep
 
 
-def _provider() -> str:
-    return provider_label(config.CHAT_API_URL, "خدمة المحادثة")
+UsageCallback = Callable[[dict], None]
 
 
-def _require_config() -> None:
-    if not config.CHAT_API_KEY:
+class _HardRequestDeadlineExceeded(Exception):
+    """The whole HTTP call exceeded its wall-clock budget (including DNS)."""
+
+
+def _post_with_hard_deadline(**kwargs):
+    """Run requests.post behind a wall-clock guard.
+
+    ``requests`` connect/read timeouts do not reliably bound DNS resolution or
+    a peer that keeps the response technically alive.  A daemon worker lets the
+    answer path fail closed after the configured budget; the ordinary requests
+    timeout still handles and retries normal socket timeouts.
+    """
+    outcome: queue.Queue = queue.Queue(maxsize=1)
+
+    def worker() -> None:
+        try:
+            outcome.put_nowait((True, requests.post(**kwargs)))
+        except Exception as exc:
+            outcome.put_nowait((False, exc))
+
+    thread = threading.Thread(
+        target=worker,
+        name="llm-http-deadline",
+        daemon=True,
+    )
+    thread.start()
+    # Give requests a small grace to surface its own richer Timeout error.
+    configured = max(0.01, float(config.LLM_REQUEST_TIMEOUT_SECONDS))
+    grace = min(2.0, max(0.05, configured * 0.1))
+    hard_seconds = configured + grace
+    thread.join(hard_seconds)
+    if thread.is_alive():
+        raise _HardRequestDeadlineExceeded(
+            f"HTTP call exceeded {hard_seconds:.1f}s wall-clock deadline"
+        )
+    succeeded, value = outcome.get_nowait()
+    if not succeeded:
+        raise value
+    return value
+
+
+def _provider(url: str | None = None) -> str:
+    return provider_label(url or config.CHAT_API_URL, "خدمة المحادثة")
+
+
+def _require_config(*, url: str | None = None, api_key: str | None = None) -> None:
+    selected_key = api_key if api_key is not None else config.CHAT_API_KEY
+    selected_url = url if url is not None else config.CHAT_API_URL
+    if not selected_key:
         raise ConfigurationError("❌ CHAT_API_KEY غير موجود في ملف .env — أضف مفتاح مزوّد المحادثة.")
-    if not config.CHAT_API_URL:
+    if not selected_url:
         raise ConfigurationError("❌ CHAT_API_URL غير موجود في ملف .env — أضف رابط مزوّد المحادثة.")
 
 
-def _headers() -> dict:
+def _headers(api_key: str | None = None) -> dict:
     return {
-        "Authorization": f"Bearer {config.CHAT_API_KEY}",
+        "Authorization": f"Bearer {api_key or config.CHAT_API_KEY}",
         "Content-Type":  "application/json",
     }
 
 
 def _base_payload(
-    system: str, user_message: str, max_tokens: int | None = None
+    system: str,
+    user_message: str,
+    max_tokens: int | None = None,
+    *,
+    model: str | None = None,
+    provider_url: str | None = None,
+    reasoning_effort: str | None = None,
 ) -> dict:
     payload = {
-        "model":            config.CHAT_API_MODEL,
+        "model":            model or config.CHAT_API_MODEL,
         "messages":         [
             {"role": "system", "content": system},
             {"role": "user",   "content": user_message},
@@ -52,17 +107,106 @@ def _base_payload(
         "temperature":      config.LLM_TEMPERATURE,
         "top_p":            config.LLM_TOP_P,
         "max_tokens":       max_tokens or config.LLM_MAX_TOKENS,
-        "reasoning_effort": config.LLM_REASONING_EFFORT,
+        "reasoning_effort": reasoning_effort or config.LLM_REASONING_EFFORT,
     }
     if config.LLM_SEED is not None:
         payload["seed"] = config.LLM_SEED
-    if config.CHAT_PROVIDER_SORT and "openrouter.ai" in config.CHAT_API_URL:
+    if config.CHAT_PROVIDER_SORT and "openrouter.ai" in (
+        provider_url or config.CHAT_API_URL
+    ):
         payload["provider"] = {"sort": config.CHAT_PROVIDER_SORT}
+    # OpenRouter can return token and cost accounting with the completion.
+    # Requesting it here lets the caller monitor cost without logging either
+    # prompt text or answer text.  Other OpenAI-compatible providers do not
+    # receive this provider-specific option.
+    if "openrouter.ai" in (provider_url or config.CHAT_API_URL):
+        payload["usage"] = {"include": True}
     return payload
 
 
+def _safe_usage_metadata(
+    response_payload: dict,
+    *,
+    provider: str,
+    model: str,
+    attempt: int,
+    finish_reason: str | None,
+) -> dict:
+    """Return numeric accounting only; never copy request/response content."""
+    raw = response_payload.get("usage") or {}
+    if not isinstance(raw, dict):
+        raw = {}
+
+    def numeric(key: str, *, integer: bool = False):
+        value = raw.get(key)
+        if isinstance(value, bool):
+            return None
+        try:
+            parsed = int(value) if integer else float(value)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(float(parsed)) or parsed < 0:
+            return None
+        return parsed
+
+    result = {
+        "provider": provider,
+        "model": model,
+        "attempt": attempt,
+        "finish_reason": finish_reason,
+    }
+    for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+        value = numeric(key, integer=True)
+        if value is not None:
+            result[key] = value
+    cost = numeric("cost")
+    if cost is not None:
+        result["cost"] = cost
+    completion_details = raw.get("completion_tokens_details") or {}
+    if isinstance(completion_details, dict):
+        reasoning = completion_details.get("reasoning_tokens")
+        try:
+            reasoning = int(reasoning)
+        except (TypeError, ValueError):
+            reasoning = None
+        if reasoning is not None and reasoning >= 0:
+            result["reasoning_tokens"] = reasoning
+    return result
+
+
+def _emit_usage(
+    callback: UsageCallback | None,
+    response_payload: dict,
+    *,
+    provider: str,
+    model: str,
+    attempt: int,
+    finish_reason: str | None,
+) -> None:
+    if callback is None:
+        return
+    try:
+        callback(_safe_usage_metadata(
+            response_payload,
+            provider=provider,
+            model=model,
+            attempt=attempt,
+            finish_reason=finish_reason,
+        ))
+    except Exception as exc:  # monitoring must never break the answer path
+        log.warning("LLM usage callback failed: %s", type(exc).__name__)
+
+
 def chat_completion(
-    system: str, user_message: str, *, max_tokens: int | None = None
+    system: str,
+    user_message: str,
+    *,
+    max_tokens: int | None = None,
+    model: str | None = None,
+    url: str | None = None,
+    api_key: str | None = None,
+    reasoning_effort: str | None = None,
+    usage_callback: UsageCallback | None = None,
 ) -> str:
     """One RAG-style completion: Arabic system prompt (context already
     inlined) + the user's message (history already folded in).
@@ -70,10 +214,22 @@ def chat_completion(
     عند فشل المزوّد الأساسي بخطأ مزوّد (تجاوز حد/429/5xx) وتوفّر مزوّد
     احتياطي في .env، يُعاد الطلب عليه مرة واحدة تلقائياً — كي لا يسقط سؤال
     بسبب سقف مفتاح مجاني مؤقت."""
-    _require_config()
+    selected_url = url or config.CHAT_API_URL
+    selected_key = api_key or config.CHAT_API_KEY
+    _require_config(url=selected_url, api_key=selected_key)
     try:
         return _post_with_retry(
-            _headers(), _base_payload(system, user_message, max_tokens)
+            _headers(selected_key),
+            _base_payload(
+                system,
+                user_message,
+                max_tokens,
+                model=model,
+                provider_url=selected_url,
+                reasoning_effort=reasoning_effort,
+            ),
+            url=selected_url,
+            usage_callback=usage_callback,
         )
     except UpstreamServiceError:
         if not (config.CHAT_FALLBACK_URL and config.CHAT_FALLBACK_KEY):
@@ -82,9 +238,20 @@ def chat_completion(
                     provider_label(config.CHAT_FALLBACK_URL, "الاحتياطي"))
         headers = {"Authorization": f"Bearer {config.CHAT_FALLBACK_KEY}",
                    "Content-Type": "application/json"}
-        payload = {**_base_payload(system, user_message, max_tokens),
-                   "model": config.CHAT_FALLBACK_MODEL or config.CHAT_API_MODEL}
-        return _post_with_retry(headers, payload, url=config.CHAT_FALLBACK_URL)
+        payload = {**_base_payload(
+            system,
+            user_message,
+            max_tokens,
+            model=model,
+            provider_url=config.CHAT_FALLBACK_URL,
+            reasoning_effort=reasoning_effort,
+        ), "model": config.CHAT_FALLBACK_MODEL or model or config.CHAT_API_MODEL}
+        return _post_with_retry(
+            headers,
+            payload,
+            url=config.CHAT_FALLBACK_URL,
+            usage_callback=usage_callback,
+        )
 
 
 def stream_completion(
@@ -107,8 +274,11 @@ def stream_completion(
         "stream": True,
     }
     try:
-        resp = requests.post(
-            config.CHAT_API_URL, headers=_headers(), json=payload, stream=True,
+        resp = _post_with_hard_deadline(
+            url=config.CHAT_API_URL,
+            headers=_headers(),
+            json=payload,
+            stream=True,
             timeout=config.LLM_REQUEST_TIMEOUT_SECONDS,
         )
     except requests.exceptions.ConnectionError:
@@ -117,6 +287,10 @@ def stream_completion(
         )
     except requests.exceptions.Timeout:
         raise UpstreamServiceError(f"❌ {provider} استغرق وقتاً طويلاً ولم يستجب — حاول مرة أخرى.")
+    except _HardRequestDeadlineExceeded:
+        raise UpstreamServiceError(
+            f"❌ {provider} تجاوز المهلة الكلية للاتصال — حاول مرة أخرى."
+        )
 
     if resp.status_code >= 400:
         raise UpstreamServiceError(
@@ -151,14 +325,15 @@ def stream_completion(
 
 
 def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = None,
-                     url: str | None = None) -> str:
+                     url: str | None = None,
+                     usage_callback: UsageCallback | None = None) -> str:
     max_retries = max_retries or config.LLM_MAX_RETRIES
     target = url or config.CHAT_API_URL
     provider = provider_label(target, "خدمة المحادثة")
     for attempt in range(1, max_retries + 1):
         try:
-            resp = requests.post(
-                target,
+            resp = _post_with_hard_deadline(
+                url=target,
                 headers=headers,
                 json=payload,
                 timeout=config.LLM_REQUEST_TIMEOUT_SECONDS,
@@ -184,9 +359,18 @@ def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = Non
                     details={"provider": provider, "status": resp.status_code},
                 )
 
-            choice = resp.json()["choices"][0]
+            response_payload = resp.json()
+            choice = response_payload["choices"][0]
             content = (choice.get("message") or {}).get("content")
             truncated = choice.get("finish_reason") == "length"
+            _emit_usage(
+                usage_callback,
+                response_payload,
+                provider=provider,
+                model=str(payload.get("model") or ""),
+                attempt=attempt,
+                finish_reason=choice.get("finish_reason"),
+            )
             if content and not truncated:
                 return content.strip()
 
@@ -216,6 +400,12 @@ def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = Non
                 _sleep(wait)
                 continue
             raise UpstreamServiceError(f"❌ {provider} استغرق وقتاً طويلاً ولم يستجب — حاول مرة أخرى.")
+        except _HardRequestDeadlineExceeded:
+            # A DNS/total-wall-clock hang is unlikely to heal through another
+            # immediate attempt and would leave another worker behind.
+            raise UpstreamServiceError(
+                f"❌ {provider} تجاوز المهلة الكلية للاتصال — حاول مرة أخرى."
+            )
         except ChatbotError:
             raise  # our own already-clean domain errors — don't re-wrap
         except Exception as exc:

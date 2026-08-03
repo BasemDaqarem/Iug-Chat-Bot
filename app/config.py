@@ -206,12 +206,45 @@ PIPELINE_V2_ENABLED = os.getenv("PIPELINE_V2_ENABLED", "true").lower() == "true"
 # this non-configurable avoids a production environment silently falling back
 # to a different retrieval path than the one evaluated in tests.
 AGENTIC_RAG_ENABLED = True
-RAG_PIPELINE_VERSION = "bounded-agentic-rag-v4"
+RAG_PIPELINE_VERSION = "bounded-agentic-rag-v5-semantic-understanding"
 SEMANTIC_RAG_ENABLED = os.getenv(
     "SEMANTIC_RAG_ENABLED", "true"
 ).lower() == "true"
+SEMANTIC_PLANNER_MODE = os.getenv(
+    "SEMANTIC_PLANNER_MODE", "assist"
+).strip().lower()
+if SEMANTIC_PLANNER_MODE not in {"off", "shadow", "adaptive", "assist"}:
+    raise ValueError(
+        "SEMANTIC_PLANNER_MODE must be off, shadow, adaptive, or assist"
+    )
+SEMANTIC_PLANNER_MODEL = os.getenv(
+    "SEMANTIC_PLANNER_MODEL", "openai/gpt-oss-120b"
+)
+# Optional dedicated OpenAI-compatible provider credentials.  Empty values
+# inherit the normal chat provider so deployments need no duplicate secret.
+SEMANTIC_PLANNER_API_URL = os.getenv(
+    "SEMANTIC_PLANNER_API_URL", ""
+) or CHAT_API_URL
+SEMANTIC_PLANNER_API_KEY = os.getenv(
+    "SEMANTIC_PLANNER_API_KEY", ""
+) or CHAT_API_KEY
+SEMANTIC_PLANNER_REASONING_EFFORT = os.getenv(
+    "SEMANTIC_PLANNER_REASONING_EFFORT", "low"
+)
 SEMANTIC_PLANNER_MAX_TOKENS = int(os.getenv(
-    "SEMANTIC_PLANNER_MAX_TOKENS", "700"
+    "SEMANTIC_PLANNER_MAX_TOKENS", "1400"
+))
+SEMANTIC_PLANNER_MIN_CONFIDENCE = float(os.getenv(
+    "SEMANTIC_PLANNER_MIN_CONFIDENCE", "0.82"
+))
+SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE = os.getenv(
+    "SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE", "true"
+).lower() == "true"
+SEMANTIC_DIRECT_ANSWER_MIN_CONFIDENCE = float(os.getenv(
+    "SEMANTIC_DIRECT_ANSWER_MIN_CONFIDENCE", "0.92"
+))
+SEMANTIC_DIRECT_ANSWER_MAX_CHARS = int(os.getenv(
+    "SEMANTIC_DIRECT_ANSWER_MAX_CHARS", "1800"
 ))
 SEMANTIC_VERIFIER_MAX_TOKENS = int(os.getenv(
     "SEMANTIC_VERIFIER_MAX_TOKENS", "650"

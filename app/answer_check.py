@@ -1060,7 +1060,20 @@ def unsupported_cutoff_values(answer: str, sources: Iterable[str]) -> List[str]:
     blob = re.sub(r"\s+", " ", blob)
     unsupported: List[str] = []
     answer_ascii = answer.translate(_DIGIT_TRANSLATION)
-    for match in _LABELLED_CUTOFF_RE.finditer(normalize_arabic(answer_ascii)):
+    normalized_answer = normalize_arabic(answer_ascii)
+    for match in _LABELLED_CUTOFF_RE.finditer(normalized_answer):
+        context = normalized_answer[
+            max(0, match.start() - 55): min(len(normalized_answer), match.end() + 35)
+        ]
+        # Transfer rules express a *relative relaxation* of a programme's
+        # cutoff («تخفيض المفتاح 10%»، «أقل من المفتاح بـ3%»).  The number is
+        # a delta, not an absolute admission cutoff, so validating it against
+        # the 50..100 cutoff table creates a false fabrication finding.
+        if any(marker in context for marker in (
+            "تخفيض", "يخفض", "خفض", "اقل من", "ادني من",
+            "بفارق", "فرق", "دون المفتاح", "تحت المفتاح",
+        )):
+            continue
         value = match.group(1)
         try:
             number = int(value)

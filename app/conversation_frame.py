@@ -86,6 +86,29 @@ CONTEXT_CORRECTION = "correction"
 CONTEXT_ASSISTANT_REFERENCE = "assistant_reference"
 CONTEXT_AMBIGUOUS = "ambiguous"
 
+# Code-owned taxonomy shared with the semantic planner.  Keeping these values
+# here prevents the LLM-facing schema from silently drifting from the
+# deterministic query planner it augments.
+CONTEXT_MODES = frozenset({
+    CONTEXT_INDEPENDENT,
+    CONTEXT_FOLLOWUP,
+    CONTEXT_CORRECTION,
+    CONTEXT_ASSISTANT_REFERENCE,
+    CONTEXT_AMBIGUOUS,
+})
+CANONICAL_DOMAINS = frozenset({
+    *_DOMAIN_MARKERS,
+    "account_access",
+    "general",
+})
+CANONICAL_FIELDS = frozenset({
+    "institution_type", "fee", "admission_cutoff", "branch",
+    "requirements", "link", "contact", "date", "documents",
+    "faculties", "programs", "source", "people", "scholarships",
+    "scholarship_rate", "scholarship_retention", "procedures",
+    "account_access", "general",
+})
+
 
 @dataclass(slots=True)
 class ConversationFrame:
@@ -194,6 +217,10 @@ class QueryPlan:
     needs_semantic_planner: bool = False
     requires_clarification: bool = False
     live_policy: str = "indexed"
+    preferred_collections: list[str] = field(default_factory=list)
+    preferred_record_types: list[str] = field(default_factory=list)
+    semantic_metadata_filters: dict[str, Any] = field(default_factory=dict)
+    program_granularity: str = "unspecified"
 
     def as_metadata(self) -> dict[str, Any]:
         return asdict(self)
@@ -291,6 +318,11 @@ def classify_context_mode(question: str, history: list) -> str:
             CONTEXT_ASSISTANT_REFERENCE
             if has_fresh_anchor else CONTEXT_AMBIGUOUS
         )
+    if _has_same_turn_reference(question):
+        # The referent is supplied earlier in this same user message.  An
+        # attached pronoun such as «منها» must not open unrelated dialogue
+        # history or turn a new-session compound question into a clarification.
+        return CONTEXT_INDEPENDENT
     academic_constraint_followup = (
         query_rewrite.needs_academic_constraint_context(question, history)
     )
@@ -896,11 +928,47 @@ _OFFICIAL_ADJECTIVE_RE = re.compile(
 _EXCELLENCE_WORD_RE = re.compile(
     r"(?<!\w)(?:و|ف|ب|ل)?(?:ال)?امتياز(?:ات)?(?!\w)"
 )
+# «التخصصات الرئيسية» تعني main، ولا تطلب شخصاً رئيساً. مطابقة الجذر
+# «رئيس» كنص جزئي كانت تقلب قيودَ main/track إلى حقل people. تُقنّع الصفة
+# عند تصنيف الحقل فقط؛ يبقى النص الأصلي متاحاً لاستخراج program_granularity.
+_MAIN_ADJECTIVE_RE = re.compile(
+    r"(?<!\w)(?:و|ف|ب|ل)?(?:ال)?رييسي(?:ه|ه|ات|ين|تين)?(?!\w)"
+)
+
+# «رسم» متعدّدة المعنى: قد تكون اسماً مالياً مفرداً، وقد تكون الفعل الماضي
+# «رَسَمَ». المطابقة النصية وحدها كانت تجعل «من رسم هذه اللوحة؟» سؤال رسوم
+# جامعية. نميّز تركيب سؤال الفاعل، ونستخدم مفردات المفعول الفني كقرينة
+# عامة، مع إبقاء «رسم التسجيل/الطلب/الساعة» ضمن الحقل المالي.
+_DRAWING_VERB_RE = re.compile(
+    r"(?:^|\s)(?:من|مين)(?:\s+الذي)?\s+رسم(?:\s|$)"
+)
+_DRAWING_OBJECT_RE = re.compile(
+    r"(?:^|\s)رسم\s+(?:هذه\s+|هذا\s+|ال)?"
+    r"(?:لوحه|صوره|جدارية|جداريه|بورتريه|شعار|مخطط|رسمة)(?:\s|$)"
+)
+
+
+def _claim_marker_matches(
+    *,
+    field_name: str,
+    marker: str,
+    normalized_clause: str,
+) -> bool:
+    normalized_marker = normalize_arabic(marker)
+    if normalized_marker not in normalized_clause:
+        return False
+    if field_name == "fee" and normalized_marker == "رسم":
+        if _DRAWING_VERB_RE.search(normalized_clause):
+            return False
+        if _DRAWING_OBJECT_RE.search(normalized_clause):
+            return False
+    return True
 
 
 def _field_for_clause(clause: str) -> tuple[str, str, str]:
     norm = _OFFICIAL_ADJECTIVE_RE.sub(" ", normalize_arabic(clause))
     norm = _EXCELLENCE_WORD_RE.sub(" ", norm)
+    norm = _MAIN_ADJECTIVE_RE.sub(" ", norm)
     # «بدي عدد الكليات، مش عدد البرامج»: الجزء المنفي معيار استبعاد لا طلب —
     # إبقاؤه كان يجعل علامة «برامج» المنفية تبتلع التصنيف قبل «الكليات»
     # المطلوبة فعلاً. يُقنَّع رابط الاستبعاد وما يليه (كلمة أو كلمتان).
@@ -925,7 +993,14 @@ def _field_for_clause(clause: str) -> tuple[str, str, str]:
     for field_name, markers, answer_type in _CLAIM_MARKERS:
         if field_name == "procedures" and _has_procedure_action(clause):
             return field_name, answer_type, "explicit"
-        if any(normalize_arabic(marker) in norm for marker in markers):
+        if any(
+            _claim_marker_matches(
+                field_name=field_name,
+                marker=marker,
+                normalized_clause=norm,
+            )
+            for marker in markers
+        ):
             return field_name, answer_type, "explicit"
     if re.search(r"(?:^|\s)(?:كم|عدد)\s+(?:ال)?كليه(?:\s|$)", norm):
         return "faculties", "faculty_count_or_list", "explicit"
@@ -947,12 +1022,21 @@ def _clause_facets(clause: str, primary_field: str) -> list[tuple[str, str]]:
     يضاعف الاسترجاع لأسئلة بسيطة تشترك في كلمات عامة، بينما هذه الثلاثة
     وحدها هي التي تُطلب مع غيرها في جملة واحدة بلا أداة عطف فاصلة.
     """
-    norm = normalize_arabic(clause)
+    norm = _OFFICIAL_ADJECTIVE_RE.sub(" ", normalize_arabic(clause))
+    norm = _EXCELLENCE_WORD_RE.sub(" ", norm)
+    norm = _MAIN_ADJECTIVE_RE.sub(" ", norm)
     facets: list[tuple[str, str]] = []
     for field_name, markers, answer_type in _CLAIM_MARKERS:
         if field_name == primary_field or field_name not in _FACET_FIELDS:
             continue
-        if any(normalize_arabic(marker) in norm for marker in markers):
+        if any(
+            _claim_marker_matches(
+                field_name=field_name,
+                marker=marker,
+                normalized_clause=norm,
+            )
+            for marker in markers
+        ):
             facets.append((field_name, answer_type))
     return facets
 
@@ -1016,6 +1100,14 @@ def _needs_same_turn_context(clause: str) -> bool:
     return bool(
         tokens.intersection(_SAME_TURN_REFERENCE_WORDS)
         or _SAME_TURN_REFERENCE_VERB_RE.search(norm)
+    )
+
+
+def _has_same_turn_reference(question: str) -> bool:
+    clauses = split_request_clauses(question)
+    return bool(
+        len(clauses) > 1
+        and any(_needs_same_turn_context(clause) for clause in clauses[1:])
     )
 
 
@@ -1437,6 +1529,7 @@ def build_conversation_frame(question: str, history: list) -> ConversationFrame:
         domains = ["general"]
     reference = _reference(question, contextual_history)
     has_reference = query_rewrite.has_reference_tokens(question)
+    same_turn_reference = _has_same_turn_reference(question)
     followup = context_mode in {
         CONTEXT_FOLLOWUP, CONTEXT_CORRECTION, CONTEXT_ASSISTANT_REFERENCE
     }
@@ -1448,6 +1541,7 @@ def build_conversation_frame(question: str, history: list) -> ConversationFrame:
         or (
             has_reference
             and reference is None
+            and not same_turn_reference
             and not _academic_context(positive)
         )
         or (_transfer_scope(expanded) == "unspecified")

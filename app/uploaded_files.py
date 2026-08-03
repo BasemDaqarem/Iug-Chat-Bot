@@ -29,6 +29,7 @@ from app.embeddings import build_index, embed_query
 from app.lexical import BM25
 from app.log import get_logger
 from app.retrieval import RetrievalCandidate, hybrid_candidates, hybrid_rank, record_trace
+from app.source_catalog import enrich_source_catalog
 from app.text_norm import normalize_arabic
 
 log = get_logger("uploaded_files")
@@ -57,6 +58,7 @@ class UploadedFilesStore:
         self._v2_meta: dict[str, list[dict]] = {}
         self._v2_level_by_chunk: dict[str, dict[str, str]] = {}
         self._v2_canonical_by_chunk: dict[str, dict[str, str]] = {}
+        self._planning_catalog_cache: tuple[dict, ...] | None = None
         self._admissions = AdmissionCatalog()
         self._state_lock = RLock()
         self._load_errors: dict[str, str] = {}
@@ -251,6 +253,7 @@ class UploadedFilesStore:
             self._v2_meta.pop(collection_name, None)
             self._v2_level_by_chunk.pop(collection_name, None)
             self._v2_canonical_by_chunk.pop(collection_name, None)
+            self._planning_catalog_cache = None
             self._load_errors.pop(collection_name, None)
             self._refresh_errors.pop(collection_name, None)
             self._admissions.remove_collection(
@@ -313,6 +316,7 @@ class UploadedFilesStore:
                 self._v2_meta.pop(collection_name, None)
                 self._v2_level_by_chunk.pop(collection_name, None)
                 self._v2_canonical_by_chunk.pop(collection_name, None)
+            self._planning_catalog_cache = None
             self._load_errors.pop(collection_name, None)
             self._refresh_errors.pop(collection_name, None)
         log.info("✅ Indexed uploaded file '%s' (%d chunks).", collection_name, len(chunks))
@@ -388,6 +392,7 @@ class UploadedFilesStore:
             self._v2_meta.pop(collection_name, None)
             self._v2_level_by_chunk.pop(collection_name, None)
             self._v2_canonical_by_chunk.pop(collection_name, None)
+            self._planning_catalog_cache = None
             self._load_errors.pop(collection_name, None)
             self._refresh_errors.pop(collection_name, None)
             self._admissions.remove_collection(collection_name, rebuild=False)
@@ -948,6 +953,69 @@ class UploadedFilesStore:
                 for name, chunks in sorted(self._chunks.items())
             ]
 
+    def planning_catalog(
+        self, allowed_collections: Optional[set[str]] = None
+    ) -> List[dict]:
+        """Return a bounded, content-free source map for query planning.
+
+        The semantic planner needs to know which authorized sources and schema
+        shapes actually exist, but it does not need document bodies.  Keeping
+        this aggregate inside the store preserves RBAC and avoids copying the
+        knowledge base into a planning prompt.
+        """
+        safe_metadata_fields = {
+            "record_type", "domain", "faculty", "program", "degree_level",
+            "academic_year", "branch", "registration_type",
+            "transfer_scope",
+        }
+        with self._state_lock:
+            permitted = (
+                set(self._chunks)
+                if allowed_collections is None
+                else set(allowed_collections)
+            )
+            if self._planning_catalog_cache is None:
+                built = []
+                for name, chunks in sorted(self._chunks.items()):
+                    metadata = list(self._v2_meta.get(name, []))
+                    built.append({
+                        "collection": name,
+                        "chunks_count": len(chunks),
+                        "indexed": bool(
+                            name in self._indexes
+                            and len(self._indexes[name]) == len(chunks)
+                        ),
+                        "record_types": sorted({
+                            str(item.get("record_type")).strip()
+                            for item in metadata
+                            if item.get("record_type")
+                        }),
+                        "domains": sorted({
+                            str(item.get("domain")).strip()
+                            for item in metadata
+                            if item.get("domain")
+                        }),
+                        "metadata_fields": sorted({
+                            key
+                            for item in metadata
+                            for key, value in item.items()
+                            if key in safe_metadata_fields
+                            and value not in (None, "")
+                        }),
+                    })
+                self._planning_catalog_cache = tuple(built)
+            catalog = [
+                {
+                    **item,
+                    "record_types": list(item["record_types"]),
+                    "domains": list(item["domains"]),
+                    "metadata_fields": list(item["metadata_fields"]),
+                }
+                for item in self._planning_catalog_cache
+                if item["collection"] in permitted
+            ]
+            return enrich_source_catalog(catalog)
+
     def _usable_index(self, collection_name: str) -> Optional[np.ndarray]:
         """The file's index, only if it exists and still matches its chunks."""
         with self._state_lock:
@@ -1207,6 +1275,21 @@ class UploadedFilesStore:
             normalize_arabic(str(metadata["record_type"])) not in record_types
         ):
             return False
+
+        for key in (
+            "faculty", "program", "branch", "academic_year",
+            "registration_type", "transfer_scope",
+        ):
+            expected = wanted.get(key)
+            actual = metadata.get(key)
+            # Missing metadata does not hard-reject a legacy record.  A known
+            # contradictory value does, and the caller retries without the
+            # whole filter if it yields no confident candidates.
+            if expected and actual and (
+                normalize_arabic(str(expected))
+                != normalize_arabic(str(actual))
+            ):
+                return False
 
         entity = normalize_arabic(str(wanted.get("entity") or ""))
         entity_terms = [

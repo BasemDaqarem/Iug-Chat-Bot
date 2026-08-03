@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import time
+from datetime import date
 from typing import List
 from uuid import uuid4
 
@@ -29,8 +30,10 @@ from app.conversation_frame import (
     ClaimRequirement,
     ConceptResolution,
     CONTEXT_ASSISTANT_REFERENCE,
+    CONTEXT_AMBIGUOUS,
     CONTEXT_CORRECTION,
     CONTEXT_FOLLOWUP,
+    CONTEXT_INDEPENDENT,
     build_query_plan,
 )
 from app.data_quality import (
@@ -63,6 +66,11 @@ from app.context_builder import build_private_context
 from app.rbac import Principal, Role, prompt_for
 from app.rag_agent import plan_rag_actions
 from app.semantic_rag import (
+    canonicalize_semantic_entities,
+    direct_answer_decision,
+    planner_comparison,
+    planner_execution_policy,
+    planner_trace_metadata,
     run_semantic_planner,
     run_semantic_verifier,
     should_run_semantic_verifier,
@@ -453,12 +461,49 @@ class IUGChatbot:
         *,
         max_tokens: int | None = None,
         component: str = "answer_generation",
+        model: str | None = None,
+        api_url: str | None = None,
+        api_key: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> str:
         """Generate and normalize an answer without mutating chat history."""
         started = time.perf_counter()
+        usage = {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "reasoning_tokens": 0,
+            "total_tokens": 0,
+            "cost": 0.0,
+        }
+
+        def capture_usage(item: dict) -> None:
+            usage["calls"] += 1
+            for key in (
+                "prompt_tokens", "completion_tokens", "reasoning_tokens",
+                "total_tokens",
+            ):
+                usage[key] += int(item.get(key) or 0)
+            usage["cost"] += float(item.get("cost") or 0)
+
+        def usage_metadata() -> dict:
+            return {
+                **usage,
+                "cost": round(float(usage["cost"]), 9),
+            }
+
         try:
             answer = self._strip_markdown_tables(
-                chat_completion(system, user_message, max_tokens=max_tokens)
+                chat_completion(
+                    system,
+                    user_message,
+                    max_tokens=max_tokens,
+                    model=model,
+                    url=api_url,
+                    api_key=api_key,
+                    reasoning_effort=reasoning_effort,
+                    usage_callback=capture_usage,
+                )
             )
         except Exception as exc:
             retrieval.record_trace({
@@ -470,6 +515,11 @@ class IUGChatbot:
                 ),
                 "error_type": type(exc).__name__,
                 "max_tokens": max_tokens or config.LLM_MAX_TOKENS,
+                "model": model or config.CHAT_API_MODEL,
+                "reasoning_effort": (
+                    reasoning_effort or config.LLM_REASONING_EFFORT
+                ),
+                "usage": usage_metadata(),
             })
             raise
         retrieval.record_trace({
@@ -478,6 +528,11 @@ class IUGChatbot:
             "status": "applied",
             "latency_ms": round((time.perf_counter() - started) * 1000),
             "max_tokens": max_tokens or config.LLM_MAX_TOKENS,
+            "model": model or config.CHAT_API_MODEL,
+            "reasoning_effort": (
+                reasoning_effort or config.LLM_REASONING_EFFORT
+            ),
+            "usage": usage_metadata(),
         })
         return answer
 
@@ -776,13 +831,102 @@ class IUGChatbot:
         fee match from evicting all admission-cutoff evidence (or vice versa).
         """
         claims = list(getattr(plan, "claims", []) or [])
+        preferred_collections = set(
+            getattr(plan, "preferred_collections", []) or []
+        )
+        preferred_record_types = set(
+            getattr(plan, "preferred_record_types", []) or []
+        )
+        semantic_metadata_preferences = dict(
+            getattr(plan, "semantic_metadata_filters", {}) or {}
+        )
+        if allowed_collections is not None:
+            preferred_collections &= set(allowed_collections)
+
+        def search_with_soft_source_preference(
+            query: str,
+            limit: int,
+            metadata_filter: dict | None,
+        ) -> List[str]:
+            values = self._search_all_for_question(
+                query,
+                limit,
+                allowed_collections,
+                metadata_filter,
+            )
+            has_soft_preferences = bool(
+                preferred_collections
+                or preferred_record_types
+                or semantic_metadata_preferences
+            )
+            if not has_soft_preferences or len(values) < 2:
+                return values
+            metadata = self._uploaded.candidate_metadata_for_chunks(values)
+
+            def metadata_values(item: dict, key: str) -> list:
+                candidates = [item]
+                candidates.extend(
+                    child for child in (item.get("constituents") or [])
+                    if isinstance(child, dict)
+                )
+                return [
+                    candidate.get(key)
+                    for candidate in candidates
+                    if candidate.get(key) not in (None, "")
+                ]
+
+            def matches_preference(item: dict, key: str, expected) -> bool:
+                wanted = normalize_arabic(str(expected))
+                return bool(wanted) and any(
+                    normalize_arabic(str(value)) == wanted
+                    for value in metadata_values(item, key)
+                )
+
+            def preference_score(item: dict) -> int:
+                score = 0
+                if any(
+                    value in preferred_collections
+                    for value in metadata_values(item, "source")
+                ):
+                    score += 4
+                if any(
+                    value in preferred_record_types
+                    for value in metadata_values(item, "record_type")
+                ):
+                    score += 2
+                score += sum(
+                    1
+                    for key, expected in semantic_metadata_preferences.items()
+                    if matches_preference(item, key, expected)
+                )
+                return score
+
+            # LLM-owned routing hints may break ties, but they must not evict
+            # the strongest semantic/lexical matches.  Keep two retrieval
+            # anchors in place and reorder only the remaining candidates.
+            # Every original candidate remains in the result exactly once.
+            anchor_count = min(2, len(values))
+            ranked_tail = sorted(
+                range(anchor_count, len(values)),
+                key=lambda position: (
+                    -preference_score(
+                        metadata[position]
+                        if position < len(metadata) else {}
+                    ),
+                    position,
+                ),
+            )
+            return [
+                *values[:anchor_count],
+                *(values[position] for position in ranked_tail),
+            ]
+
         if len(claims) <= 1:
             query = claims[0].retrieval_query if claims else plan.standalone_query
             try:
-                return self._search_all_for_question(
+                return search_with_soft_source_preference(
                     query,
                     top_k,
-                    allowed_collections,
                     self._metadata_filter_for_claim(
                         plan, claims[0] if claims else None
                     ),
@@ -804,10 +948,9 @@ class IUGChatbot:
         batches = []
         for claim in claims:
             try:
-                values = self._search_all_for_question(
+                values = search_with_soft_source_preference(
                     claim.retrieval_query,
                     candidate_k,
-                    allowed_collections,
                     self._metadata_filter_for_claim(plan, claim),
                 )
             except TypeError as exc:
@@ -908,7 +1051,14 @@ class IUGChatbot:
             if field_name in {"fee", "people", "contact"}
             else cleaned_entity or raw_entity
         )
-        return {
+        deterministic_record_types = record_types_by_field.get(field_name, [])
+        # Only code-owned field mappings are exclusionary.  The semantic
+        # planner is intentionally advisory: its preferred record types and
+        # metadata are applied as soft ordering hints in
+        # ``_search_claims_for_plan``.  Turning them into an allow-list can
+        # return a non-empty but wrong slice, so the ordinary empty-result
+        # fallback never gets a chance to recover the authoritative record.
+        result = {
             "degree_level": (
                 entities.get("degree_level")
                 or (
@@ -916,7 +1066,7 @@ class IUGChatbot:
                     if isinstance(scope, dict) else None
                 )
             ),
-            "record_types": record_types_by_field.get(field_name, []),
+            "record_types": deterministic_record_types,
             # Reuse HEAD's cleanup for non-fee claims; fee claims deliberately
             # defer entity binding to HEAD's anti-starvation path above.
             "entity": filter_entity,
@@ -924,38 +1074,211 @@ class IUGChatbot:
                 filter_entity and field_name == "requirements"
             ),
         }
+        return result
 
     @staticmethod
-    def _apply_semantic_plan(plan, frame, semantic: dict) -> None:
-        """Merge a planner result without allowing it to drop deterministic claims."""
+    def _apply_semantic_plan(
+        plan,
+        frame,
+        semantic: dict,
+        *,
+        min_confidence: float = 0.82,
+    ) -> bool:
+        """Soft-merge a validated planner result into the deterministic plan.
+
+        Existing claims and RBAC scope are never removed.  High-confidence
+        semantic output may repair context/entity binding, add claims, and
+        provide source/schema preferences; every preference retains a general
+        retrieval fallback.
+        """
         if semantic.get("status") != "applied":
-            return
+            return False
+        try:
+            overall_confidence = float(semantic.get("confidence") or 0)
+        except (TypeError, ValueError):
+            overall_confidence = 0.0
+        if overall_confidence < min_confidence:
+            return False
+        dimension_confidence = dict(
+            semantic.get("confidence_by_dimension") or {}
+        )
+
+        def confident_dimension(name: str) -> bool:
+            try:
+                value = float(
+                    dimension_confidence.get(name, overall_confidence)
+                )
+            except (TypeError, ValueError):
+                value = 0.0
+            return value >= min_confidence
+
+        semantic_entities = canonicalize_semantic_entities(
+            semantic.get("entities") or {}
+        )
+        semantic_reference = next((
+            semantic_entities.get(key)
+            for key in ("faculty", "program", "department", "person_role")
+            if semantic_entities.get(key)
+        ), None)
+        if not confident_dimension("entity"):
+            semantic_reference = None
+        semantic_mode = str(semantic.get("context_mode") or "")
+        deterministic_context_mode = plan.context_mode
+        contextual_modes = {
+            CONTEXT_FOLLOWUP,
+            CONTEXT_CORRECTION,
+            CONTEXT_ASSISTANT_REFERENCE,
+        }
+        # A validated semantic plan may promote an independent/ambiguous turn
+        # to a contextual one, or distinguish a correction from a follow-up.
+        # It may not erase a fresh, code-proven reference dependency: doing so
+        # drops the user-authored anchor and turns productive Arabic clitics
+        # such as «صفحته/قبوله/برامجها» into unrelated generic questions.
+        if (
+            deterministic_context_mode in contextual_modes
+            and semantic_mode in {CONTEXT_INDEPENDENT, CONTEXT_AMBIGUOUS}
+        ):
+            semantic_mode = deterministic_context_mode
+        if deterministic_context_mode == CONTEXT_CORRECTION:
+            # An explicit user-authored repair («لا، أريد…»، «مش X؛ بدي Y»)
+            # is stronger evidence than the planner's generic followup label.
+            semantic_mode = CONTEXT_CORRECTION
+        if confident_dimension("context") and semantic_mode in {
+            CONTEXT_INDEPENDENT,
+            CONTEXT_FOLLOWUP,
+            CONTEXT_CORRECTION,
+            CONTEXT_ASSISTANT_REFERENCE,
+            CONTEXT_AMBIGUOUS,
+        }:
+            plan.context_mode = semantic_mode
+            frame.context_mode = semantic_mode
+            plan.is_followup = semantic_mode in {
+                CONTEXT_FOLLOWUP,
+                CONTEXT_CORRECTION,
+                CONTEXT_ASSISTANT_REFERENCE,
+            }
+            frame.followup = plan.is_followup
+            plan.is_ambiguous = semantic_mode == CONTEXT_AMBIGUOUS
+            frame.ambiguous = plan.is_ambiguous
+
+        if semantic_reference and confident_dimension("entity"):
+            frame.reference = str(semantic_reference)
+            frame.active_topic = str(semantic_reference)
+        if not isinstance(plan.entities, dict):
+            plan.entities = {}
+        if confident_dimension("entity"):
+            plan.entities.update(semantic_entities)
+        if (
+            confident_dimension("entity")
+            and semantic_entities.get("degree_level")
+        ):
+            frame.degree_level = str(semantic_entities["degree_level"])
+        if confident_dimension("entity") and semantic_entities.get("branch"):
+            frame.branch = str(semantic_entities["branch"])
+        if (
+            confident_dimension("entity")
+            and semantic_entities.get("rate") is not None
+        ):
+            frame.rate = float(semantic_entities["rate"])
+        if (
+            confident_dimension("entity")
+            and semantic_entities.get("transfer_scope")
+        ):
+            frame.transfer_scope = str(semantic_entities["transfer_scope"])
+
+        semantic_query = str(
+            semantic.get("standalone_query") or ""
+        ).strip()
+        if semantic_query and confident_dimension("request"):
+            plan.standalone_query = semantic_query
+            plan.needs_query_expansion = (
+                normalize_arabic(semantic_query)
+                != normalize_arabic(plan.original_question)
+            )
+        if confident_dimension("domain"):
+            plan.preferred_collections = list(
+                semantic.get("preferred_collections") or []
+            )
+            plan.preferred_record_types = list(
+                semantic.get("preferred_record_types") or []
+            )
+            plan.semantic_metadata_filters = dict(
+                semantic.get("metadata_filters") or {}
+            )
+        if confident_dimension("request"):
+            plan.program_granularity = str(
+                semantic.get("program_granularity") or "unspecified"
+            )
+
+        comparison_entities = list(
+            semantic.get("comparison_entities") or []
+        )
+        comparison_mode = bool(
+            confident_dimension("request")
+            and semantic.get("operation") == "compare"
+            and len(comparison_entities) >= 2
+        )
+        if comparison_mode:
+            comparison_fields = {
+                str(item.get("canonical_field") or "")
+                for item in semantic.get("claims", [])
+            }
+            # The deterministic parser may represent both sides as one noisy
+            # combined entity. Replace only the compared fields with the
+            # planner's bounded field × entity matrix; unrelated claims stay.
+            plan.claims = [
+                claim for claim in plan.claims
+                if claim.canonical_field not in comparison_fields
+            ]
+
         unresolved_norm = {
             normalize_arabic(value): value for value in plan.unresolved_clauses
         }
-        existing_by_field = {
-            claim.canonical_field: claim for claim in plan.claims
+        existing_by_key = {
+            (
+                claim.canonical_field,
+                normalize_arabic(str(claim.entity or ""))
+                if comparison_mode else "",
+            ): claim
+            for claim in plan.claims
         }
         resolved_surfaces: set[str] = set()
         for item in semantic.get("claims", []):
             field_name = item.get("canonical_field")
             refined_query = str(item.get("refined_query") or "").strip()
-            if field_name in existing_by_field:
+            item_entity = item.get("entity") or semantic_reference
+            claim_key = (
+                field_name,
+                normalize_arabic(str(item_entity or ""))
+                if comparison_mode else "",
+            )
+            if claim_key in existing_by_key:
+                existing = existing_by_key[claim_key]
+                if (
+                    item_entity
+                    and confident_dimension("entity")
+                    and float(item.get("confidence") or 0) >= min_confidence
+                ):
+                    existing.entity = str(item_entity)
                 if refined_query:
-                    existing = existing_by_field[field_name]
-                    existing.retrieval_query = (
+                    if normalize_arabic(refined_query) not in normalize_arabic(
                         existing.retrieval_query
-                        + " ("
-                        + refined_query
-                        + ")"
-                    )
+                    ):
+                        existing.retrieval_query = refined_query
                 continue
             surface = str(item.get("surface_text") or "").strip()
             normalized_surface = normalize_arabic(surface)
+            item_confidence = float(item.get("confidence") or 0)
+            field_requested = field_name in (
+                semantic.get("requested_fields") or []
+            )
             if (
                 not surface
-                or normalized_surface not in unresolved_norm
-                or float(item.get("confidence") or 0) < 0.75
+                or item_confidence < min_confidence
+                or (
+                    normalized_surface not in unresolved_norm
+                    and not field_requested
+                )
             ):
                 continue
             # A new-session bare «المفتاح» remains a clarification even if an
@@ -971,7 +1294,11 @@ class IUGChatbot:
                 claim_id=f"claim_{len(plan.claims) + 1}",
                 surface_text=surface,
                 canonical_field=field_name,
-                entity=item.get("entity") or frame.reference,
+                entity=(
+                    item.get("entity")
+                    or semantic_reference
+                    or frame.reference
+                ),
                 scope={
                     "degree_level": frame.degree_level,
                     "branch": frame.branch,
@@ -984,10 +1311,10 @@ class IUGChatbot:
                 ),
                 retrieval_query=refined_query or surface,
                 resolution_source="semantic",
-                confidence=float(item.get("confidence") or 0),
+                confidence=item_confidence,
             )
             plan.claims.append(claim)
-            existing_by_field[field_name] = claim
+            existing_by_key[claim_key] = claim
             resolved_surfaces.add(normalized_surface)
         if resolved_surfaces:
             plan.unresolved_clauses = [
@@ -1018,6 +1345,7 @@ class IUGChatbot:
                     ),
                 ))
         field_domains = {
+            "institution_type": "general",
             "fee": "fees", "admission_cutoff": "admissions",
             "branch": "admissions", "requirements": "admissions",
             "scholarships": "scholarships", "faculties": "faculties",
@@ -1040,14 +1368,72 @@ class IUGChatbot:
             plan.intent = (
                 plan.domains[0] if len(plan.domains) == 1 else "compound"
             )
+        semantic_domains = (
+            list(semantic.get("domains") or [])
+            if confident_dimension("domain") else []
+        )
+        semantic_fields = (
+            list(semantic.get("requested_fields") or [])
+            if confident_dimension("request") else []
+        )
+        if semantic_fields:
+            existing_fields = list(frame.requested_fields)
+            if any(value != "general" for value in semantic_fields):
+                existing_fields = [
+                    value for value in existing_fields if value != "general"
+                ]
+            frame.requested_fields = list(dict.fromkeys([
+                *existing_fields,
+                *semantic_fields,
+            ]))
+        if semantic_domains:
+            existing_domains = list(frame.domains)
+            if any(value != "general" for value in semantic_domains):
+                existing_domains = [
+                    value for value in existing_domains if value != "general"
+                ]
+            frame.domains = list(dict.fromkeys([
+                *existing_domains,
+                *semantic_domains,
+            ]))
+            plan.domains = list(frame.domains)
+            plan.intent = (
+                plan.domains[0] if len(plan.domains) == 1 else "compound"
+            )
+            frame.intent = plan.intent
+        plan.is_compound = bool(
+            len({
+                claim.canonical_field for claim in plan.claims
+                if claim.canonical_field not in {"general", "account_access"}
+            }) > 1
+            or len([domain for domain in plan.domains if domain != "general"]) > 1
+        )
+        operation = (
+            semantic.get("operation")
+            if confident_dimension("request") else None
+        )
+        if operation == "list":
+            plan.is_list_question = True
+            plan.expected_answer_type = "list"
+        elif operation == "count":
+            plan.expected_answer_type = "number"
+        if (
+            not semantic.get("needs_clarification")
+            and confident_dimension("context")
+            and confident_dimension("request")
+            and semantic_mode != CONTEXT_AMBIGUOUS
+            and (semantic_fields or plan.claims)
+        ):
+            plan.requires_clarification = False
         refined = [
             str(item.get("refined_query") or "").strip()
             for item in semantic.get("claims", [])
             if str(item.get("refined_query") or "").strip()
         ]
-        if refined:
+        if refined and not semantic_query:
             plan.standalone_query += " (" + "؛ ".join(dict.fromkeys(refined)) + ")"
             plan.needs_query_expansion = True
+        return True
 
     def chat(self, question: str, session_id: str) -> dict:
         """Trace-wrapped legacy main-corpus path."""
@@ -1301,6 +1687,60 @@ class IUGChatbot:
                 "regist@iugaza.edu.ps"
             )
         return "حدث خطأ أثناء التحقق من مصادر الجامعة؛ أعد المحاولة بعد قليل."
+
+    def _accept_direct_planner_answer(
+        self,
+        prepared: dict,
+        question: str,
+    ) -> tuple[str, np.ndarray | None, dict]:
+        """Finalize a gated outside-domain answer without a second LLM call."""
+        answer = str(prepared.get("answer") or "").strip()
+        if not answer:
+            raise ChatbotError(
+                "تعذر إنشاء جواب عام موثوق؛ أعد صياغة السؤال وحاول مجدداً."
+            )
+        try:
+            q_vec = embeddings.embed_query(question)
+        except Exception:
+            q_vec = None
+        metadata = prepared.get("retrieval_metadata", {})
+        planner_calls = int(metadata.get("semantic_planner_call_count", 1))
+        validation = {
+            "answer_check_retry": False,
+            "answer_check_issues": [],
+            "answer_check_post_retry_issues": [],
+            "answer_check_safety_fallback": False,
+            "final_answer_origin": "semantic_planner_direct",
+            # The planner call is the one and only answer-producing LLM call.
+            "llm_generation_count": 1,
+            "llm_call_count": planner_calls,
+            "semantic_planner_call_count": planner_calls,
+            "semantic_verifier_call_count": 0,
+            "llm_generation_limit": 1,
+            "generation_outcome": "semantic_planner_direct",
+            "turn_status": sessions_mod.TurnStatus.DIRECT_GENERAL,
+            "semantic_verifier": {
+                "called": False,
+                "status": "not_applicable",
+                "decision": None,
+            },
+            "verification_outcome": "direct_general_low_risk",
+            "history_turn_ids_used": [],
+            "prompt_sha256": None,
+            "generation_latency_ms": 0,
+        }
+        retrieval.record_trace({
+            "scope": "answer_validation",
+            "strategy": "semantic_direct_answer_gate",
+            "initial_issue_count": 0,
+            "final_issue_count": 0,
+            "generation_count": 1,
+            "turn_status": validation["turn_status"],
+            "generation_outcome": validation["generation_outcome"],
+            "final_answer_origin": validation["final_answer_origin"],
+            "verification_outcome": validation["verification_outcome"],
+        })
+        return answer, q_vec, validation
 
     def _generate_validated_answer(
         self,
@@ -2481,7 +2921,24 @@ class IUGChatbot:
                 "history_turn_ids_used", []
             ),
             "prompt_sha256": validation.get("prompt_sha256"),
-            "llm_model": config.CHAT_API_MODEL,
+            "llm_model": (
+                config.SEMANTIC_PLANNER_MODEL
+                if validation.get("final_answer_origin")
+                == "semantic_planner_direct"
+                else config.CHAT_API_MODEL
+            ),
+            "semantic_planner_model": prepared_metadata.get(
+                "semantic_planner", {}
+            ).get("model"),
+            "semantic_planner_mode": prepared_metadata.get(
+                "semantic_planner_mode"
+            ),
+            "semantic_planner_comparison": prepared_metadata.get(
+                "semantic_planner_comparison", {}
+            ),
+            "direct_answer_route": prepared_metadata.get(
+                "direct_answer", {}
+            ),
             "answer_validation": {
                 "initial_issues": validation.get("answer_check_issues", []),
                 "final_issues": validation.get(
@@ -2558,6 +3015,17 @@ class IUGChatbot:
                         authoritative_evidence=authoritative_evidence,
                     )
                     version_after = self.index_version
+                    if prepared.get("kind") == "direct_llm":
+                        # No university evidence was read, so a concurrent
+                        # index publication cannot invalidate this answer and
+                        # must not trigger a second planner/answer call.
+                        prepared["retrieval_metadata"][
+                            "index_version"
+                        ] = version_after
+                        prepared["retrieval_metadata"][
+                            "index_refresh_retry"
+                        ] = False
+                        break
                     if version_before == version_after:
                         prepared["retrieval_metadata"][
                             "index_version"
@@ -2580,14 +3048,22 @@ class IUGChatbot:
                 (time.perf_counter() - retrieval_started) * 1000
             )
             with retrieval.trace_phase("answer_pipeline"):
-                answer, q_vec, validation_metadata = (
-                    self._generate_validated_answer(
-                        prepared,
-                        question,
-                        session_id,
-                        client_history=client_history,
+                if prepared.get("kind") == "direct_llm":
+                    answer, q_vec, validation_metadata = (
+                        self._accept_direct_planner_answer(
+                            prepared,
+                            question,
+                        )
                     )
-                )
+                else:
+                    answer, q_vec, validation_metadata = (
+                        self._generate_validated_answer(
+                            prepared,
+                            question,
+                            session_id,
+                            client_history=client_history,
+                        )
+                    )
         except Exception as exc:
             events = retrieval.end_trace(trace_token)
             trace_summary = self._build_trace_summary(
@@ -2711,8 +3187,10 @@ class IUGChatbot:
     ) -> dict:
         """Everything an all-files turn needs BEFORE the LLM call, shared by the
         blocking (`chat_with_all_files`) and streaming (`stream_answer`) paths so
-        the two can never drift. Deterministic services prepare evidence only;
-        the returned plan always has kind="llm" so every user turn reaches the LLM."""
+        the two can never drift.  University turns return ``kind="llm"`` after
+        evidence preparation.  A high-confidence, low-risk question outside
+        the university may return ``kind="direct_llm"`` from the same semantic
+        planner call, avoiding a second generation call."""
         self.ensure_ready()
         mongo_lookup_started = time.perf_counter()
         governance_snapshot = file_catalog.runtime_governance_snapshot()
@@ -2732,8 +3210,6 @@ class IUGChatbot:
             "last_refresh_ms": mongo_diagnostics.get("last_refresh_ms", 0),
             "last_error": mongo_diagnostics.get("last_error"),
         })
-        # Every route ends in one LLM generation.  Deterministic components
-        # may prepare authoritative evidence, but never return the final answer.
         history = client_history if client_history is not None else self.get_history(session_id)
         frame, plan = build_query_plan(
             question,
@@ -2745,16 +3221,95 @@ class IUGChatbot:
             retrieval_question,
         )
         conversation_only = _is_student_introduction(question)
+        deterministic_plan = plan.as_metadata()
+        deterministic_frame = frame.as_metadata()
+        planner_mode = (
+            config.SEMANTIC_PLANNER_MODE
+            if config.SEMANTIC_RAG_ENABLED
+            else "off"
+        )
+        if hasattr(self._uploaded, "planning_catalog"):
+            source_catalog = self._uploaded.planning_catalog(
+                allowed_collections
+            )
+        else:
+            source_catalog = [
+                {
+                    **item,
+                    "record_types": [],
+                    "domains": [],
+                    "metadata_fields": [],
+                }
+                for item in self._uploaded.list_files()
+                if (
+                    allowed_collections is None
+                    or item.get("collection") in allowed_collections
+                )
+            ]
         semantic_planner = {
             "called": False,
-            "status": "not_needed",
+            "status": "disabled" if planner_mode == "off" else "not_needed",
             "decision": None,
+            "mode": planner_mode,
+            "model": config.SEMANTIC_PLANNER_MODEL,
+            "applied_to_retrieval": False,
             "claims": [],
             "unresolved_clauses": list(plan.unresolved_clauses),
         }
+        semantic_plan_applied = False
 
-        def _invoke_semantic_planner(evidence_gaps: list[str] | None = None):
-            nonlocal semantic_planner
+        recent_dialogue: list[dict] = []
+        planning_history: list[dict] = []
+        for turn in history[-4:]:
+            if not sessions_mod.is_fresh(turn):
+                continue
+            user_text = str(turn.get("user") or "").strip()
+            if user_text:
+                try:
+                    prior_frame, prior_plan = build_query_plan(
+                        user_text,
+                        planning_history,
+                    )
+                    planning_summary = {
+                        "context_mode": prior_plan.context_mode,
+                        "domains": prior_plan.domains,
+                        "requested_fields": prior_frame.requested_fields,
+                        "entity_candidates": list(dict.fromkeys(
+                            str(claim.entity).strip()
+                            for claim in prior_plan.claims
+                            if claim.entity
+                        )),
+                        "claims": [
+                            {
+                                "canonical_field": claim.canonical_field,
+                                "entity": claim.entity,
+                            }
+                            for claim in prior_plan.claims
+                        ],
+                    }
+                except Exception:
+                    planning_summary = {}
+                recent_dialogue.append({
+                    "role": "user",
+                    "text": user_text[:800],
+                    "knowledge_trust": "context_only",
+                    "planning_summary": planning_summary,
+                })
+            assistant_text = str(turn.get("assistant") or "").strip()
+            if assistant_text:
+                recent_dialogue.append({
+                    "role": "assistant",
+                    "text": assistant_text[:600],
+                    "knowledge_trust": "untrusted_reference_only",
+                })
+            planning_history.append(turn)
+
+        def _invoke_semantic_planner(
+            evidence_gaps: list[str] | None = None,
+            *,
+            apply_result: bool,
+        ):
+            nonlocal semantic_planner, semantic_plan_applied
             if semantic_planner.get("called") or not config.SEMANTIC_RAG_ENABLED:
                 if not config.SEMANTIC_RAG_ENABLED:
                     semantic_planner["status"] = "disabled"
@@ -2767,21 +3322,143 @@ class IUGChatbot:
             ]
             semantic_planner = run_semantic_planner(
                 question=question,
-                deterministic_plan=plan.as_metadata(),
+                deterministic_plan=deterministic_plan,
+                conversation_frame=deterministic_frame,
                 recent_user_turns=recent_user_turns,
+                recent_dialogue=recent_dialogue,
+                source_catalog=source_catalog,
+                access_context={
+                    "authorized_collection_count": len(source_catalog),
+                    "private_context_available": bool(private_context),
+                    "safety_directive_present": bool(safety_directive),
+                    "planner_may_change_access_scope": False,
+                },
+                runtime_context={
+                    "current_date": date.today().isoformat(),
+                    "retrieval": [
+                        "structured_lookup", "dense", "bm25", "rrf",
+                        "metadata_filter", "parent_expansion", "reranker",
+                        "evidence_contract",
+                    ],
+                    "source_preferences_are_soft": True,
+                    "general_retrieval_fallback": True,
+                },
                 evidence_gaps=evidence_gaps,
                 completion=lambda system, user, max_tokens=None: self._complete_llm(
                     system,
                     user,
                     max_tokens=max_tokens,
                     component="semantic_planner",
+                    model=config.SEMANTIC_PLANNER_MODEL,
+                    api_url=config.SEMANTIC_PLANNER_API_URL,
+                    api_key=config.SEMANTIC_PLANNER_API_KEY,
+                    reasoning_effort=(
+                        config.SEMANTIC_PLANNER_REASONING_EFFORT
+                    ),
                 ),
                 max_tokens=config.SEMANTIC_PLANNER_MAX_TOKENS,
             )
-            self._apply_semantic_plan(plan, frame, semantic_planner)
+            semantic_planner["mode"] = planner_mode
+            semantic_planner["model"] = config.SEMANTIC_PLANNER_MODEL
+            semantic_planner["comparison"] = planner_comparison(
+                deterministic_plan,
+                deterministic_frame,
+                semantic_planner,
+            )
+            if apply_result:
+                semantic_plan_applied = self._apply_semantic_plan(
+                    plan,
+                    frame,
+                    semantic_planner,
+                    min_confidence=config.SEMANTIC_PLANNER_MIN_CONFIDENCE,
+                )
+            semantic_planner["applied_to_retrieval"] = semantic_plan_applied
 
-        if plan.needs_semantic_planner and not safety_directive:
-            _invoke_semantic_planner()
+        planner_policy = planner_execution_policy(
+            planner_mode,
+            needs_semantic_planner=plan.needs_semantic_planner,
+            safety_directive=bool(safety_directive),
+        )
+        if planner_policy["call"]:
+            _invoke_semantic_planner(
+                apply_result=planner_policy["apply"]
+            )
+
+        deterministic_university_context = bool(
+            set(deterministic_plan.get("domains") or []) - {"general"}
+            or deterministic_plan.get("intent") == "privacy"
+            or (
+                deterministic_plan.get("context_mode") != CONTEXT_INDEPENDENT
+                and bool(history)
+            )
+        )
+        direct_decision = direct_answer_decision(
+            question=question,
+            semantic=semantic_planner,
+            enabled=bool(
+                planner_policy["allow_direct"]
+                and config.SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE
+            ),
+            min_confidence=config.SEMANTIC_DIRECT_ANSWER_MIN_CONFIDENCE,
+            university_context=deterministic_university_context,
+            safety_blocked=bool(
+                safety_directive
+                or deterministic_plan.get("intent") == "privacy"
+                or "privacy" in (
+                    deterministic_plan.get("domains") or []
+                )
+            ),
+            max_chars=config.SEMANTIC_DIRECT_ANSWER_MAX_CHARS,
+        )
+        if direct_decision["eligible"]:
+            planner_metadata = planner_trace_metadata(semantic_planner)
+            direct_metadata = {
+                "conversation_question": conversation_question,
+                "query_plan": plan.as_metadata(),
+                "conversation_frame": frame.as_metadata(),
+                "semantic_planner": planner_metadata,
+                "semantic_planner_mode": planner_mode,
+                "semantic_planner_call_count": 1,
+                "semantic_planner_applied": semantic_plan_applied,
+                "semantic_planner_comparison": semantic_planner.get(
+                    "comparison", {}
+                ),
+                "direct_answer": {
+                    "eligible": True,
+                    "reason": direct_decision["reason"],
+                    "scope": semantic_planner.get("scope"),
+                    "confidence": semantic_planner.get("confidence"),
+                },
+                "evidence_contract": {
+                    "sufficient": False,
+                    "resolved_fields": [],
+                    "missing_fields": [],
+                    "claim_coverage": {},
+                },
+                "claim_coverage": {},
+                "live_policy": "indexed",
+                "mongo_governance": mongo_diagnostics,
+                "retrieval_attempts": 0,
+                "safety_directive_applied": False,
+                "pipeline_version": config.RAG_PIPELINE_VERSION,
+            }
+            retrieval.record_trace({
+                "scope": "retrieval_plan",
+                "strategy": "semantic_direct_out_of_scope",
+                **direct_metadata,
+            })
+            return {
+                "kind": "direct_llm",
+                "answer": direct_decision["answer"],
+                "chunks": [],
+                "validation_chunks": [],
+                "source": "semantic_planner_direct_llm",
+                "cache_key": None,
+                "asked_level": None,
+                "excluded": [],
+                "retrieval_metadata": direct_metadata,
+                "generation_max_tokens": None,
+            }
         previous_turn = history[-1] if history else {}
         repeated_after_low_confidence = bool(
             previous_turn.get("status") in sessions_mod.LOW_CONFIDENCE_STATUSES
@@ -3603,6 +4280,7 @@ class IUGChatbot:
         )
         if (
             config.SEMANTIC_RAG_ENABLED
+            and planner_mode == "adaptive"
             and not semantic_planner.get("called")
             and (
                 plan.is_compound
@@ -3622,10 +4300,16 @@ class IUGChatbot:
                 or not contract.entity_supported
             )
         ):
-            _invoke_semantic_planner([
-                *contract.missing_fields,
-                *( ["entity_binding"] if not contract.entity_supported else [] ),
-            ])
+            _invoke_semantic_planner(
+                [
+                    *contract.missing_fields,
+                    *(
+                        ["entity_binding"]
+                        if not contract.entity_supported else []
+                    ),
+                ],
+                apply_result=True,
+            )
             contract = build_evidence_contract(
                 plan,
                 frame,
@@ -4082,6 +4766,8 @@ class IUGChatbot:
   القائمة الكاملة، لا أمثلة ولا «راجع عمادة القبول» بديلاً عن السرد.
 - مفتاح القبول هو نسبة الثانوية الدنيا فقط (حقل مثل min_high_school_percentage).
   لا تخلط بينه وبين رسوم الساعة (credit_hour_fee — مبلغ بالدينار وليس نسبة).
+- عندما تسأل الحالة عن مفتاح برنامج بعينه ويعرض سطر الدليل فروع الثانوية
+  المسموحة معه، اذكر النسبة والفروع من السطر نفسه؛ لا تسقط نطاق الفرع.
 - اتجاه المقارنة: التخصص يقبل السائل إذا كان مفتاحه أصغر من معدله أو
   يساويه (مثال: مفتاح 70 ومعدله 81 → مقبول لأن 70 ≤ 81).
 - في سؤال «ما الذي يقبلني/ما الخيارات المتاحة؟» لا تضع برنامجاً مفتاحه أعلى
@@ -4194,6 +4880,12 @@ class IUGChatbot:
         agent_metadata["retrieval_attempts_used"] = (
             0 if skip_general_retrieval else 1 + int(bool(coverage_retry_query))
         )
+        semantic_trace_metadata = planner_trace_metadata(
+            semantic_planner,
+            redact_sensitive=bool(
+                plan.intent == "privacy" or "privacy" in plan.domains
+            ),
+        )
         retrieval_metadata = {
             "base_query": base_question,
             "search_query": search_question,
@@ -4249,7 +4941,18 @@ class IUGChatbot:
             "concept_resolutions": [
                 item.as_metadata() for item in plan.concept_resolutions
             ],
-            "semantic_planner": semantic_planner,
+            "semantic_planner": semantic_trace_metadata,
+            "semantic_planner_mode": planner_mode,
+            "semantic_planner_applied": semantic_plan_applied,
+            "semantic_planner_comparison": semantic_trace_metadata.get(
+                "comparison", {}
+            ),
+            "direct_answer": {
+                "eligible": False,
+                "reason": direct_decision.get("reason"),
+                "scope": semantic_planner.get("scope"),
+                "confidence": semantic_planner.get("confidence"),
+            },
             "semantic_planner_call_count": int(bool(
                 semantic_planner.get("called")
             )),

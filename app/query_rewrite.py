@@ -1005,6 +1005,70 @@ _ANAPHORA_TOKENS = {
     "الطلبات", "هؤلاء", "هولاء", "هذول", "هدول",
 }
 
+# حروف الجر/العطف تُلصق باسم الإشارة في العربية: «بهذه الكلية»،
+# «لهذا التخصص»، «وهذه الخطة». tokenizer يعيدها كلمة واحدة، لذلك لا تكفي
+# مطابقة «هذا/هذه» المجردة لاكتشاف اعتمادها على الدور السابق.
+_PREFIXED_DEMONSTRATIVES = frozenset({
+    "بهذا", "بهذه", "لهذا", "لهذه", "وهذا", "وهذه",
+    "فهذا", "فهذه", "كهذا", "كهذه",
+})
+
+# Arabic frequently attaches the referential pronoun to a noun or verb
+# (``صفحته``, ``قبوله``, ``برامجها``) instead of emitting a standalone
+# demonstrative.  Enumerating every possible head word is brittle, while
+# normalizing first loses the distinction between an original ``ة`` and the
+# possessive ``ه``.  Inspect the original script and recognize the productive
+# clitic shape conservatively: an explicit preposition+pronoun, or a long
+# non-definite word with an attached third-person suffix.
+_ATTACHED_REFERENCE_CLITICS = frozenset({
+    "له", "لها", "لهم", "لهن", "لهما",
+    "فيه", "فيها", "فيهم", "فيهن", "فيهما",
+    "منه", "منها", "منهم", "منهن", "منهما",
+    "عنه", "عنها", "عنهم", "عنهن", "عنهما",
+    "به", "بها", "بهم", "بهن", "بهما",
+    "عليه", "عليها", "عليهم", "عليهن", "عليهما",
+})
+_ATTACHED_REFERENCE_SUFFIXES = ("هما", "هم", "هن", "ها", "ه")
+_RAW_ARABIC_WORD_RE = re.compile(r"[\u0600-\u06ff]+")
+_ELLIPTICAL_SUBJECT_VERBS = frozenset({
+    "تضم", "بتضم", "تشمل", "بتشمل", "تحتوي", "بتحتوي",
+    "يضم", "بيضم", "يشمل", "بيشمل",
+})
+
+
+def has_attached_pronominal_reference(question: str) -> bool:
+    """Detect productive Arabic third-person clitics without topic lists.
+
+    Definite words are excluded from the generic suffix rule so ordinary
+    nouns such as ``الفقه`` are not mistaken for possessive references.  An
+    original taa marbuta also cannot trigger it (``الجامعة`` ends in ``ة``),
+    which is why this check intentionally runs on the raw script.
+    """
+    raw_words = [
+        value.strip("؟،؛")
+        for value in _RAW_ARABIC_WORD_RE.findall(str(question or ""))
+        if value.strip("؟،؛")
+    ]
+    for raw_word in raw_words:
+        word = normalize_arabic(raw_word)
+        if word in _ATTACHED_REFERENCE_CLITICS:
+            return True
+    if not raw_words:
+        return False
+    raw_word = raw_words[-1]
+    word = normalize_arabic(raw_word)
+    if word in _ELLIPTICAL_SUBJECT_VERBS and len(raw_words) <= 6:
+        return True
+    # Limit the productive suffix rule to the final lexical word.  This
+    # avoids treating a self-contained phrase such as «البرامج التي تضمها
+    # الجامعة» as a cross-turn reference merely because it contains an object
+    # clitic in the middle.
+    if len(raw_word) >= 5 and not raw_word.startswith("ال"):
+        for suffix in _ATTACHED_REFERENCE_SUFFIXES:
+            if raw_word.endswith(suffix) and len(raw_word) - len(suffix) >= 3:
+                return True
+    return False
+
 # ضمير منفصل مع أداة سؤال، بلا أي موضوع صريح، لا يمكن أن يُفهم وحده:
 # «ما هم؟/شو هي؟/هم؟».  لا نضيف «هم/هي/هو» إلى قائمة الإحالة العامة؛
 # وجودها في سؤال مكتمل مثل «ما هي رسوم التسجيل؟» لا يبرر وراثة التاريخ.
@@ -1123,7 +1187,9 @@ def has_reference_tokens(question: str) -> bool:
     token_set = set(tokens)
     if is_bare_pronominal_reference(question):
         return True
-    if token_set & _ANAPHORA_TOKENS:
+    if has_attached_pronominal_reference(question):
+        return True
+    if token_set & (_ANAPHORA_TOKENS | _PREFIXED_DEMONSTRATIVES):
         return True
     # Common nouns are referential only in short/elliptical questions.  A
     # self-contained query such as «أريد الخطة الدراسية لهندسة الحاسوب» must
@@ -1226,11 +1292,23 @@ def is_correction(question: str) -> bool:
             for verdict in _ASSISTANT_OBJECTION_VERDICTS
         )
     )
+    explicit_replacement = bool(
+        re.match(
+            r"^لا[\s،,]+(?:انا\s+)?(?:اريد|بدي|قصدي|بل)\b",
+            norm,
+        )
+        or re.match(
+            r"^(?:مش|مو)\s+.+?[؛;,،]+\s*"
+            r"(?:انا\s+)?(?:اريد|بدي|قصدي)\b",
+            norm,
+        )
+    )
     return (
         any(
             norm.startswith(normalize_arabic(mark))
             for mark in _CORRECTION_STARTS
         )
+        or explicit_replacement
         or assistant_objection
         or bool(re.match(r"^لا[\s،,]+قبل\b", norm))
     )

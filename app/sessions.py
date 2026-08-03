@@ -32,6 +32,9 @@ class TurnStatus:
     NEEDS_CLARIFICATION = "needs_clarification"
     LIVE_VERIFICATION_REQUIRED = "live_verification_required"
     VERIFICATION_DEGRADED = "verification_degraded"
+    # Stable, low-risk general knowledge answered by the semantic planner in
+    # one call.  It is intentionally distinct from university-grounded turns.
+    DIRECT_GENERAL = "direct_general"
     # Compatibility aliases retained for callers that imported the old names.
     VERIFIED = GROUNDED
     PARTIAL = PARTIAL_GROUNDED

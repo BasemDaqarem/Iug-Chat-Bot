@@ -61,6 +61,10 @@ PYTHONIOENCODING=utf-8 python eval/run_eval.py        # live golden eval (needs 
 | `MONGO_URI` | MongoDB Atlas connection string | **secret** |
 | `MONGO_DB_NAME` / `UPLOADED_DB_NAME` | main DB / uploaded-files DB | `iug_chatbot` / `uploaded_files` |
 | `CHAT_API_URL` / `CHAT_API_KEY` / `CHAT_API_MODEL` | chat provider (OpenAI-compatible) | OpenRouter, e.g. `openai/gpt-oss-120b` |
+| `SEMANTIC_PLANNER_MODE` | `off` / `shadow` / `adaptive` / `assist` | `assist` applies the LLM plan; `shadow` records comparison only |
+| `SEMANTIC_PLANNER_MODEL` | dedicated understanding/planning model | defaults to `openai/gpt-oss-120b` |
+| `SEMANTIC_PLANNER_API_URL` / `_API_KEY` | optional dedicated planner provider | empty values inherit the chat provider credentials |
+| `SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE` | one-call answers for stable low-risk general questions | university, private, live, and high-stakes questions always fall back |
 | `EMBED_API_URL` / `EMBED_API_KEY` / `EMBED_MODEL` | embeddings provider | Jina `jina-embeddings-v3` |
 | `JWT_SECRET` | token signing | **secret, ≥32 chars** — production refuses to boot with a weak secret |
 | `ADMIN_API_KEY` | key for legacy admin routes | **secret** |
@@ -179,13 +183,17 @@ docs/                    ← improvement and test reports
   for its authenticated owner.
 - Test accounts on the live DB: create them, then **delete them** (auth + session).
 
-## bounded-agentic-rag-v4 — every question reaches the LLM
+## bounded-agentic-rag-v5 — semantic understanding before RAG
 
 This version plans one claim per request clause, resolves shorthand concepts such as the Arabic “key” from safe conversation context, and retrieves reserved evidence per claim through structured lookup, Dense+BM25+RRF, selective reranking, and parent expansion. The evidence contract deduplicates facts and resolves conflicts to the newest source only when dates are comparable; otherwise an explicit administrative decision is required.
 
-A semantic planner is conditional on ambiguity/compound requests, and a semantic verifier is conditional on sensitive answer shapes. Retrieval has one bounded retry and generation has one bounded repair, with no open loops. Live questions are reported as the latest dated information rather than asserted as current state.
+A schema-validated semantic understanding layer receives the deterministic plan/frame, recent role-labelled dialogue, and a content-free catalog of only the sources and record types authorized for the caller. In `assist` mode it can repair context mode, entity binding, claims, and the standalone query, while source/type suggestions remain soft and the broad authorized retrieval path stays available. `shadow` records the same comparison without changing retrieval, `adaptive` preserves selective invocation, and `off` is the rollback path. Provider failure always falls back to the deterministic plan.
 
-No trusted-fact, admission, privacy, or final-answer-cache shortcut returns the user-facing answer directly. Deterministic services and retrieval prepare authorized evidence only; every user question reaches the LLM for final wording. Embedding caching remains enabled, while final-answer caching defaults to off (`LLM_ALWAYS_ANSWER=true`, `ANSWER_CACHE_ENABLED=false`).
+For a confidently outside-university, stable, low-risk general question, the same planner call may supply the final Arabic answer, so there is no second answer-generation call. A deterministic gate rejects university context, privacy/safety requests, live/current information, and medical/legal/financial/security shapes. Planner answer text is excluded from diagnostic logs.
+
+The semantic verifier remains conditional on sensitive university answer shapes. Retrieval has one bounded retry and generation has one bounded repair, with no open loops. Live university questions are reported as the latest dated information rather than asserted as current state.
+
+No trusted-fact, admission, privacy, or final-answer-cache shortcut returns a Python-authored answer. University answers still use authorized evidence and final LLM wording; only the gated outside-domain route reuses the planner's own LLM text. Embedding caching remains enabled, while final-answer caching defaults to off (`LLM_ALWAYS_ANSWER=true`, `ANSWER_CACHE_ENABLED=false`).
 
 The deployment-focused repository snapshot excludes automated test sources.
 Run the maintained regression suite in the development or CI environment

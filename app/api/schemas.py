@@ -149,7 +149,8 @@ class ChatResponse(BaseModel):
         description=(
             "مصدر مسار الأدلة/التوليد: main_corpus_llm | uploaded_file_llm | "
             "uploaded_files_all_llm | structured_admission_llm | "
-            "student_context_rag_llm | trusted_fact_llm | privacy_policy_llm"
+            "student_context_rag_llm | trusted_fact_llm | privacy_policy_llm | "
+            "semantic_planner_direct_llm"
         ),
     )
     trace_id: Optional[str] = Field(
