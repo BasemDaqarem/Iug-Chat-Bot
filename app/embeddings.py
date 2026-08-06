@@ -8,7 +8,7 @@ cosine similarity against a normalized query reduces to a dot product.
 import hashlib
 import time
 from contextvars import ContextVar
-from typing import List
+from typing import Any, List
 
 import numpy as np
 import requests
@@ -35,6 +35,10 @@ _query_cache = TTLCache("query_embeddings", config.CACHE_EMBED_MAXSIZE, config.C
 _timeout_override: ContextVar[float | None] = ContextVar(
     "embedding_timeout_override", default=None
 )
+# Some OpenAI-compatible hosts expose v5 but do not accept Jina's ``task``
+# field.  Detect that once and fall back to the model-card Query:/Document:
+# prefixes for the rest of the process.
+_task_parameter_supported: bool | None = None
 
 
 def query_cache_stats() -> dict:
@@ -45,11 +49,74 @@ def reset_query_cache() -> None:
     _query_cache.clear()
 
 
+def _task_prefixed_inputs(texts: List[str], task: str | None) -> List[str]:
+    if task == "retrieval.query":
+        prefix = "Query: "
+    elif task == "retrieval.passage":
+        prefix = "Document: "
+    else:
+        prefix = ""
+    return [
+        value if not prefix or value.startswith(prefix) else prefix + value
+        for value in texts
+    ]
+
+
+def _embedding_payload(
+    texts: List[str],
+    *,
+    task: str | None,
+    use_task_parameter: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "model": config.EMBED_MODEL,
+        "input": (
+            texts
+            if use_task_parameter
+            else _task_prefixed_inputs(texts, task)
+        ),
+    }
+    if task and use_task_parameter:
+        payload["task"] = task
+    if config.EMBED_DIMENSIONS:
+        payload["dimensions"] = config.EMBED_DIMENSIONS
+    # Jina can normalize server-side; local normalization remains in place as
+    # a provider-independent guard.
+    payload["normalized"] = True
+    return payload
+
+
+def _task_parameter_error(resp: requests.Response) -> bool:
+    if resp.status_code not in {400, 404, 422}:
+        return False
+    try:
+        body = resp.text.lower()
+    except Exception:
+        body = ""
+    return "task" in body and any(
+        marker in body
+        for marker in (
+            "unknown", "unsupported", "unrecognized", "unexpected",
+            "extra", "not permitted", "invalid",
+        )
+    )
+
+
 def embed_texts(
     texts: List[str],
     *,
+    task: str | None = None,
     timeout: float | None = None,
 ) -> np.ndarray:
+    """Embed texts in the requested semantic role.
+
+    Jina v5 retrieval is asymmetric: corpus chunks use
+    ``retrieval.passage`` while user/search queries use
+    ``retrieval.query``.  A bounded compatibility fallback adds the official
+    Query:/Document: prefixes when a third-party OpenAI-compatible endpoint
+    does not implement Jina's ``task`` request field.
+    """
+    global _task_parameter_supported
     provider = _provider()
     if not config.EMBED_API_KEY:
         raise ConfigurationError("❌ EMBED_API_KEY غير موجود في ملف .env — أضف مفتاح خدمة التضمين (embeddings).")
@@ -60,40 +127,76 @@ def embed_texts(
         "Content-Type": "application/json",
         "Authorization": f"Bearer {config.EMBED_API_KEY}",
     }
-    data = {"model": config.EMBED_MODEL, "input": texts}
-    try:
-        resp = requests.post(
-            config.EMBED_API_URL,
-            headers=headers,
-            json=data,
-            timeout=(
-                config.EMBED_INDEX_TIMEOUT_SECONDS
-                if timeout is None and _timeout_override.get() is None
-                else (
-                    _timeout_override.get()
-                    if timeout is None else timeout
-                )
-            ),
-        )
-    except requests.exceptions.ConnectionError:
-        raise UpstreamServiceError(
-            f"❌ تعذّر الاتصال بـ {provider} — تحقّق من الإنترنت ومن EMBED_API_URL في .env."
-        )
-    except requests.exceptions.Timeout:
-        raise UpstreamServiceError(f"❌ {provider} استغرق وقتاً طويلاً في التضمين — حاول مرة أخرى.")
+    selected_timeout = (
+        config.EMBED_INDEX_TIMEOUT_SECONDS
+        if timeout is None and _timeout_override.get() is None
+        else (_timeout_override.get() if timeout is None else timeout)
+    )
+    use_task_parameter = _task_parameter_supported is not False
+    attempts = [use_task_parameter]
+    if task and use_task_parameter:
+        attempts.append(False)
 
-    if resp.status_code >= 400:
+    resp = None
+    for index, with_task in enumerate(attempts):
+        data = _embedding_payload(
+            texts,
+            task=task,
+            use_task_parameter=with_task,
+        )
+        try:
+            resp = requests.post(
+                config.EMBED_API_URL,
+                headers=headers,
+                json=data,
+                timeout=selected_timeout,
+            )
+        except requests.exceptions.ConnectionError:
+            raise UpstreamServiceError(
+                f"❌ تعذّر الاتصال بـ {provider} — تحقّق من الإنترنت ومن EMBED_API_URL في .env."
+            )
+        except requests.exceptions.Timeout:
+            raise UpstreamServiceError(f"❌ {provider} استغرق وقتاً طويلاً في التضمين — حاول مرة أخرى.")
+
+        if resp.status_code < 400:
+            if task and with_task:
+                _task_parameter_supported = True
+            elif task and index > 0:
+                _task_parameter_supported = False
+                log.warning(
+                    "Embedding endpoint does not accept task=; using v5 Query:/Document: prefixes."
+                )
+            break
+        if (
+            task
+            and with_task
+            and index + 1 < len(attempts)
+            and _task_parameter_error(resp)
+        ):
+            continue
         raise UpstreamServiceError(
             f"❌ {provider} رفض طلب التضمين (HTTP {resp.status_code}): "
             f"{error_detail(resp)}{status_hint(resp.status_code)}",
             details={"provider": provider, "status": resp.status_code},
         )
 
+    if resp is None or resp.status_code >= 400:
+        raise UpstreamServiceError(f"❌ تعذّر الحصول على متجهات من {provider}.")
     try:
         vectors = [item["embedding"] for item in resp.json()["data"]]
     except (KeyError, ValueError, TypeError) as exc:
         raise UpstreamServiceError(f"❌ رد غير متوقّع من {provider} (لا يحتوي متجهات صالحة): {exc}")
-    return np.array(vectors, dtype=np.float32)
+    matrix = np.array(vectors, dtype=np.float32)
+    if (
+        config.EMBED_DIMENSIONS
+        and matrix.ndim == 2
+        and matrix.shape[1] != config.EMBED_DIMENSIONS
+    ):
+        raise UpstreamServiceError(
+            "❌ أبعاد متجهات التضمين لا تطابق EMBED_DIMENSIONS: "
+            f"المتوقع {config.EMBED_DIMENSIONS}، المستلم {matrix.shape[1]}."
+        )
+    return matrix
 
 
 def _estimated_tokens(texts: List[str]) -> int:
@@ -140,7 +243,9 @@ def build_index(chunks: List[str]) -> np.ndarray:
         log.debug("Embedding batch %d (%d chunks) …", i // batch_size + 1, len(batch))
         for attempt in range(3):
             try:
-                all_embeddings.append(embed_texts(batch))
+                all_embeddings.append(embed_texts(
+                    batch, task=config.EMBED_PASSAGE_TASK
+                ))
                 break
             except UpstreamServiceError as exc:
                 if attempt < 2 and _is_rate_limited(exc):
@@ -168,7 +273,7 @@ def embed_query(question: str) -> np.ndarray:
 
 def _query_cache_key(question: str) -> str:
     return hashlib.sha256(
-        f"{config.EMBED_MODEL}\x00{question}".encode("utf-8")
+        f"{config.embedding_profile(query=True)}\x00{question}".encode("utf-8")
     ).hexdigest()
 
 
@@ -201,9 +306,9 @@ def embed_queries(questions: List[str]) -> List[np.ndarray]:
         started = time.perf_counter()
         timeout_token = _timeout_override.set(config.EMBED_QUERY_TIMEOUT_SECONDS)
         try:
-            # Keep the historical one-argument call contract so tests and
-            # deployments that wrap ``embed_texts`` remain compatible.
-            matrix = embed_texts(missing)
+            matrix = embed_texts(
+                missing, task=config.EMBED_QUERY_TASK
+            )
             event_status = "applied"
             provider_call_count = 1
         except Exception as exc:

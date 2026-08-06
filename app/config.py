@@ -33,15 +33,34 @@ CHAT_FALLBACK_KEY = os.getenv("CHAT_FALLBACK_KEY", "")
 CHAT_FALLBACK_MODEL = os.getenv("CHAT_FALLBACK_MODEL", "")
 
 # ── Embeddings (Jina) ─────────────────────────────────────────────────────
-EMBED_MODEL = os.getenv("EMBED_MODEL", "jina-embeddings-v3")
+# v5 is task-aware: questions and passages must be embedded with different
+# retrieval roles. The profile is included in cache/index fingerprints.
+EMBED_MODEL = os.getenv(
+    "EMBED_MODEL", "jina-embeddings-v5-text-small"
+)
 EMBED_API_KEY = os.getenv("EMBED_API_KEY", "")
 EMBED_API_URL = os.getenv("EMBED_API_URL", "")
+EMBED_QUERY_TASK = os.getenv("EMBED_QUERY_TASK", "retrieval.query")
+EMBED_PASSAGE_TASK = os.getenv("EMBED_PASSAGE_TASK", "retrieval.passage")
+EMBED_DIMENSIONS = max(0, int(os.getenv("EMBED_DIMENSIONS", "1024")))
+EMBED_PROFILE_VERSION = os.getenv("EMBED_PROFILE_VERSION", "task-aware-v2")
 EMBED_QUERY_TIMEOUT_SECONDS = float(
     os.getenv("EMBED_QUERY_TIMEOUT_SECONDS", "30")
 )
 EMBED_INDEX_TIMEOUT_SECONDS = float(
     os.getenv("EMBED_INDEX_TIMEOUT_SECONDS", "120")
 )
+
+
+def embedding_profile(*, query: bool) -> str:
+    """Stable signature for a query or persisted passage vector space."""
+    task = EMBED_QUERY_TASK if query else EMBED_PASSAGE_TASK
+    return "|".join((
+        EMBED_PROFILE_VERSION,
+        EMBED_MODEL,
+        task,
+        str(EMBED_DIMENSIONS or "provider-default"),
+    ))
 
 # ── Caching (in-process TTL + LRU) ────────────────────────────────────────
 # Only the query-embedding cache is used: question hash → its deterministic

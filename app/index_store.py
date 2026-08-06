@@ -36,7 +36,12 @@ def fingerprint(chunks: List[str], model: str | None = None) -> str:
     """
     model = model or config.EMBED_MODEL
     h = hashlib.sha256()
+    # Passage task/dimension/client profile are part of the vector space.
+    # Changing any of them must invalidate the persisted matrix.
+    profile = config.embedding_profile(query=False)
     h.update(model.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(profile.encode("utf-8"))
     for c in chunks:
         h.update(b"\x00")
         h.update(c.encode("utf-8"))

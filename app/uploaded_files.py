@@ -454,7 +454,7 @@ class UploadedFilesStore:
     def index_version(self) -> str:
         with self._state_lock:
             digest = hashlib.sha256()
-            digest.update(config.EMBED_MODEL.encode("utf-8"))
+            digest.update(config.embedding_profile(query=False).encode("utf-8"))
             for name in sorted(self._chunks):
                 digest.update(b"\x00")
                 digest.update(name.encode("utf-8"))
