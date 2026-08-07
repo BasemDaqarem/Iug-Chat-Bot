@@ -41,6 +41,25 @@ _timeout_override: ContextVar[float | None] = ContextVar(
 _task_parameter_supported: bool | None = None
 
 
+def task_parameter_mode() -> str:
+    """Which request shape this process is currently embedding with.
+
+    ``task``     — the provider accepts Jina's ``task`` field (v5 asymmetric).
+    ``prefix``   — it rejected the field once, so the process fell back to the
+                   Query:/Document: prefixes for the rest of its lifetime.
+                   That fallback is a *different vector space*, and no index
+                   fingerprint distinguishes it, so readiness is the only
+                   place the downgrade can become visible.
+    ``unprobed`` — no embedding call has been made yet.
+
+    Read-only: never mutates the probe, so exposing it cannot change
+    retrieval behaviour.
+    """
+    if _task_parameter_supported is None:
+        return "unprobed"
+    return "task" if _task_parameter_supported else "prefix"
+
+
 def query_cache_stats() -> dict:
     return _query_cache.stats()
 

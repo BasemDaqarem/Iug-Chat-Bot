@@ -47,6 +47,9 @@ def health(bot: IUGChatbot = Depends(get_bot)) -> HealthResponse:
     ).hexdigest()[:12]
     mongo_governance = state.get("mongo_governance") or {}
     mongo_error = mongo_governance.get("last_error") or {}
+    # ``.get`` throughout: the injected test double above builds its own state
+    # dict and must keep working without these keys.
+    dense_index = state.get("dense_index") or {}
     return HealthResponse(
         status=state["status"],
         index_ready=state["index_ready"],
@@ -72,4 +75,14 @@ def health(bot: IUGChatbot = Depends(get_bot)) -> HealthResponse:
         mongo_governance_last_error_category=mongo_error.get("category"),
         model=config.CHAT_API_MODEL,
         embed_model=config.EMBED_MODEL,
+        embedding_passage_profile=state.get("embedding_passage_profile"),
+        embedding_query_profile=state.get("embedding_query_profile"),
+        embedding_task_mode=state.get("embedding_task_mode"),
+        index_backend=state.get("index_backend"),
+        dense_index_collections=dense_index.get("collections"),
+        dense_index_collections_ready=dense_index.get(
+            "collections_with_dense_index"
+        ),
+        dense_index_chunks=dense_index.get("chunks"),
+        dense_index_chunks_ready=dense_index.get("chunks_with_dense_index"),
     )

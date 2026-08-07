@@ -307,6 +307,46 @@ class HealthResponse(BaseModel):
     mongo_governance_last_error_category: Optional[str] = None
     model: str = Field(description="نموذج الـ LLM المستخدم للإجابات.")
     embed_model: str = Field(description="نموذج الـ embeddings المستخدم للبحث.")
+    embedding_passage_profile: Optional[str] = Field(
+        default=None,
+        description=(
+            "توقيع فضاء متجهات المقاطع المحفوظة "
+            "(نسخة البروفايل|النموذج|المهمة|الأبعاد). أي تغيّر فيه يُبطل كل "
+            "الفهارس المستمرة ويفرض إعادة بناء."
+        ),
+    )
+    embedding_query_profile: Optional[str] = Field(
+        default=None,
+        description="توقيع فضاء متجهات الأسئلة؛ يجب أن يطابق مهمة الاسترجاع.",
+    )
+    embedding_task_mode: Optional[Literal["task", "prefix", "unprobed"]] = Field(
+        default=None,
+        description=(
+            "task = المزوّد يقبل حقل task (الوضع اللا-متماثل الصحيح). "
+            "prefix = رفضه فسقطت العملية إلى بادئات Query:/Document: — فضاء "
+            "متجهات مختلف لا تميّزه أي بصمة فهرس. unprobed = لم يُستدعَ بعد."
+        ),
+    )
+    index_backend: Optional[str] = Field(
+        default=None, description="disk | mongo — أين تُحفظ مصفوفات الفهرس."
+    )
+    dense_index_collections: Optional[int] = Field(
+        default=None, description="عدد المجموعات المحمّلة."
+    )
+    dense_index_collections_ready: Optional[int] = Field(
+        default=None,
+        description=(
+            "عدد المجموعات التي تملك مصفوفة كثيفة صالحة. أقلّ من العدد الكلي "
+            "يعني أن الفارق يُسترجَع بـ BM25 وحده."
+        ),
+    )
+    dense_index_chunks: Optional[int] = Field(
+        default=None, description="إجمالي المقاطع المحمّلة."
+    )
+    dense_index_chunks_ready: Optional[int] = Field(
+        default=None,
+        description="عدد المقاطع التي يغطيها بحث دلالي فعلي.",
+    )
 
 
 class CacheStat(BaseModel):

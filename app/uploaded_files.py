@@ -451,6 +451,39 @@ class UploadedFilesStore:
             return sorted(self._refresh_errors)
 
     @property
+    def dense_index_report(self) -> dict:
+        """Read-only census of which loaded collections still have a usable
+        dense matrix.
+
+        When an embedding-profile change invalidates the persisted matrices,
+        retrieval does not fail — ``search_all_candidates`` substitutes a zero
+        dense vector and the answer quietly degrades to BM25 alone. Counting
+        the gap here is what turns that state into something readiness can
+        report instead of something guessed from answer quality.
+        """
+        with self._state_lock:
+            collections = len(self._chunks)
+            chunks_total = 0
+            covered = 0
+            chunks_covered = 0
+            for name, chunks in self._chunks.items():
+                chunks_total += len(chunks)
+                index = self._indexes.get(name)
+                if (
+                    index is not None
+                    and getattr(index, "size", 0)
+                    and len(index) == len(chunks)
+                ):
+                    covered += 1
+                    chunks_covered += len(chunks)
+        return {
+            "collections": collections,
+            "collections_with_dense_index": covered,
+            "chunks": chunks_total,
+            "chunks_with_dense_index": chunks_covered,
+        }
+
+    @property
     def index_version(self) -> str:
         with self._state_lock:
             digest = hashlib.sha256()

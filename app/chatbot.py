@@ -282,6 +282,11 @@ class IUGChatbot:
                 item["chunks_count"] for item in self._uploaded.list_files()
             ),
             "index_version": self.index_version,
+            "embedding_passage_profile": config.embedding_profile(query=False),
+            "embedding_query_profile": config.embedding_profile(query=True),
+            "embedding_task_mode": embeddings.task_parameter_mode(),
+            "index_backend": config.INDEX_BACKEND,
+            "dense_index": self._uploaded.dense_index_report,
             "failed_sources": self._uploaded.failed_sources,
             "failed_refresh_sources": self._uploaded.failed_refresh_sources,
             "initialization_error": self._initialization_error,
