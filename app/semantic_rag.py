@@ -57,7 +57,6 @@ _BRANCH_CANONICAL = {
     "تجاري": "تجاري",
 }
 _PLANNER_DECISIONS = {"planned", "clarify"}
-_VERIFIER_DECISIONS = {"accept", "repair", "clarify", "dated_caveat"}
 
 
 def _confidence(value: Any) -> float:
@@ -138,6 +137,49 @@ def canonicalize_semantic_entities(values: Any) -> dict[str, Any]:
             continue
         result[key] = value
     return result
+
+
+_TEXTUAL_ENTITY_KEYS = frozenset({
+    "faculty", "program", "department", "person_role",
+})
+
+
+def semantic_entity_is_grounded(
+    value: Any,
+    reference_texts: list[str] | tuple[str, ...],
+) -> bool:
+    """Accept a planner-owned textual entity only when the user supplied it.
+
+    Exact normalized containment is intentionally stricter than token overlap.
+    Token overlap allowed a planner phrase such as «كلية ابن شهيد بطلعلي» to
+    stitch unrelated words from a scholarship question into a fake faculty.
+    Deterministic entities and retrieval itself remain available when a model
+    entity is dropped, so this check fails open for recall and closed for
+    metadata mutation.
+    """
+    candidate = normalize_arabic(_bounded_text(value, 160)).strip()
+    if not candidate:
+        return False
+    return any(
+        candidate in normalize_arabic(str(text or ""))
+        for text in reference_texts
+        if str(text or "").strip()
+    )
+
+
+def ground_semantic_entities(
+    values: Any,
+    *,
+    reference_texts: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    """Canonicalize typed values and remove unquoted textual inventions."""
+    canonical = canonicalize_semantic_entities(values)
+    return {
+        key: value
+        for key, value in canonical.items()
+        if key not in _TEXTUAL_ENTITY_KEYS
+        or semantic_entity_is_grounded(value, reference_texts)
+    }
 
 
 def _allowed_strings(values: Any, allowed: set[str]) -> list[str]:
@@ -388,28 +430,6 @@ def planner_execution_policy(
     return {"call": False, "apply": False, "allow_direct": False}
 
 
-def _answer_materially_mentions_claim(answer: str, coverage: dict[str, Any]) -> bool:
-    """Bound false-negative verifier output with a conservative lexical check."""
-    surface = str(coverage.get("surface_text") or "").lower()
-    candidate = (answer or "").lower()
-    if not surface or not candidate or not coverage.get("resolved"):
-        return False
-    words = [
-        value for value in re.findall(r"[\w\u0600-\u06ff]+", surface)
-        if len(value) >= 3 and value not in {
-            "ماذا", "كيف", "وما", "المطلوب", "الاساسي", "الأساسي",
-        }
-    ]
-    overlap = sum(value in candidate for value in set(words))
-    needed = 1 if len(set(words)) <= 2 else 2
-    if overlap < needed:
-        return False
-    numeric_shape = any(
-        value in surface for value in ("كم", "حد", "اقل", "أقل", "علام", "معدل", "نسب")
-    )
-    return not numeric_shape or bool(re.search(r"\d", candidate))
-
-
 def _extract_json(text: str) -> dict[str, Any]:
     value = (text or "").strip()
     value = re.sub(r"^```(?:json)?\s*|\s*```$", "", value, flags=re.IGNORECASE)
@@ -501,6 +521,10 @@ planning_summary.entity_candidates وclaims.entity. إذا وجدت كياناً
     "transfer_scope": "قيمة أو null",
     "person_role": "قيمة أو null"
   },
+  "context_only_entities": {
+    "faculty": "وصف للسائل لا هوية سجل، أو null",
+    "program": "وصف للسائل لا هوية سجل، أو null"
+  },
   "comparison_entities": ["الكيان الأول", "الكيان الثاني"],
   "standalone_query": "صياغة بحث مكتملة تحافظ على معنى السؤال",
   "preferred_collections": ["اسم موجود حرفياً في source_catalog"],
@@ -536,6 +560,12 @@ unspecified ولا تضف «المسارات» إلى standalone_query من عن
 مستوفٍ للشروط. سؤال وجود معلومة أو ميزة لبرنامج («هل توجد له منحة؟») هو lookup.
 في أسئلة المنح: scholarship_rate تعني discount_percentage، و
 scholarship_retention تعني retention_gpa_required؛ لا تحولهما إلى تاريخ.
+إذا سأل الطالب عن المنح التي يستحقها بسبب صفته (مثل امتياز، ابن/ابنة شهيد،
+يتيم) وذكر كليته أو تخصصه، فالكلية/التخصص **سياق وصفي للطالب فقط** وليسا
+هوية المنحة ولا فلتر metadata. ضعهما في context_only_entities، واترك
+claims[].entity وmetadata_filters.faculty/program فارغين، وركّز refined_query
+على صفات الأهلية المذكورة. مثال: «طالب امتياز وابن شهيد في كلية الهندسة»
+يبحث عن منحة الامتياز ومنحة ذوي الشهداء؛ لا يبحث عن «منح كلية الهندسة».
 """
     catalog = [
         item for item in (source_catalog or []) if isinstance(item, dict)
@@ -589,6 +619,14 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
         ).strip()
         if context_mode not in _ALLOWED_CONTEXT_MODES:
             context_mode = "ambiguous"
+        deterministic_context_mode = str(
+            deterministic_plan.get("context_mode") or "independent"
+        )
+        if deterministic_context_mode in _ALLOWED_CONTEXT_MODES:
+            # Context ownership is deterministic.  The semantic planner may
+            # describe a disagreement in trace metadata, but may not open or
+            # close conversation history based on a stochastic classification.
+            context_mode = deterministic_context_mode
         operation = str(parsed.get("operation") or "lookup").strip()
         if operation not in _ALLOWED_OPERATIONS:
             operation = "lookup"
@@ -606,6 +644,23 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
         requested_fields = _allowed_strings(
             parsed.get("requested_fields"), _ALLOWED_FIELDS
         )
+        deterministic_claim_fields = list(dict.fromkeys(
+            str(item.get("canonical_field") or "")
+            for item in (deterministic_plan.get("claims") or [])
+            if isinstance(item, dict)
+            and str(item.get("canonical_field") or "") in _ALLOWED_FIELDS
+        ))
+        closed_request_schema = bool(
+            deterministic_claim_fields
+            and not deterministic_plan.get("unresolved_clauses")
+            and not deterministic_plan.get("requires_clarification")
+            and "general" not in deterministic_claim_fields
+        )
+        if closed_request_schema:
+            # A clear deterministic request owns what must be answered.  The
+            # semantic model may refine retrieval for those fields but cannot
+            # expand «ما المنح؟» into unasked rate/retention/link obligations.
+            requested_fields = deterministic_claim_fields
 
         comparison_entities: list[str] = []
         if operation == "compare" and isinstance(
@@ -637,7 +692,32 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
                 if mentioned and bounded not in comparison_entities:
                     comparison_entities.append(bounded)
 
-        entities = canonicalize_semantic_entities(parsed.get("entities") or {})
+        grounding_texts = [question]
+        if deterministic_context_mode in {
+            "followup", "correction", "assistant_reference",
+        }:
+            grounding_texts.extend(recent_user_turns[-4:])
+        entities = ground_semantic_entities(
+            parsed.get("entities") or {},
+            reference_texts=grounding_texts,
+        )
+        scholarship_fields = {
+            "scholarships", "scholarship_rate", "scholarship_retention",
+        }
+        scholarship_request = bool(
+            scholarship_fields.intersection(requested_fields)
+            or any(
+                str(item.get("canonical_field") or "") in scholarship_fields
+                for item in (parsed.get("claims") or [])
+                if isinstance(item, dict)
+            )
+        )
+        context_only_entities: dict[str, Any] = {}
+        if scholarship_request:
+            for key in ("faculty", "program", "department"):
+                value = entities.pop(key, None)
+                if value:
+                    context_only_entities[key] = value
 
         known_collections = {
             str(item.get("collection") or "").strip()
@@ -663,7 +743,19 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
                 if key not in _ALLOWED_METADATA_FILTERS or value in (None, ""):
                     continue
                 bounded = _bounded_text(value, 160)
-                if bounded:
+                if (
+                    bounded
+                    and (
+                        key not in {"faculty", "program"}
+                        or semantic_entity_is_grounded(
+                            bounded, grounding_texts
+                        )
+                    )
+                    and not (
+                        scholarship_request
+                        and key in {"faculty", "program"}
+                    )
+                ):
                     metadata_filters[key] = bounded
 
         claims = []
@@ -673,23 +765,45 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
             field_name = str(item.get("canonical_field") or "")
             if field_name not in _ALLOWED_FIELDS:
                 continue
+            if closed_request_schema and field_name not in requested_fields:
+                continue
+            raw_claim_entity = (
+                _bounded_text(item.get("entity"), 160)
+                if item.get("entity") not in (None, "") else None
+            )
+            grounded_claim_entity = (
+                raw_claim_entity
+                if raw_claim_entity
+                and semantic_entity_is_grounded(
+                    raw_claim_entity, grounding_texts
+                )
+                else None
+            )
+            if field_name in {
+                "scholarships", "scholarship_rate", "scholarship_retention",
+            }:
+                # Faculty/program is student context here, never scholarship
+                # record identity. Category words in the query drive ranking.
+                grounded_claim_entity = None
+            refined_query = _preserve_program_granularity(
+                item.get("refined_query"),
+                question=question,
+                granularity=program_granularity,
+                max_chars=600,
+            )
+            if raw_claim_entity and not grounded_claim_entity:
+                # Do not let the same invented entity survive through the
+                # free-text query channel after being rejected as metadata.
+                refined_query = question
             claims.append({
                 "surface_text": _bounded_text(item.get("surface_text"), 500),
                 "canonical_field": field_name,
-                "entity": (
-                    _bounded_text(item.get("entity"), 160)
-                    if item.get("entity") not in (None, "") else None
-                ),
+                "entity": grounded_claim_entity,
                 "answer_type": _bounded_text(
                     item.get("answer_type") or "text", 60
                 ),
                 "confidence": _confidence(item.get("confidence")),
-                "refined_query": _preserve_program_granularity(
-                    item.get("refined_query"),
-                    question=question,
-                    granularity=program_granularity,
-                    max_chars=600,
-                ),
+                "refined_query": refined_query,
             })
         if operation == "compare" and len(comparison_entities) >= 2:
             fields_to_expand = list(dict.fromkeys(
@@ -803,6 +917,9 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
 
         reference_dependency = bool(
             recent_anchor
+            and deterministic_context_mode in {
+                "followup", "correction", "assistant_reference",
+            }
             and query_rewrite.needs_history_context(question)
             # A correction that names its replacement entity must not be
             # overwritten by the old anchor. An elliptical correction such
@@ -885,6 +1002,17 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
                 entities["faculty"] = recent_anchor
             else:
                 entities["program"] = recent_anchor
+        if scholarship_request:
+            # Reassert after contextual-anchor logic: a model/history-derived
+            # academic unit cannot leak back into scholarship record identity.
+            for key in ("faculty", "program", "department"):
+                value = entities.pop(key, None)
+                if value and key not in context_only_entities:
+                    context_only_entities[key] = value
+            for item in claims:
+                if item.get("canonical_field") in scholarship_fields:
+                    item["entity"] = None
+                    item["refined_query"] = question
         concept_resolutions = []
         for item in parsed.get("concept_resolutions") or []:
             if not isinstance(item, dict):
@@ -914,11 +1042,12 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
         )
         if reference_dependency:
             needs_clarification = False
-        standalone_query = _preserve_program_granularity(
-            parsed.get("standalone_query"),
-            question=question,
-            granularity=program_granularity,
-            max_chars=1200,
+        # The deterministic rewriter owns the online retrieval query.  Keeping
+        # this value stable prevents planner temperature/model variance from
+        # changing top-k, while semantic claims and source hints remain soft.
+        standalone_query = _bounded_text(
+            deterministic_plan.get("standalone_query") or question,
+            1200,
         )
         if (
             reference_dependency
@@ -946,6 +1075,7 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
             "domains": domains,
             "requested_fields": requested_fields,
             "entities": entities,
+            "context_only_entities": context_only_entities,
             "comparison_entities": comparison_entities,
             "standalone_query": standalone_query,
             "preferred_collections": preferred_collections,
@@ -1002,236 +1132,10 @@ scholarship_retention تعني retention_gpa_required؛ لا تحولهما إل
         }
 
 
-def should_run_semantic_verifier(
-    plan: dict[str, Any],
-    frame: dict[str, Any],
-) -> bool:
-    fields = {
-        str(item.get("canonical_field"))
-        for item in (plan.get("claims") or [])
-        if isinstance(item, dict)
-    }
-    # سؤال المقارنة/التطابق («هل X هو نفسه Y؟») ادعاؤه عادة general فكان
-    # يفلت من التدقيق الدلالي كلياً — وانقلاب المعنى (إثبات التطابق والدليل
-    # ينفيه) لا تمسكه الفحوص الحتمية للأرقام والروابط.
-    comparison_question = any(
-        marker in normalize_arabic(str(plan.get("standalone_query") or ""))
-        for marker in (
-            "هو نفسه", "هي نفسها", "نفس الشي", "هو نفس", "هي نفس",
-            "الفرق بين", "شو الفرق", "ما الفرق", "ولا نفس",
-        )
-    )
-    sensitive_shapes = {
-        "procedures", "requirements", "scholarships", "faculties", "programs",
-        "scholarship_rate", "scholarship_retention", "admission_cutoff",
-    }
-    semantic_resolution = any(
-        item.get("source") == "semantic"
-        for item in (plan.get("concept_resolutions") or [])
-        if isinstance(item, dict)
-    )
-    return bool(
-        fields & sensitive_shapes
-        or comparison_question
-        or plan.get("is_list_question")
-        or plan.get("context_mode") == "correction"
-        or semantic_resolution
-        or plan.get("live_policy") == "dated_caveat"
-        or (
-            frame.get("rate") is not None
-            and "admission_cutoff" in fields
-        )
-    )
-
-
-def order_evidence_for_claims(
-    evidence: list[str], claim_coverage: dict[str, Any]
-) -> list[str]:
-    """يقدّم أدلة كيانات الادعاءات قبل قص ميزانية المدقق.
-
-    القص الأعمى `[:max_evidence_chars]` كان يُسقط دليل الكيان المطلوب إن وقع
-    بعد موضع القص، فيرفض المدقق جواباً صحيحاً رآه نموذج الإجابة (تدقيق
-    2026-07-24، C2). الترتيب مستقر: أدلة مطابقة لكيانات الادعاءات أولاً،
-    والبقية بترتيبها الأصلي.
-    """
-    entities = []
-    for value in (claim_coverage or {}).values():
-        entity = str((value or {}).get("entity") or "").strip()
-        if entity:
-            for token in normalize_arabic(entity).split():
-                if len(token) >= 3 and token not in entities:
-                    entities.append(token)
-    if not entities:
-        return list(evidence)
-    matched, rest = [], []
-    for piece in evidence:
-        norm_piece = normalize_arabic(piece)
-        (matched if any(t in norm_piece for t in entities) else rest).append(piece)
-    return matched + rest
-
-
-def run_semantic_verifier(
-    *,
-    question: str,
-    answer: str,
-    evidence: list[str],
-    claim_coverage: dict[str, Any],
-    live_policy: str,
-    completion: Completion,
-    max_tokens: int = 650,
-    max_evidence_chars: int = 14000,
-) -> dict[str, Any]:
-    system = """\
-أنت مدقق دلالي لإجابة RAG جامعية، ولست طبقة صياغة.
-قارن كل ادعاء في الإجابة بالأدلة وعقد التغطية. لا تستخدم معرفتك الخارجية.
-افحص ربط القيم بالبرنامج/الكيان، اكتمال الحقول، ترتيب الخطوات، الأهلية،
-اتجاه مقارنة المعدل بمفتاح القبول، والتصحيحات. في سؤال حي لا تقبل ادعاء
-الحالة الحالية من فهرس مؤرخ؛ يلزم ذكر آخر معلومة وتاريخها أو طلب تحقق رسمي.
-في الإجراءات، اعتبر أسماء البنوك والدول وحقول الواجهة وأرقام الحسابات
-والخطوات الفرعية ادعاءات مستقلة: لا تقبل واحداً منها إلا إذا ورد حرفياً في
-الدليل، ولا تسمح للنموذج بتفصيل عبارة عامة مثل «حوالات بنكية» من ذاكرته.
-
-أعد JSON صالحاً فقط:
-{
-  "supported_claims": ["..."],
-  "unsupported_claims": ["..."],
-  "missing_required": ["..."],
-  "contradictions": ["..."],
-  "decision": "accept|repair|clarify|dated_caveat",
-  "repair_instructions": ["..."]
-}
-اختر accept فقط إذا كانت كل أجزاء السؤال مغطاة ولا يوجد ادعاء غير مسند.
-لا تُنشئ معرف claim_N غير موجود في claim_coverage.
-"""
-    # Pack evidence by deterministic claim links before applying the budget.
-    # GitHub's order_evidence_for_claims remains the source of truth for
-    # ordering; the local addition only prevents a blind character slice from
-    # cutting evidence units or letting one oversized unit hide later claims.
-    ordered = order_evidence_for_claims(evidence, claim_coverage)
-    packed: list[str] = []
-    used = 0
-    for item in ordered:
-        remaining = max_evidence_chars - used
-        if remaining <= 0:
-            break
-        if len(item) > remaining:
-            if not packed:
-                lines = []
-                line_budget = remaining
-                for line in item.splitlines():
-                    if lines and len(line) + 1 > line_budget:
-                        break
-                    lines.append(line[:line_budget])
-                    line_budget -= len(lines[-1]) + 1
-                if lines:
-                    packed.append("\n".join(lines))
-                break
-            # A large lower-priority source must not crowd out smaller
-            # claim-linked evidence that follows it.
-            continue
-        packed.append(item)
-        used += len(item) + 7
-    evidence_text = "\n\n---\n\n".join(packed)
-    payload = {
-        "question": question,
-        "candidate_answer": answer,
-        "claim_coverage": claim_coverage,
-        "live_policy": live_policy,
-        "evidence": evidence_text,
-    }
-    try:
-        raw = completion(
-            system,
-            json.dumps(payload, ensure_ascii=False, sort_keys=True),
-            max_tokens=max_tokens,
-        )
-        parsed = _extract_json(raw)
-        decision = str(parsed.get("decision") or "")
-        if decision not in _VERIFIER_DECISIONS:
-            raise ValueError("invalid verifier decision")
-        result = {
-            "called": True,
-            "status": "applied",
-            "decision": decision,
-        }
-        for key in (
-            "supported_claims", "unsupported_claims", "missing_required",
-            "contradictions", "repair_instructions",
-        ):
-            result[key] = [
-                str(value).strip()
-                for value in (parsed.get(key) or [])
-                if str(value).strip()
-            ]
-        # The verifier is advisory and may itself invent a claim identifier.
-        # Never reject a sound answer for ``claim_N`` unless that identifier
-        # actually exists in the deterministic evidence contract.
-        known_claims = {str(value) for value in claim_coverage}
-        claim_ref_re = re.compile(r"\bclaim_\d+\b", re.IGNORECASE)
-
-        def valid_claim_refs(value: str) -> bool:
-            refs = set(claim_ref_re.findall(value))
-            return not refs or refs.issubset(known_claims)
-
-        for key in (
-            "supported_claims", "unsupported_claims", "missing_required",
-            "contradictions", "repair_instructions",
-        ):
-            result[key] = [
-                value for value in result[key] if valid_claim_refs(value)
-            ]
-        removed_missing_refs: set[str] = set()
-        retained_missing: list[str] = []
-        for value in result["missing_required"]:
-            refs = set(claim_ref_re.findall(value))
-            if refs and all(
-                ref in claim_coverage
-                and _answer_materially_mentions_claim(
-                    answer, claim_coverage[ref]
-                )
-                for ref in refs
-            ):
-                removed_missing_refs.update(refs)
-                continue
-            retained_missing.append(value)
-        result["missing_required"] = retained_missing
-        if removed_missing_refs:
-            result["repair_instructions"] = [
-                value for value in result["repair_instructions"]
-                if not set(claim_ref_re.findall(value)).issubset(
-                    removed_missing_refs
-                )
-                or not claim_ref_re.findall(value)
-            ]
-        if (
-            result["decision"] in {"repair", "clarify"}
-            and not result["unsupported_claims"]
-            and not result["missing_required"]
-            and not result["contradictions"]
-            and not result["repair_instructions"]
-        ):
-            result["decision"] = "accept"
-        return result
-    except Exception as exc:
-        return {
-            "called": True,
-            "status": "unavailable",
-            "decision": None,
-            "supported_claims": [],
-            "unsupported_claims": [],
-            "missing_required": [],
-            "contradictions": [],
-            "repair_instructions": [],
-            "error_type": type(exc).__name__,
-        }
-
-
 __all__ = [
     "direct_answer_decision",
     "planner_comparison",
     "planner_execution_policy",
     "planner_trace_metadata",
     "run_semantic_planner",
-    "run_semantic_verifier",
-    "should_run_semantic_verifier",
 ]

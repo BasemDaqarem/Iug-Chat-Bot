@@ -42,7 +42,7 @@ from app.data_quality import (
 )
 from app.evidence_contract import (
     _claim_entity_terms as claim_entity_terms,
-    build_evidence_contract,
+    build_evidence_map,
     missing_field_query,
 )
 from app.domain_router import project_structured_evidence, route_query
@@ -66,14 +66,12 @@ from app.context_builder import build_private_context
 from app.rbac import Principal, Role, prompt_for
 from app.rag_agent import plan_rag_actions
 from app.semantic_rag import (
-    canonicalize_semantic_entities,
     direct_answer_decision,
+    ground_semantic_entities,
     planner_comparison,
     planner_execution_policy,
     planner_trace_metadata,
     run_semantic_planner,
-    run_semantic_verifier,
-    should_run_semantic_verifier,
 )
 
 log = get_logger("chatbot")
@@ -1051,9 +1049,18 @@ class IUGChatbot:
         # فيُجاب «غير موثق» رغم وجود السجل حرفياً (ثبت حياً: 10 من 18 عميداً،
         # بينما سؤال الدليل الجامع بلا كيان كان يسردهم كلهم صحيحين).
         # الترتيب وشروط الكيان في عقد الأدلة تبقى هي الحكم بعد الاسترجاع.
+        # Scholarship eligibility labels (امتياز، أبناء الشهداء...) are
+        # record categories, while faculty/program mentions describe the
+        # student's context.  Binding either as a hard entity filter hid the
+        # two authoritative scholarship rows even though lexical/vector
+        # retrieval had them.  Category matching remains a ranking concern.
+        non_exclusionary_entity_fields = {
+            "fee", "people", "contact", "scholarships",
+            "scholarship_rate", "scholarship_retention",
+        }
         filter_entity = (
             None
-            if field_name in {"fee", "people", "contact"}
+            if field_name in non_exclusionary_entity_fields
             else cleaned_entity or raw_entity
         )
         deterministic_record_types = record_types_by_field.get(field_name, [])
@@ -1117,8 +1124,20 @@ class IUGChatbot:
                 value = 0.0
             return value >= min_confidence
 
-        semantic_entities = canonicalize_semantic_entities(
-            semantic.get("entities") or {}
+        semantic_entities = ground_semantic_entities(
+            semantic.get("entities") or {},
+            reference_texts=[
+                plan.original_question,
+                *(
+                    [plan.standalone_query]
+                    if plan.context_mode in {
+                        CONTEXT_FOLLOWUP,
+                        CONTEXT_CORRECTION,
+                        CONTEXT_ASSISTANT_REFERENCE,
+                    }
+                    else []
+                ),
+            ],
         )
         semantic_reference = next((
             semantic_entities.get(key)
@@ -1127,44 +1146,8 @@ class IUGChatbot:
         ), None)
         if not confident_dimension("entity"):
             semantic_reference = None
-        semantic_mode = str(semantic.get("context_mode") or "")
         deterministic_context_mode = plan.context_mode
-        contextual_modes = {
-            CONTEXT_FOLLOWUP,
-            CONTEXT_CORRECTION,
-            CONTEXT_ASSISTANT_REFERENCE,
-        }
-        # A validated semantic plan may promote an independent/ambiguous turn
-        # to a contextual one, or distinguish a correction from a follow-up.
-        # It may not erase a fresh, code-proven reference dependency: doing so
-        # drops the user-authored anchor and turns productive Arabic clitics
-        # such as «صفحته/قبوله/برامجها» into unrelated generic questions.
-        if (
-            deterministic_context_mode in contextual_modes
-            and semantic_mode in {CONTEXT_INDEPENDENT, CONTEXT_AMBIGUOUS}
-        ):
-            semantic_mode = deterministic_context_mode
-        if deterministic_context_mode == CONTEXT_CORRECTION:
-            # An explicit user-authored repair («لا، أريد…»، «مش X؛ بدي Y»)
-            # is stronger evidence than the planner's generic followup label.
-            semantic_mode = CONTEXT_CORRECTION
-        if confident_dimension("context") and semantic_mode in {
-            CONTEXT_INDEPENDENT,
-            CONTEXT_FOLLOWUP,
-            CONTEXT_CORRECTION,
-            CONTEXT_ASSISTANT_REFERENCE,
-            CONTEXT_AMBIGUOUS,
-        }:
-            plan.context_mode = semantic_mode
-            frame.context_mode = semantic_mode
-            plan.is_followup = semantic_mode in {
-                CONTEXT_FOLLOWUP,
-                CONTEXT_CORRECTION,
-                CONTEXT_ASSISTANT_REFERENCE,
-            }
-            frame.followup = plan.is_followup
-            plan.is_ambiguous = semantic_mode == CONTEXT_AMBIGUOUS
-            frame.ambiguous = plan.is_ambiguous
+        semantic_mode = deterministic_context_mode
 
         if semantic_reference and confident_dimension("entity"):
             frame.reference = str(semantic_reference)
@@ -1191,15 +1174,10 @@ class IUGChatbot:
         ):
             frame.transfer_scope = str(semantic_entities["transfer_scope"])
 
-        semantic_query = str(
-            semantic.get("standalone_query") or ""
-        ).strip()
-        if semantic_query and confident_dimension("request"):
-            plan.standalone_query = semantic_query
-            plan.needs_query_expansion = (
-                normalize_arabic(semantic_query)
-                != normalize_arabic(plan.original_question)
-            )
+        # Query rewrite and context framing are a single deterministic owner.
+        # The semantic planner contributes only bounded claims and soft source
+        # preferences; it never replaces the online standalone query.
+        semantic_query = ""
         if confident_dimension("domain"):
             plan.preferred_collections = list(
                 semantic.get("preferred_collections") or []
@@ -1251,7 +1229,15 @@ class IUGChatbot:
         for item in semantic.get("claims", []):
             field_name = item.get("canonical_field")
             refined_query = str(item.get("refined_query") or "").strip()
-            item_entity = item.get("entity") or semantic_reference
+            item_entity = (
+                None
+                if field_name in {
+                    "scholarships",
+                    "scholarship_rate",
+                    "scholarship_retention",
+                }
+                else item.get("entity") or semantic_reference
+            )
             claim_key = (
                 field_name,
                 normalize_arabic(str(item_entity or ""))
@@ -1265,11 +1251,9 @@ class IUGChatbot:
                     and float(item.get("confidence") or 0) >= min_confidence
                 ):
                     existing.entity = str(item_entity)
-                if refined_query:
-                    if normalize_arabic(refined_query) not in normalize_arabic(
-                        existing.retrieval_query
-                    ):
-                        existing.retrieval_query = refined_query
+                # Existing deterministic claim queries are immutable.  A
+                # model refinement is useful for diagnostics, but replacing
+                # the live query made retrieval change from run to run.
                 continue
             surface = str(item.get("surface_text") or "").strip()
             normalized_surface = normalize_arabic(surface)
@@ -1299,11 +1283,7 @@ class IUGChatbot:
                 claim_id=f"claim_{len(plan.claims) + 1}",
                 surface_text=surface,
                 canonical_field=field_name,
-                entity=(
-                    item.get("entity")
-                    or semantic_reference
-                    or frame.reference
-                ),
+                entity=item_entity,
                 scope={
                     "degree_level": frame.degree_level,
                     "branch": frame.branch,
@@ -1435,9 +1415,6 @@ class IUGChatbot:
             for item in semantic.get("claims", [])
             if str(item.get("refined_query") or "").strip()
         ]
-        if refined and not semantic_query:
-            plan.standalone_query += " (" + "؛ ".join(dict.fromkeys(refined)) + ")"
-            plan.needs_query_expansion = True
         return True
 
     def chat(self, question: str, session_id: str) -> dict:
@@ -1553,7 +1530,7 @@ class IUGChatbot:
             private_text = privacy.format_sensitive_record_context(current_record)
 
         evidence = authoritative + general_chunks
-        contract = build_evidence_contract(
+        contract = build_evidence_map(
             plan, frame, general_chunks, authoritative_evidence=authoritative
         )
         system = build_system_prompt(PromptContext(
@@ -1561,7 +1538,7 @@ class IUGChatbot:
             evidence="\n\n---\n\n".join(evidence),
             private_context=private_text,
             conversation_frame=frame.prompt_block(),
-            evidence_contract=contract.prompt_block(),
+            evidence_map=contract.prompt_block(),
             dynamic_instructions=dynamic,
         ))
         prepared = {
@@ -1574,6 +1551,7 @@ class IUGChatbot:
             "retrieval_metadata": {
                 "query_plan": plan.as_metadata(),
                 "conversation_frame": frame.as_metadata(),
+                "evidence_map": contract.as_metadata(),
                 "evidence_contract": contract.as_metadata(),
                 "active_academic_constraints": {
                     "branch": frame.branch,
@@ -1604,6 +1582,7 @@ class IUGChatbot:
                 "llm_always_answer": True,
                 "query_plan": plan.as_metadata(),
                 "conversation_frame": frame.as_metadata(),
+                "evidence_map": contract.as_metadata(),
                 "evidence_contract": contract.as_metadata(),
                 "answer_cache_bypassed": True,
                 **validation_metadata,
@@ -1625,73 +1604,6 @@ class IUGChatbot:
         )
         result["source"] = "uploaded_file_llm"
         return result
-
-    def _safe_llm_answer(
-        self,
-        question: str,
-        safe_evidence: str,
-        *,
-        max_tokens: int | None = None,
-        strict: bool = False,
-    ) -> str:
-        """Ask the LLM to phrase a bounded safe answer.
-
-        The deterministic pipeline may decide that only a conservative fact is
-        supportable, but it never returns that Python string directly.  Even
-        safety/absence/source-metadata responses are generated by the LLM, as
-        required by the product contract.
-        """
-        system = (
-            "أنت طبقة الصياغة النهائية لمساعد الجامعة. أجب بالعربية بإيجاز. "
-            "المادة الموثوقة أدناه هي المصدر الوحيد المسموح؛ لا تضف رقماً أو "
-            "اسماً أو رابطاً أو إجراءً غير موجود فيها. أجب عن المطلوب وحده "
-            "ولا تضف خدمة أو نفيًا أو مثالاً لم يسأل عنه المستخدم. لا تكرر "
-            "السؤال ولا تكتب عنواناً مثل «السؤال». "
-        )
-        if strict:
-            system += (
-                "المحاولة السابقة لم تجتز الفحص، لذلك التزم بمعنى المادة "
-                "حرفياً ولا توسّعها بأي معلومة أخرى."
-            )
-        user_message = (
-            f"السؤال الأصلي: {question}\n\n"
-            "المادة الوحيدة المسموح بصياغتها:\n"
-            f"{safe_evidence}"
-        )
-        return self._complete_llm(
-            system,
-            user_message,
-            max_tokens=max_tokens,
-            component="answer_repair",
-        )
-
-    @staticmethod
-    def _rejection_message(issues: list[str], contract_metadata: dict) -> str:
-        """رسالة رفض مسبّبة حسب عائلة الفشل الفعلية.
-
-        الرسالة العامة الواحدة كانت تعامل غياب المعلومة وتعارض القيم والخطأ
-        التقني معاملة واحدة، فلا يعرف السائل هل يعيد الصياغة أم يحدد فئته
-        أم ينتظر. التصنيف حتمي من عقد الأدلة ونصوص الفاحص — بلا LLM إضافي.
-        """
-        joined = " ".join(issues)
-        if contract_metadata.get("contradictions") or "تعارض" in joined:
-            return (
-                "وجدتُ أكثر من قيمة لهذه المعلومة في مصادر الجامعة، ويبدو "
-                "أنها تخص فئات أو أعواماً مختلفة؛ حدّد الفئة أو العام "
-                "المطلوب بدقة أكبر حتى أعطيك القيمة الصحيحة."
-            )
-        if (
-            contract_metadata.get("missing_fields")
-            or not contract_metadata.get("sufficient", True)
-            or "غير موجود" in joined
-            or "غير وارد" in joined
-        ):
-            return (
-                "لم أجد في ملفات الجامعة المتاحة معلومة موثقة تجيب عن هذا "
-                "السؤال. جرّب صياغة أدق، أو راجع عمادة القبول والتسجيل: "
-                "regist@iugaza.edu.ps"
-            )
-        return "حدث خطأ أثناء التحقق من مصادر الجامعة؛ أعد المحاولة بعد قليل."
 
     def _accept_direct_planner_answer(
         self,
@@ -1755,23 +1667,26 @@ class IUGChatbot:
         *,
         client_history: list | None = None,
     ) -> tuple[str, np.ndarray | None, dict]:
-        """Generate, validate, and (when needed) repair one final LLM answer."""
+        """Generate exactly one answer and record non-gating integrity hints.
+
+        Retrieval, RBAC/privacy, prompt construction, and evidence mapping have
+        already completed.  No model is allowed to judge another model here;
+        semantic verification, repair, and conservative rescue were removed
+        from this orchestrator. Offline evaluators consume the emitted trace.
+        """
+        retrieval_metadata = prepared.get("retrieval_metadata", {})
         conversation_question = str(
-            prepared.get("retrieval_metadata", {}).get(
-                "conversation_question"
-            )
-            or question
+            retrieval_metadata.get("conversation_question") or question
         )
         user_message, q_vec, history_turn_ids = self._build_user_message(
             conversation_question,
             session_id,
             client_history,
             user_constraints_only=bool(
-                prepared.get("retrieval_metadata", {}).get("admission_intent")
+                retrieval_metadata.get("admission_intent")
             ),
             context_mode=(
-                prepared.get("retrieval_metadata", {})
-                .get("query_plan", {})
+                retrieval_metadata.get("query_plan", {})
                 .get("context_mode", "independent")
             ),
         )
@@ -1779,813 +1694,54 @@ class IUGChatbot:
         prompt_sha256 = hashlib.sha256(
             (prepared["system"] + "\x00" + user_message).encode("utf-8")
         ).hexdigest()
-        generation_max_tokens = prepared.get("generation_max_tokens")
         generation_started = time.perf_counter()
         answer = self._complete_llm(
             prepared["system"],
             user_message,
-            max_tokens=generation_max_tokens,
+            max_tokens=prepared.get("generation_max_tokens"),
             component="answer_generation",
         )
-        generation_count = 1
-        max_generation_attempts = int(
-            prepared.get("retrieval_metadata", {})
-            .get("agentic_rag", {})
-            .get("max_generation_attempts", 3)
-        )
-        max_generation_attempts = max(1, min(3, max_generation_attempts))
 
         validation_sources = list(
-            prepared.get("validation_chunks", prepared["chunks"])
+            prepared.get("validation_chunks", prepared.get("chunks", []))
         ) + [question]
-        active_constraints = (
-            prepared.get("retrieval_metadata", {})
-            .get("active_academic_constraints", {})
+        active_constraints = retrieval_metadata.get(
+            "active_academic_constraints", {}
         )
-        active_rate = active_constraints.get("rate")
-        active_branch = active_constraints.get("branch")
-        if active_branch is not None:
+        if active_constraints.get("branch") is not None:
             validation_sources.append(
-                f"الفرع الحالي الذي ذكره المستخدم: {active_branch}"
+                "الفرع الحالي الذي ذكره المستخدم: "
+                + str(active_constraints["branch"])
             )
-        if active_rate is not None:
+        if active_constraints.get("rate") is not None:
             validation_sources.append(
-                f"معدل الثانوية الذي ذكره المستخدم: {active_rate:g}%"
+                "معدل الثانوية الذي ذكره المستخدم: "
+                + f"{float(active_constraints['rate']):g}%"
             )
 
-        contract_metadata = (
-            prepared.get("retrieval_metadata", {}).get("evidence_contract", {})
+        evidence_map = (
+            retrieval_metadata.get("evidence_map")
+            or retrieval_metadata.get("evidence_contract")
+            or {}
         )
-        unresolved_evidence_conflicts = list(
-            prepared.get("retrieval_metadata", {}).get(
-                "evidence_conflicts", []
-            )
+        integrity = answer_check.integrity_findings(
+            answer,
+            sources=validation_sources,
+            excluded=prepared.get("excluded", []),
+            question=question,
+            entity_terms=evidence_map.get("entity_terms", []),
         )
-
-        def unresolved_conflict_issues(value: str) -> list[str]:
-            if not unresolved_evidence_conflicts:
-                return []
-            ascii_answer = value.translate(str.maketrans(
-                "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
-                "01234567890123456789",
-            ))
-            norm_answer = normalize_arabic(ascii_answer)
-            acknowledges = any(
-                marker in norm_answer
-                for marker in (
-                    "تعارض", "اختلاف بين المصدر", "قيمتان", "قيمتين",
-                    "غير محسوم", "لا يمكن ترجيح", "يحتاج حسم",
-                )
-            )
-            issues = []
-            for conflict in unresolved_evidence_conflicts:
-                mentioned = 0
-                for raw in conflict.get("values", []):
-                    candidate = str(raw).strip()
-                    numeric = candidate.rstrip("%")
-                    if re.fullmatch(r"[-+]?\d+(?:\.\d+)?", numeric):
-                        pattern = rf"(?<![\d.]){re.escape(numeric)}(?!\d)"
-                        present = bool(re.search(pattern, ascii_answer))
-                    else:
-                        present = bool(
-                            normalize_arabic(candidate)
-                            and normalize_arabic(candidate) in norm_answer
-                        )
-                    mentioned += int(present)
-                # An unresolved conflict may be described (with both values)
-                # or withheld, but one side may never be selected silently.
-                if not acknowledges or mentioned == 1:
-                    issues.append(
-                        "يوجد تعارض أدلة غير محسوم؛ لا تختَر قيمة واحدة. "
-                        "اذكر التعارض والقيمتين أو قل إن القرار يحتاج حسم الإدارة."
-                    )
-                    break
-            return issues
-
-        def answer_issues(value: str) -> list[str]:
-            # A general catalogue can cover the topic while still being unable
-            # to establish what is true "today".  In that case an explicit
-            # absence/current-status caveat is correct and must not be rejected
-            # as a false denial merely because the topic-level contract is full.
-            live_caveat = (
-                prepared.get("retrieval_metadata", {}).get("live_policy")
-                == "dated_caveat"
-            )
-            refund_policy_gap = (
-                "دفعت" in normalize_arabic(question)
-                and "استرد" in normalize_arabic(question)
-            )
-            return [
-                *answer_check.problems(
-                value,
-                sources=validation_sources,
-                excluded=prepared.get("excluded", []),
-                asked_level=prepared.get("asked_level"),
-                question=question,
-                entity_terms=contract_metadata.get("entity_terms", []),
-                evidence_sufficient=(
-                    False if live_caveat or refund_policy_gap
-                    else contract_metadata.get("sufficient")
-                ),
-                retrieval_degraded=bool(
-                    prepared.get("retrieval_metadata", {}).get(
-                        "retrieval_degraded"
-                    )
-                ),
-                ),
-                *unresolved_conflict_issues(value),
-            ]
-
-        issues = answer_issues(answer)
-        post_retry_issues: list[str] = []
-        safe_llm_fallback = False
-        gap_phrasing_question = question
-
-        def _is_workflow_status_issue(issue: str) -> bool:
-            """Distinguish a fabricated save/submission status from a UI label.
-
-            Both diagnostics contain the words ``حالة واجهة``.  Treating a
-            harmless invented label as a missing save-status signal discarded
-            the otherwise grounded registration steps and replaced the whole
-            answer with a generic "review your request" fallback.
-            """
-            return "لإثبات حفظ أو إرسال الطلب" in issue
-
-        if issues:
-            unresolved_external_policy = any(
-                "سياسة دخول/تأشيرة" in issue for issue in issues
-            )
-            unresolved_refund_policy = any(
-                "حكم استرداد رسوم طلب الالتحاق" in issue for issue in issues
-            )
-            unresolved_knowledge_gap = any(
-                "غياب سياسة موثقة" in issue for issue in issues
-            )
-            source_metadata_gap = (
-                query_rewrite.is_source_metadata_followup(question)
-                and any(
-                    "ربطتَ مصدراً بتاريخ" in issue
-                    or "سنة مؤرخة غير موجودة" in issue
-                    for issue in issues
-                )
-            )
-            hard_exact_gap = any(
-                "ليس رابطاً" in issue
-                or "اسم المورد نفسه غير موجود" in issue
-                or "رابط دليل/خطوات" in issue
-                or "أضفت رابطاً/بريداً/هاتفاً/سنة" in issue
-                for issue in issues
-            )
-            workflow_status_gap = any(
-                _is_workflow_status_issue(issue) for issue in issues
-            )
-            normalized_question = normalize_arabic(question)
-            visa_letter_gap_question = (
-                any(
-                    marker in normalized_question
-                    for marker in (
-                        "كتاب قبول", "اثبات قبول", "خطاب قبول",
-                    )
-                )
-                and any(
-                    marker in normalized_question
-                    for marker in ("سفاره", "فيزا", "تاشيره")
-                )
-            )
-            if visa_letter_gap_question:
-                gap_phrasing_question = (
-                    "ما حدود المعلومات الموثقة في بيانات الجامعة بخصوص "
-                    "كتاب أو إثبات القبول للسفارة والفيزا، وما جهة التحقق؟"
-                )
-            elif unresolved_knowledge_gap:
-                # A yes/no wording tempts smaller models to turn an explicit
-                # knowledge gap into a categorical decision even when the
-                # repair evidence forbids that.  Keep the user's subject in
-                # view, but ask the phrasing model for the documented boundary
-                # instead of asking it to decide the policy again.
-                gap_phrasing_question = (
-                    "اشرح حدود ما تثبته البيانات الحالية وما لا تحسمه بشأن "
-                    "الحالة الآتية، ثم اذكر جهة التحقق دون حكم بنعم أو لا: "
-                    f"{question}"
-                )
-            workflow_status_question = any(
-                marker in normalized_question
-                for marker in (
-                    "انحفظ", "حفظ الطلب", "انرسل", "ارسل الطلب",
-                    "تاكيد واضح", "تأكيد واضح", "حاله الطلب", "حالة الطلب",
-                )
-            )
-            ui_label_gap = any(
-                "تسمية أو حالة واجهة غير موجودة حرفياً" in issue
-                for issue in issues
-            )
-            if unresolved_refund_policy:
-                safe_evidence = (
-                    "المستخدم دفع رسوم طلب الالتحاق بالفعل. المعنى الإلزامي "
-                    "للجواب هو: لا يمكن تأكيد هل يسترد المبلغ أم لا، لأن "
-                    "سياسة استرداد رسوم طلب الالتحاق غير موثقة في البيانات "
-                    "الحالية. لا تقل إن المبلغ يُسترد، ولا تقل إنه لا يُسترد، "
-                    "ولا تستخدم إعلان إعفاء لفترة أخرى كحكم استرداد. وجّه "
-                    "المستخدم إلى عمادة القبول والتسجيل لحسم معاملته."
-                )
-                answer = self._safe_llm_answer(
-                    (
-                        gap_phrasing_question
-                        if unresolved_knowledge_gap else question
-                    ),
-                    safe_evidence,
-                    max_tokens=generation_max_tokens,
-                    strict=True,
-                )
-                generation_count += 1
-                safe_llm_fallback = True
-                post_retry_issues = answer_issues(answer)
-            elif unresolved_external_policy:
-                safe_evidence = (
-                    "المعلومة المطلوبة غير محسومة في بيانات الجامعة الحالية. "
-                    "لا تؤكد نوع تأشيرة أو جهة إصدار أو ضمان دخول. صغ جواباً "
-                    "موجزاً يقول إن ذلك يحتاج تحققاً من الجهات الرسمية، وإن "
-                    "كان المستخدم يحتاج كتاب قبول فيراجع القبول والتسجيل."
-                )
-                answer = self._safe_llm_answer(
-                    (
-                        gap_phrasing_question
-                        if unresolved_knowledge_gap else question
-                    ),
-                    safe_evidence,
-                    max_tokens=generation_max_tokens,
-                    strict=True,
-                )
-                generation_count += 1
-                safe_llm_fallback = True
-                post_retry_issues = answer_issues(answer)
-            elif unresolved_knowledge_gap:
-                safe_evidence = (
-                    (
-                        "صغ جواباً يذكر صراحةً كتاب/إثبات القبول للسفارة أو "
-                        "الفيزا، ويقول إن البيانات الحالية لا يمكنها تأكيد "
-                        "ما إذا كانت الجامعة تصدره. لا تبدأ بنعم أو لا. وجّه "
-                        "السائل إلى عمادة القبول والتسجيل للتحقق، ولا تقل إن "
-                        "الكتاب يصدر أو إنه لا يصدر، ولا تخترع طريقة أو حقولاً."
-                    )
-                    if visa_letter_gap_question
-                    else (
-                        "المعنى الوحيد المسموح في الجواب: لا يمكن تأكيد الحكم "
-                        "الذي يسأل عنه المستخدم من البيانات الحالية؛ غياب "
-                        "السياسة لا يثبت النعم ولا النفي. ابدأ صراحةً بعبارة "
-                        "«لا يمكن تأكيد… من البيانات الحالية»، ثم وجّه المستخدم "
-                        "إلى الجهة المختصة الواردة في الأدلة للتحقق. لا تقل "
-                        "«نعم» أو «لا»، ولا تثبت السماح أو المنع أو قبول البديل "
-                        "أو الاشتراط، ولا تضف حقولاً أو خطوات من الذاكرة."
-                    )
-                )
-                answer = self._safe_llm_answer(
-                    gap_phrasing_question,
-                    safe_evidence,
-                    max_tokens=generation_max_tokens,
-                    strict=True,
-                )
-                generation_count += 1
-                safe_llm_fallback = True
-                post_retry_issues = answer_issues(answer)
-            elif source_metadata_gap:
-                safe_evidence = self._source_metadata_fallback(prepared["chunks"])
-                answer = self._safe_llm_answer(
-                    question,
-                    safe_evidence,
-                    max_tokens=generation_max_tokens,
-                )
-                generation_count += 1
-                safe_llm_fallback = True
-                post_retry_issues = answer_issues(answer)
-            elif workflow_status_gap:
-                safe_evidence = (
-                    (
-                        "لا تعرض الأدلة المسترجعة علامة واجهة محددة تثبت حفظ "
-                        "أو إرسال الطلب. أجب عن هذه الفجوة فقط: يراجع المستخدم "
-                        "طلبه في البوابة، وإذا بقي الأمر غير واضح يتواصل مع "
-                        "عمادة القبول والتسجيل لتأكيد الاستلام. لا تذكر رسالة "
-                        "نجاح أو زرًا أو حالة طلب بعينها."
-                    )
-                    if workflow_status_question
-                    else (
-                        "أجب بالخطوات المسندة أدناه واحذف فقط أي رسالة نجاح "
-                        "أو إشعار أو حالة طلب لم يذكرها الدليل. لا تستبدل "
-                        "الخطوات بجواب عام عن التحقق من الطلب.\n\n"
-                        + "\n\n".join(prepared["chunks"])
-                    )
-                )
-                answer = self._safe_llm_answer(
-                    (
-                        gap_phrasing_question
-                        if unresolved_knowledge_gap else question
-                    ),
-                    safe_evidence,
-                    max_tokens=generation_max_tokens,
-                    strict=True,
-                )
-                generation_count += 1
-                safe_llm_fallback = True
-                post_retry_issues = answer_issues(answer)
-            elif ui_label_gap:
-                safe_evidence = (
-                    "أجب بالخطوات الإجرائية المسندة أدناه، لكن لا تحوّل وصف "
-                    "الإجراء إلى اسم زر أو شاشة، ولا تضع أسماء واجهة بين "
-                    "علامات اقتباس إلا إذا وصفها الدليل صراحةً كزر أو صفحة. "
-                    "يمكنك صياغة الأفعال مباشرةً مثل: عبّئ البيانات، اختر "
-                    "التخصص، وأرفق الوثائق. لا تفصّل «البيانات المطلوبة» "
-                    "إلى الاسم أو تاريخ الميلاد أو أي حقول معتادة لم يسمها "
-                    "الدليل.\n\n"
-                    + "\n\n".join(prepared["chunks"])
-                )
-                answer = self._safe_llm_answer(
-                    question,
-                    safe_evidence,
-                    max_tokens=generation_max_tokens,
-                    strict=True,
-                )
-                generation_count += 1
-                safe_llm_fallback = True
-                post_retry_issues = answer_issues(answer)
-            elif hard_exact_gap:
-                safe_evidence = (
-                    (
-                        "الأدلة التالية كافية وتحتوي القيمة الدقيقة؛ انقلها "
-                        "منها ولا تستبدلها بقيمة أو مسار آخر:\n"
-                        + "\n\n".join(prepared["chunks"])
-                    )
-                    if contract_metadata.get("sufficient")
-                    else (
-                        "المعلومة أو المسار الدقيق المطلوب غير وارد بوضوح في "
-                        "المقاطع المسترجعة؛ يجب التصريح بعدم القدرة على تأكيده "
-                        "وعدم تخمين رابط أو اسم أو خطوات."
-                    )
-                )
-                answer = self._safe_llm_answer(
-                    question,
-                    safe_evidence,
-                    max_tokens=generation_max_tokens,
-                )
-                generation_count += 1
-                safe_llm_fallback = True
-                post_retry_issues = answer_issues(answer)
-            else:
-                log.info(
-                    "🛡️ الفاحص رفض الجواب (%d مشكلة) — إعادة توليد واحدة.",
-                    len(issues),
-                )
-                corrective = (
-                    prepared["system"]
-                    + "\n\n⚠️ تصحيح إلزامي لمحاولتك السابقة:\n- "
-                    + "\n- ".join(issues)
-                )
-                answer = self._complete_llm(
-                    corrective,
-                    user_message,
-                    max_tokens=generation_max_tokens,
-                    component="answer_repair",
-                )
-                generation_count += 1
-                post_retry_issues = answer_issues(answer)
-
-            unsafe_exact = query_rewrite.requires_direct_evidence(question) or any(
-                "رابطاً/بريداً/هاتفاً/سنة" in issue
-                or "ليس رابطاً" in issue
-                or "رابط دليل/خطوات" in issue
-                or "ادعيتَ أن المعلومة غير موجودة" in issue
-                or _is_workflow_status_issue(issue)
-                for issue in post_retry_issues
-            )
-            if (
-                post_retry_issues
-                and unsafe_exact
-                and not safe_llm_fallback
-                and generation_count < max_generation_attempts
-            ):
-                post_workflow_status_gap = any(
-                    _is_workflow_status_issue(issue)
-                    for issue in post_retry_issues
-                )
-                safe_evidence = (
-                    self._source_metadata_fallback(prepared["chunks"])
-                    if query_rewrite.is_source_metadata_followup(question)
-                    else (
-                        "لا تعرض الأدلة المسترجعة علامة واجهة محددة تثبت "
-                        "حفظ أو إرسال الطلب. يراجع المستخدم طلبه في البوابة، "
-                        "وإذا بقي الأمر غير واضح يتواصل مع عمادة القبول "
-                        "والتسجيل لتأكيد الاستلام. لا تذكر رسالة نجاح أو "
-                        "زرًا أو حالة طلب بعينها."
-                    )
-                    if post_workflow_status_gap
-                    else (
-                        "الأدلة التالية مسندة؛ أجب بالمعلومة الموجودة فيها "
-                        "ولا تقل إنها غير موجودة:\n"
-                        + "\n\n".join(prepared["chunks"])
-                    )
-                    if contract_metadata.get("sufficient")
-                    else (
-                        "المعلومة أو المسار الدقيق المطلوب غير وارد بوضوح "
-                        "في الأدلة المتاحة؛ يجب قول ذلك دون تخمين قيمة بديلة."
-                    )
-                )
-                answer = self._safe_llm_answer(
-                    question,
-                    safe_evidence,
-                    max_tokens=generation_max_tokens,
-                )
-                generation_count += 1
-                safe_llm_fallback = True
-                post_retry_issues = answer_issues(answer)
-
-            # A safe LLM response is itself checked.  One strict LLM phrasing
-            # attempt is allowed; no Python-authored final answer is returned.
-            if (
-                safe_llm_fallback
-                and post_retry_issues
-                and generation_count < max_generation_attempts
-            ):
-                strict_workflow_gap = workflow_status_gap or any(
-                    _is_workflow_status_issue(issue)
-                    for issue in post_retry_issues
-                )
-                safe_evidence = (
-                    self._source_metadata_fallback(prepared["chunks"])
-                    if query_rewrite.is_source_metadata_followup(question)
-                    else (
-                        (
-                            "اذكر كتاب/إثبات القبول للسفارة أو الفيزا حرفياً، "
-                            "وقل إن البيانات الحالية لا يمكنها تأكيد ما إذا "
-                            "كانت الجامعة تصدره، ثم وجّه إلى عمادة القبول "
-                            "والتسجيل. لا تقل نعم أو لا ولا تثبت الإصدار."
-                        )
-                        if visa_letter_gap_question
-                        else (
-                            "ابدأ حرفياً بمعنى: «لا يمكن تأكيد الحكم المطلوب "
-                            "من البيانات الحالية». لا تستخدم نعم أو لا، ولا "
-                            "تثبت الإصدار أو السماح أو المنع أو الاشتراط. "
-                            "اختم فقط بطلب التحقق من الجهة المختصة."
-                        )
-                    )
-                    if unresolved_knowledge_gap
-                    else (
-                        "المتاح فقط: لا توجد علامة واجهة موثقة للحفظ أو "
-                        "الإرسال. اطلب من المستخدم مراجعة طلبه في البوابة، "
-                        "ثم التواصل مع عمادة القبول والتسجيل إذا بقي الأمر "
-                        "غير واضح. لا تذكر أي رسالة أو شاشة أو حالة مفترضة."
-                    )
-                    if strict_workflow_gap
-                    else (
-                        (
-                            "الأدلة التالية كافية ومسندة؛ أجب بما يظهر فيها "
-                            "ولا تقل إن المعلومة غير موجودة:\n"
-                            + "\n\n".join(prepared["chunks"])
-                        )
-                        if contract_metadata.get("sufficient")
-                        else (
-                            "لا يمكن تأكيد المعلومة الدقيقة المطلوبة من الأدلة "
-                            "المتاحة، لذلك يجب الامتناع عن تخمينها."
-                        )
-                    )
-                )
-                answer = self._safe_llm_answer(
-                    (
-                        gap_phrasing_question
-                        if unresolved_knowledge_gap else question
-                    ),
-                    safe_evidence,
-                    max_tokens=generation_max_tokens,
-                    strict=True,
-                )
-                generation_count += 1
-                post_retry_issues = answer_issues(answer)
-
-        semantic_verifier = {
-            "called": False,
-            "status": "not_needed",
-            "decision": None,
-            "supported_claims": [],
-            "unsupported_claims": [],
-            "missing_required": [],
-            "contradictions": [],
-            "repair_instructions": [],
-        }
-        semantic_repair = False
-        semantic_verifier_call_count = 0
-        verification_outcome = "deterministic_accept"
-        uncertainty_evidence = any(
-            any(marker in normalize_arabic(source) for marker in (
-                "غير محسوم رسميا",
-                "سياسه الاسترداد غير موثقه",
-                "لا توجد لدينا سياسه رسميه موثقه",
-                "غير متاح في البيانات الحاليه",
-            ))
-            for source in validation_sources
-        )
-        honest_uncertainty_answer = any(
-            marker in normalize_arabic(answer) for marker in (
-                "غير موثق", "لا يمكن تاكيد", "لا يمكن الجزم",
-                "لا تتوفر", "لا تحسم", "يحتاج تاكيد",
-            )
-        )
-        # When the authoritative record explicitly says the policy is
-        # unresolved and the draft honestly preserves that limitation, the
-        # deterministic exact-fact checks are the reliable gate.  Asking the
-        # semantic verifier to "complete" an unknowable field can turn a safe
-        # caveat into a repair loop or a fabricated policy.
-        resolved_as_honest_caveat = (
-            uncertainty_evidence and honest_uncertainty_answer
-        )
-        honest_missing_answer = bool(
-            contract_metadata.get("missing_fields")
-            and honest_uncertainty_answer
-        )
-        plan_metadata = prepared.get("retrieval_metadata", {}).get(
-            "query_plan", {}
-        )
-        frame_metadata = prepared.get("retrieval_metadata", {}).get(
-            "conversation_frame", {}
-        )
-        if (
-            not post_retry_issues
-            and not resolved_as_honest_caveat
-            and not honest_missing_answer
-            and config.SEMANTIC_RAG_ENABLED
-            and should_run_semantic_verifier(plan_metadata, frame_metadata)
-        ):
-            semantic_verifier = run_semantic_verifier(
-                question=question,
-                answer=answer,
-                evidence=validation_sources,
-                claim_coverage=contract_metadata.get("claim_coverage", {}),
-                live_policy=str(
-                    prepared.get("retrieval_metadata", {}).get(
-                        "live_policy", "indexed"
-                    )
-                ),
-                completion=lambda system, user, max_tokens=None: self._complete_llm(
-                    system,
-                    user,
-                    max_tokens=max_tokens,
-                    component="semantic_verifier",
-                ),
-                max_tokens=config.SEMANTIC_VERIFIER_MAX_TOKENS,
-                max_evidence_chars=(
-                    config.SEMANTIC_VERIFIER_MAX_EVIDENCE_CHARS
-                ),
-            )
-            semantic_verifier_call_count += 1
-            if semantic_verifier.get("status") == "unavailable":
-                verification_outcome = "verification_degraded"
-            elif semantic_verifier.get("decision") == "accept":
-                verification_outcome = "accept"
-            else:
-                decision = semantic_verifier.get("decision") or "repair"
-                instructions = [
-                    *semantic_verifier.get("repair_instructions", []),
-                    *(
-                        "احذف أو صحح الادعاء غير المسند: " + value
-                        for value in semantic_verifier.get(
-                            "unsupported_claims", []
-                        )
-                    ),
-                    *(
-                        "أكمل الحقل المطلوب أو صرّح بنقصه: " + value
-                        for value in semantic_verifier.get(
-                            "missing_required", []
-                        )
-                    ),
-                    *(
-                        "لا تمرر هذا التناقض: " + value
-                        for value in semantic_verifier.get(
-                            "contradictions", []
-                        )
-                    ),
-                ]
-                if decision == "dated_caveat":
-                    instructions.append(
-                        "صغ المعلومة كآخر معلومة مؤرخة، ولا تثبت الحالة الحالية."
-                    )
-                if decision == "clarify":
-                    instructions.append(
-                        "صغ سؤال توضيح واحداً قصيراً ولا تخمّن المرجع."
-                    )
-                if generation_count < max_generation_attempts:
-                    corrective = (
-                        prepared["system"]
-                        + "\n\n⚠️ إصلاح دلالي إلزامي ونهائي:\n- "
-                        + "\n- ".join(instructions or [
-                            "أعد الصياغة من الأدلة وعقد الادعاءات فقط."
-                        ])
-                    )
-                    answer = self._complete_llm(
-                        corrective,
-                        user_message,
-                        max_tokens=generation_max_tokens,
-                        component="answer_repair",
-                    )
-                    generation_count += 1
-                    semantic_repair = True
-                    semantic_verifier["repair_applied"] = True
-                    post_retry_issues = answer_issues(answer)
-                    verification_outcome = decision
-                    # A repaired draft must not become ``grounded`` merely
-                    # because deterministic number/link checks pass.  Verify
-                    # semantic claim coverage once more; this is a bounded
-                    # confirmation, not an open repair loop.
-                    if not post_retry_issues:
-                        initial_decision = decision
-                        repaired_verifier = run_semantic_verifier(
-                        question=question,
-                            answer=answer,
-                            evidence=validation_sources,
-                            claim_coverage=contract_metadata.get(
-                                "claim_coverage", {}
-                            ),
-                            live_policy=str(
-                                prepared.get("retrieval_metadata", {}).get(
-                                    "live_policy", "indexed"
-                                )
-                            ),
-                            completion=lambda system, user, max_tokens=None: self._complete_llm(
-                                system,
-                                user,
-                                max_tokens=max_tokens,
-                                component="semantic_verifier",
-                            ),
-                            max_tokens=config.SEMANTIC_VERIFIER_MAX_TOKENS,
-                            max_evidence_chars=(
-                                config.SEMANTIC_VERIFIER_MAX_EVIDENCE_CHARS
-                            ),
-                        )
-                        semantic_verifier_call_count += 1
-                        repaired_verifier["repair_applied"] = True
-                        repaired_verifier["initial_decision"] = initial_decision
-                        semantic_verifier = repaired_verifier
-                        repaired_decision = repaired_verifier.get("decision")
-                        if repaired_verifier.get("status") == "unavailable":
-                            verification_outcome = "verification_degraded"
-                        elif repaired_decision in {"accept", "dated_caveat"}:
-                            verification_outcome = "accept_after_repair"
-                        else:
-                            missing_after_repair = list(
-                                repaired_verifier.get("missing_required", [])
-                            )
-                            unsupported_after_repair = list(
-                                repaired_verifier.get("unsupported_claims", [])
-                            )
-                            detail = ", ".join(
-                                [*missing_after_repair, *unsupported_after_repair]
-                            )
-                            post_retry_issues.append(
-                                "الإصلاح الدلالي لم يغطِّ جميع الادعاءات المطلوبة"
-                                + (f": {detail}" if detail else ".")
-                            )
-                else:
-                    post_retry_issues.append(
-                        "رفض المدقق الدلالي الإجابة ولا توجد محاولة إصلاح متبقية."
-                    )
-
-        # A known deterministic failure is never delivered as-is — but the
-        # claim contract knows exactly which parts ARE supported.  Killing the
-        # whole answer over one uncovered claim was the top systemic failure
-        # of the 240-benchmark (8/18 «إنكار دليل حاضر»): deliver the supported
-        # parts through one final strict LLM phrasing, and refuse only when
-        # nothing safe remains.
-        conservative_used = False
-        # سقف صلب: محاولات التوليد العادية + محاولة إنقاذ محافظة واحدة فقط —
-        # والإنقاذ عند بلوغ السقف مقصور على عائلات «الخلاف» (النموذج ينكر
-        # وقيمة العقد مسندة، أو تغطية ناقصة يمكن التصريح بها). أما عائلات
-        # «التأليف» (رابط/حقل/حالة مخترعة) فنداء إضافي عليها هدرٌ محكوم
-        # بالرفض — يبقى سقفها مسودة + إصلاح واحد كما تحرسه الاختبارات.
-        # «حوّلتَ امتحاناً…» ليست ضمن الحجب عمداً: حارس التحويل يمسك
-        # الإثبات فقط والنفي يمر منه، فالإنقاذ الصارم من الأدلة المسندة
-        # يصل إلى الصيغة النافية الصحيحة («الشامل للتجسير لا للطب») بدل
-        # موت الجواب في تجاذب حارسَي الإنكار والتحويل.
-        _FABRICATION_MARKERS = (
-            "أضفت", "اخترعتَ", "ليس رابطاً", "لا تنسخ رابطاً",
-            "رابط دليل/خطوات",
-        )
-        rescue_allowed = generation_count < max_generation_attempts or (
-            generation_count == max_generation_attempts
-            and not any(
-                marker in issue
-                for issue in post_retry_issues
-                for marker in _FABRICATION_MARKERS
-            )
-        )
-        if post_retry_issues and rescue_allowed:
-            resolved_ids = {
-                evidence_id
-                for coverage in contract_metadata.get(
-                    "claim_coverage", {}
-                ).values()
-                if coverage.get("resolved")
-                for evidence_id in coverage.get("evidence_ids", [])
-            }
-            pool = list(prepared.get("validation_chunks", prepared["chunks"]))
-            supported = [
-                item for item in pool
-                if hashlib.sha256(item.encode("utf-8")).hexdigest()
-                in resolved_ids
-            ] if resolved_ids else []
-            if not supported and contract_metadata.get("sufficient"):
-                supported = list(prepared["chunks"])
-            knowledge_gap_remaining = any(
-                "غياب سياسة موثقة" in issue
-                for issue in post_retry_issues
-            )
-            if knowledge_gap_remaining:
-                safe_evidence = (
-                    "اذكر موضوع السؤال نفسه، وقل صراحةً إن البيانات الحالية "
-                    "لا يمكنها تأكيد الحكم، ثم وجّه إلى الجهة المختصة. لا "
-                    "تستخدم نعم أو لا، ولا تثبت الإصدار أو السماح أو المنع."
-                )
-            elif supported:
-                if contract_metadata.get("missing_fields"):
-                    safe_evidence = (
-                        "أجب فقط بما تثبته الأدلة التالية حرفياً، وصرّح نصاً "
-                        "بأن بقية المطلوب غير موثق في بيانات الجامعة الحالية "
-                        "دون تخمينه ودون اختراع قيمة أو رابط أو خطوة:\n\n"
-                        + "\n\n".join(supported)
-                    )
-                else:
-                    safe_evidence = (
-                        "أجب فقط بما تثبته الأدلة التالية حرفياً. المطلوب "
-                        "مسند فيها؛ لا تضف عبارة عامة تزعم أن بقية المطلوب "
-                        "غير موثق، ولا تخترع قيمة أو رابطاً أو خطوة:\n\n"
-                        + "\n\n".join(supported)
-                    )
-            else:
-                safe_evidence = (
-                    "المعلومة المطلوبة غير موثقة في بيانات الجامعة الحالية. "
-                    "قل ذلك بوضوح وبأدب، ووجّه السائل إلى عمادة القبول "
-                    "والتسجيل (regist@iugaza.edu.ps) دون اختراع أي معلومة."
-                )
-            answer = self._safe_llm_answer(
-                (
-                    gap_phrasing_question
-                    if knowledge_gap_remaining
-                    else question
-                ),
-                safe_evidence,
-                max_tokens=generation_max_tokens,
-                strict=True,
-            )
-            generation_count += 1
-            conservative_used = True
-            remaining_issues = answer_issues(answer)
-            if not remaining_issues:
-                safe_llm_fallback = True
-                post_retry_issues = []
-            else:
-                # قفل الإنكار: العقد يعدّ الادعاء مسنداً لمجرد تلازم علامة
-                # وكيان في مقطع واحد، والنموذج بعد إصلاحٍ وإنقاذٍ ما زال
-                # يقول إن القيمة الفعلية غير ظاهرة. عند انحصار الاعتراضات
-                # المتبقية في هذه العائلة (أو في «التغطية الناقصة» التي صرّح
-                # الجواب المحافظ بها نصاً) يكون الجواب الصادق المتحفظ أفضل
-                # من الإعدام — وهو جواب LLM كامل لا نص بايثون.
-                denial_deadlock_only = all(
-                    "ادعيتَ أن المعلومة غير موجودة" in issue
-                    or "لم يغطِّ جميع الادعاءات" in issue
-                    for issue in remaining_issues
-                )
-                if denial_deadlock_only:
-                    safe_llm_fallback = True
-                    post_retry_issues = []
-                    verification_outcome = "conservative_denial_delivered"
-                else:
-                    post_retry_issues = remaining_issues
-
-        # Refusal is the last resort, and its message must state the actual
-        # cause — the generic text treated absence, conflict and technical
-        # failure identically, so the user never knew what to do next.
-        if post_retry_issues:
-            raise ChatbotError(
-                self._rejection_message(post_retry_issues, contract_metadata),
-                details={
-                    "verification_outcome": "rejected",
-                    "issues": list(post_retry_issues),
-                    "conservative_attempted": conservative_used,
-                },
-            )
-
-        resolved_fields = list(contract_metadata.get("resolved_fields", []))
-        missing_fields = list(contract_metadata.get("missing_fields", []))
+        resolved_fields = list(evidence_map.get("resolved_fields", []))
+        missing_fields = list(evidence_map.get("missing_fields", []))
+        plan_metadata = retrieval_metadata.get("query_plan", {})
         if (
             plan_metadata.get("requires_clarification")
-            or contract_metadata.get("unresolved_clauses")
-            or semantic_verifier.get("decision") == "clarify"
+            or evidence_map.get("unresolved_clauses")
         ):
             turn_status = sessions_mod.TurnStatus.NEEDS_CLARIFICATION
-        elif (
-            prepared.get("retrieval_metadata", {}).get("live_policy")
-            == "dated_caveat"
-            or semantic_verifier.get("decision") == "dated_caveat"
-        ):
+        elif retrieval_metadata.get("live_policy") == "dated_caveat":
             turn_status = sessions_mod.TurnStatus.LIVE_VERIFICATION_REQUIRED
-        elif verification_outcome == "verification_degraded":
-            turn_status = sessions_mod.TurnStatus.VERIFICATION_DEGRADED
-        elif contract_metadata.get("sufficient"):
+        elif evidence_map.get("coverage_complete", evidence_map.get("sufficient")):
             turn_status = sessions_mod.TurnStatus.VERIFIED
         elif resolved_fields and missing_fields:
             turn_status = sessions_mod.TurnStatus.PARTIAL
@@ -2593,51 +1749,51 @@ class IUGChatbot:
             turn_status = sessions_mod.TurnStatus.RETRIEVAL_FAILURE
         else:
             turn_status = sessions_mod.TurnStatus.INSUFFICIENT_EVIDENCE
+
         generation_outcome = (
-            "conservative_partial"
-            if conservative_used
-            else "safe_llm_fallback"
-            if safe_llm_fallback
-            else "semantic_repair"
-            if semantic_repair
-            else "corrected"
-            if issues
-            else "first_pass"
+            "first_pass_with_advisories" if integrity else "first_pass"
+        )
+        verification_outcome = (
+            "advisory_integrity_findings"
+            if integrity else "advisory_integrity_clear"
         )
         generation_latency_ms = round(
             (time.perf_counter() - generation_started) * 1000
         )
+        semantic_verifier = {
+            "called": False,
+            "status": "disabled_online",
+            "decision": None,
+        }
         retrieval.record_trace({
             "scope": "answer_validation",
-            "strategy": "deterministic_claim_check_bounded_llm_repair",
-            "initial_issue_count": len(issues),
-            "final_issue_count": len(post_retry_issues),
-            "generation_count": generation_count,
+            "strategy": "single_pass_advisory_integrity",
+            "initial_issue_count": len(integrity),
+            "final_issue_count": len(integrity),
+            "generation_count": 1,
             "turn_status": turn_status,
             "generation_outcome": generation_outcome,
             "final_answer_origin": "llm",
             "semantic_verifier": semantic_verifier,
             "verification_outcome": verification_outcome,
+            "advisory_only": True,
         })
         planner_call_count = int(
-            prepared.get("retrieval_metadata", {}).get(
-                "semantic_planner_call_count", 0
-            )
+            retrieval_metadata.get("semantic_planner_call_count", 0)
         )
-        verifier_call_count = semantic_verifier_call_count
         return answer, q_vec, {
-            "answer_check_retry": bool(issues),
-            "answer_check_issues": list(issues),
-            "answer_check_post_retry_issues": list(post_retry_issues),
-            "answer_check_safety_fallback": safe_llm_fallback,
+            "answer_check_retry": False,
+            "answer_check_issues": list(integrity),
+            "answer_check_post_retry_issues": [],
+            "answer_check_safety_fallback": False,
+            "answer_integrity_findings": list(integrity),
+            "answer_integrity_advisory_only": True,
             "final_answer_origin": "llm",
-            "llm_generation_count": generation_count,
-            "llm_call_count": (
-                generation_count + planner_call_count + verifier_call_count
-            ),
+            "llm_generation_count": 1,
+            "llm_call_count": 1 + planner_call_count,
             "semantic_planner_call_count": planner_call_count,
-            "semantic_verifier_call_count": verifier_call_count,
-            "llm_generation_limit": max_generation_attempts,
+            "semantic_verifier_call_count": 0,
+            "llm_generation_limit": 1,
             "generation_outcome": generation_outcome,
             "turn_status": turn_status,
             "semantic_verifier": semantic_verifier,
@@ -2697,18 +1853,61 @@ class IUGChatbot:
                 "calls": 0,
                 "total_ms": 0,
                 "error_count": 0,
+                "statuses": [],
+                "models": [],
             })
             item["calls"] += 1
             item["total_ms"] += event_ms(event)
             item["error_count"] += int(event.get("status") == "error")
+            if event.get("status") not in item["statuses"]:
+                item["statuses"].append(event.get("status"))
+            if event.get("model") not in item["models"]:
+                item["models"].append(event.get("model"))
+        for item in llm_components.values():
+            item["status"] = (
+                item["statuses"][0] if len(item["statuses"]) == 1 else "mixed"
+            )
+            item["model"] = (
+                item["models"][0] if len(item["models"]) == 1 else "mixed"
+            )
 
         phase_external = by_phase(external_events)
         retrieval_external_ms = phase_external.get("retrieval", 0)
         answer_external_ms = phase_external.get("answer_pipeline", 0)
         answer_pipeline_ms = max(0, total_latency_ms - retrieval_latency_ms)
         external_total_ms = sum(event_ms(event) for event in external_events)
+        embedding_provider_calls = sum(
+            int(event.get("provider_call_count") or 0)
+            for event in embedding_events
+        )
+        embedding_query_count = sum(
+            int(event.get("query_count") or 0)
+            for event in embedding_events
+        )
+        embedding_cache_hits = sum(
+            int(event.get("cache_hit_count") or 0)
+            for event in embedding_events
+        )
+        embedding_cache_misses = sum(
+            int(event.get("cache_miss_count") or 0)
+            for event in embedding_events
+        )
+        embedding_error_count = sum(
+            int(event.get("status") == "error")
+            for event in embedding_events
+        )
+        embedding_by_phase = by_phase(embedding_events)
         return {
             "total_ms": total_latency_ms,
+            # Flat compatibility fields make the trace directly consumable by
+            # the failure-triage timing schema; the richer nested form remains
+            # below for dashboards.
+            "embeddingprovider_calls": embedding_provider_calls,
+            "query_count": embedding_query_count,
+            "cache_hits": embedding_cache_hits,
+            "cache_misses": embedding_cache_misses,
+            "by_phase_ms": embedding_by_phase,
+            "error_count": embedding_error_count,
             "phases": {
                 "retrieval": {
                     "wall_ms": retrieval_latency_ms,
@@ -2727,28 +1926,13 @@ class IUGChatbot:
             },
             "embedding": {
                 "events": len(embedding_events),
-                "provider_calls": sum(
-                    int(event.get("provider_call_count") or 0)
-                    for event in embedding_events
-                ),
-                "query_count": sum(
-                    int(event.get("query_count") or 0)
-                    for event in embedding_events
-                ),
-                "cache_hits": sum(
-                    int(event.get("cache_hit_count") or 0)
-                    for event in embedding_events
-                ),
-                "cache_misses": sum(
-                    int(event.get("cache_miss_count") or 0)
-                    for event in embedding_events
-                ),
+                "provider_calls": embedding_provider_calls,
+                "query_count": embedding_query_count,
+                "cache_hits": embedding_cache_hits,
+                "cache_misses": embedding_cache_misses,
                 "total_ms": sum(event_ms(event) for event in embedding_events),
-                "by_phase_ms": by_phase(embedding_events),
-                "error_count": sum(
-                    int(event.get("status") == "error")
-                    for event in embedding_events
-                ),
+                "by_phase_ms": embedding_by_phase,
+                "error_count": embedding_error_count,
             },
             "reranker": {
                 "calls": sum(
@@ -2827,7 +2011,10 @@ class IUGChatbot:
         """Collapse detailed request-local events into one safe audit record."""
         prepared_metadata = (prepared or {}).get("retrieval_metadata", {})
         query_plan = dict(prepared_metadata.get("query_plan", {}))
-        contract = prepared_metadata.get("evidence_contract", {})
+        contract = (
+            prepared_metadata.get("evidence_map")
+            or prepared_metadata.get("evidence_contract", {})
+        )
         validation = validation_metadata or {}
 
         before_rerank: list[str] = []
@@ -2919,7 +2106,13 @@ class IUGChatbot:
             "selected_evidence_ids": evidence_ids,
             "structured_fields": contract.get("resolved_fields", []),
             "claim_coverage": contract.get("claim_coverage", {}),
-            "evidence_sufficient": contract.get("sufficient", False),
+            "evidence_coverage_complete": contract.get(
+                "coverage_complete", contract.get("sufficient", False)
+            ),
+            # Legacy alias; coverage is advisory in v6.
+            "evidence_sufficient": contract.get(
+                "coverage_complete", contract.get("sufficient", False)
+            ),
             "reranker_status": prepared_metadata.get("rerank_status"),
             "reranker_events": reranker_events,
             "history_turn_ids_used": validation.get(
@@ -2957,6 +2150,12 @@ class IUGChatbot:
                 "semantic_verifier": validation.get("semantic_verifier"),
                 "verification_outcome": validation.get(
                     "verification_outcome"
+                ),
+                "integrity_findings": validation.get(
+                    "answer_integrity_findings", []
+                ),
+                "advisory_only": validation.get(
+                    "answer_integrity_advisory_only", True
                 ),
             },
             "retry_reason": retry_reasons or None,
@@ -3117,6 +2316,7 @@ class IUGChatbot:
                         "exact_resources_removed",
                         "query_plan",
                         "conversation_frame",
+                        "evidence_map",
                         "evidence_contract",
                         "claim_coverage",
                         "retrieval_attempts",
@@ -3343,7 +2543,7 @@ class IUGChatbot:
                     "retrieval": [
                         "structured_lookup", "dense", "bm25", "rrf",
                         "metadata_filter", "parent_expansion", "reranker",
-                        "evidence_contract",
+                        "evidence_map",
                     ],
                     "source_preferences_are_soft": True,
                     "general_retrieval_fallback": True,
@@ -3434,8 +2634,10 @@ class IUGChatbot:
                     "scope": semantic_planner.get("scope"),
                     "confidence": semantic_planner.get("confidence"),
                 },
-                "evidence_contract": {
+                "evidence_map": {
                     "sufficient": False,
+                    "coverage_complete": False,
+                    "advisory_only": True,
                     "resolved_fields": [],
                     "missing_fields": [],
                     "claim_coverage": {},
@@ -4231,6 +3433,7 @@ class IUGChatbot:
                 metadata,
                 source_recency=source_recency,
                 conflict_overrides=conflict_overrides,
+                report_unresolved_conflicts=False,
             )
             result.conflicts = _conflicts_relevant_to_plan(
                 plan, result.conflicts
@@ -4276,7 +3479,7 @@ class IUGChatbot:
         relevant_chunks, deduplication = _deduplicate_runtime_evidence(
             relevant_chunks
         )
-        contract = build_evidence_contract(
+        contract = build_evidence_map(
             plan,
             frame,
             relevant_chunks,
@@ -4315,7 +3518,7 @@ class IUGChatbot:
                 ],
                 apply_result=True,
             )
-            contract = build_evidence_contract(
+            contract = build_evidence_map(
                 plan,
                 frame,
                 relevant_chunks,
@@ -4328,7 +3531,7 @@ class IUGChatbot:
             "error_fallback", "empty_fallback", "circuit_open_fallback"
         }
         if (
-            config.EVIDENCE_CONTRACT_ENABLED
+            config.EVIDENCE_MAP_RETRY_ENABLED
             and agent_plan.allow_evidence_retry
             and (
                 contract.missing_fields
@@ -4439,7 +3642,7 @@ class IUGChatbot:
                     relevant_chunks, deduplication = (
                         _deduplicate_runtime_evidence(relevant_chunks)
                     )
-                    contract = build_evidence_contract(
+                    contract = build_evidence_map(
                         plan,
                         frame,
                         relevant_chunks,
@@ -4464,6 +3667,27 @@ class IUGChatbot:
             max_chars=context_budget,
         )
         dynamic_instructions: list[str] = []
+        scholarship_name_only = bool(
+            any(
+                claim.canonical_field == "scholarships"
+                for claim in plan.claims
+            )
+            and not any(
+                marker in normalize_arabic(base_question)
+                for marker in (
+                    "نسبه", "كم بالمئه", "شروط", "شرط الاستمرار",
+                    "معدل الاستمرار", "تفاصيل المنحه", "رابط المنحه",
+                )
+            )
+        )
+        if scholarship_name_only:
+            dynamic_instructions.append(
+                "السائل يطلب أسماء فئات المنح المطابقة لصفاته، لا شرح "
+                "سياسات كل منحة. اذكر كل فئة مطابقة من الدليل في نقطة "
+                "قصيرة، ولا تسرد النسب أو معدلات الاستمرار أو الوثائق أو "
+                "الروابط ما لم يطلبها. الكلية/التخصص سياق للطالب وليسا "
+                "منحة مستقلة ولا فلتر أهلية."
+            )
         normalized_validation_evidence = [
             normalize_arabic(chunk) for chunk in validation_chunks
         ]
@@ -4751,7 +3975,7 @@ class IUGChatbot:
             role_policy=role_prompt or "",
             private_context=private_context or "",
             conversation_frame=frame.prompt_block(),
-            evidence_contract=contract.prompt_block(),
+            evidence_map=contract.prompt_block(),
             dynamic_instructions=dynamic_instructions,
         ))
         system += self._source_recency_note(prompt_chunks)
@@ -4963,6 +4187,9 @@ class IUGChatbot:
             )),
             "domain_route": domain_route.as_metadata(),
             "conversation_frame": frame.as_metadata(),
+            "evidence_map": contract.as_metadata(),
+            # Legacy trace key for existing dashboards; it is explicitly
+            # advisory in the payload and no longer gates the answer.
             "evidence_contract": contract.as_metadata(),
             "claim_coverage": contract.claim_coverage,
             "deduplicated_evidence_count": len(validation_chunks),

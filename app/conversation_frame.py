@@ -1106,8 +1106,11 @@ def _needs_same_turn_context(clause: str) -> bool:
 def _has_same_turn_reference(question: str) -> bool:
     clauses = split_request_clauses(question)
     return bool(
-        len(clauses) > 1
-        and any(_needs_same_turn_context(clause) for clause in clauses[1:])
+        query_rewrite.has_same_turn_reference_anchor(question)
+        or (
+            len(clauses) > 1
+            and any(_needs_same_turn_context(clause) for clause in clauses[1:])
+        )
     )
 
 
@@ -1390,7 +1393,8 @@ def _build_claims(
             else None
             if field_name in {
                 "account_access", "procedures", "institution_type",
-                "list_scope", "faculties",
+                "list_scope", "faculties", "scholarships",
+                "scholarship_rate", "scholarship_retention",
             }
             or generic_requirement_reference
             or (same_turn_reference and field_name == "requirements")

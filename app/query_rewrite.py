@@ -1178,6 +1178,47 @@ _COMMON_REFERENCE_TOKENS = {
 # turn returned nothing useful).
 _SHORT_QUESTION_TOKENS = 3
 
+# Arabic relative clauses commonly contain a clitic that points to a noun in
+# the *same* message: «المنح اللي بحصل عليها» and «الوثائق التي أحتاجها».
+# Treating that clitic as a cross-turn reference prepends an unrelated previous
+# question and poisons every later retrieval stage.  Keep this list deliberately
+# domain-shaped: generic phrases such as «الشيء اللي حكيت عنه» still need the
+# conversation anchor.
+_LOCAL_REFERENCE_HEADS = frozenset({
+    "منحه", "المنحه", "منح", "المنح", "اعفاء", "الاعفاء",
+    "شرط", "الشرط", "شروط", "الشروط", "متطلب", "المتطلب",
+    "متطلبات", "المتطلبات", "وثيقه", "الوثيقه", "وثائق", "الوثائق",
+    "ورقه", "الورقه", "اوراق", "الاوراق", "برنامج", "البرنامج",
+    "برامج", "البرامج", "تخصص", "التخصص", "تخصصات", "التخصصات",
+    "كليه", "الكليه", "كليات", "الكليات", "رسم", "الرسم",
+    "رسوم", "الرسوم", "خطه", "الخطه", "موعد", "الموعد",
+    "خطوه", "الخطوه", "خطوات", "الخطوات", "خدمه", "الخدمه",
+    "خدمات", "الخدمات", "مساعده", "المساعده", "مساعدات", "المساعدات",
+})
+_RELATIVE_CLAUSE_TOKENS = frozenset({
+    "الي", "اللي", "الذي", "التي", "اللذان", "اللتان", "الذين", "اللاتي",
+})
+
+
+def has_same_turn_reference_anchor(question: str) -> bool:
+    """Return true when an attached pronoun is locally bound in the question.
+
+    This is a conversation-isolation guard, not a general Arabic coreference
+    resolver.  It recognizes an explicit university-domain head immediately
+    before a relative clause and leaves genuinely elliptical questions such as
+    «شو شروطها؟» dependent on history.
+    """
+    tokens = tokenize(question)
+    if not has_attached_pronominal_reference(question):
+        return False
+    for index, token in enumerate(tokens):
+        if token not in _RELATIVE_CLAUSE_TOKENS or index == 0:
+            continue
+        nearby_heads = tokens[max(0, index - 3):index]
+        if any(head in _LOCAL_REFERENCE_HEADS for head in nearby_heads):
+            return True
+    return False
+
 
 def has_reference_tokens(question: str) -> bool:
     """هل في السؤال إشارة عائدة («اذكرهم»، «هذا»...)؟ إجابة سؤال كهذا تعتمد
@@ -1187,7 +1228,10 @@ def has_reference_tokens(question: str) -> bool:
     token_set = set(tokens)
     if is_bare_pronominal_reference(question):
         return True
-    if has_attached_pronominal_reference(question):
+    if (
+        has_attached_pronominal_reference(question)
+        and not has_same_turn_reference_anchor(question)
+    ):
         return True
     if token_set & (_ANAPHORA_TOKENS | _PREFIXED_DEMONSTRATIVES):
         return True

@@ -134,15 +134,19 @@ with correct status codes (401/403/404/409/422/429/502/503) — never 200 on fai
 ```
 student question
  ├─ privacy guard (asking about another student? → instant refusal, no LLM)
- ├─ search-query building (pure string work — zero extra LLM calls):
+ ├─ ConversationFrame + deterministic query owner (zero extra LLM calls):
  │    "my department/college/training" ← + the student's major
- │    vague follow-up ← inherits the previous topic (chained, freshness-gated)
+ │    genuine follow-up ← inherits the previous topic (freshness-gated)
+ │    same-turn pronoun ← stays isolated from unrelated history
  │    colloquial ← + the official term ("اجل" ← "تأجيل الدراسة")
+ ├─ optional semantic planner: grounded entities + soft source hints only
  ├─ permission filtering: only the asker's role's files enter ranking (structural isolation)
- ├─ hybrid retrieval (semantic + BM25 via RRF) + "newest wins" note on conflicts
+ ├─ hybrid retrieval (semantic + BM25 via RRF), optional fail-open reranking
  │    admission intent → the full cutoffs table is included, not just top-K
+ ├─ de-duplication + deterministic newest/admin resolution
+ ├─ advisory Evidence Map reserves coverage; it never rejects an answer
  ├─ semantic memory: only relevant previous turns (stored vectors, safe fallback)
- └─ LLM: literal question + student record + chunks + memory — under anti-hallucination rules
+ └─ one LLM answer: temperature 0 + advisory integrity telemetry (no repair loop)
 ```
 
 ## Project layout
@@ -183,15 +187,15 @@ docs/                    ← improvement and test reports
   for its authenticated owner.
 - Test accounts on the live DB: create them, then **delete them** (auth + session).
 
-## bounded-agentic-rag-v5 — semantic understanding before RAG
+## stable-single-pass-rag-v6
 
-This version plans one claim per request clause, resolves shorthand concepts such as the Arabic “key” from safe conversation context, and retrieves reserved evidence per claim through structured lookup, Dense+BM25+RRF, selective reranking, and parent expansion. The evidence contract deduplicates facts and resolves conflicts to the newest source only when dates are comparable; otherwise an explicit administrative decision is required.
+This version plans one claim per request clause and retrieves reserved evidence through structured lookup, Dense+BM25+RRF, optional fail-open reranking, and parent expansion. Data de-duplication remains online. Unresolved global conflict discovery is an ingestion/offline-evaluation concern; online code applies only explicit administrator decisions or an unambiguous newest-source resolution.
 
-A schema-validated semantic understanding layer receives the deterministic plan/frame, recent role-labelled dialogue, and a content-free catalog of only the sources and record types authorized for the caller. In `assist` mode it can repair context mode, entity binding, claims, and the standalone query, while source/type suggestions remain soft and the broad authorized retrieval path stays available. `shadow` records the same comparison without changing retrieval, `adaptive` preserves selective invocation, and `off` is the rollback path. Provider failure always falls back to the deterministic plan.
+A deterministic ConversationFrame owns history access and the standalone query. Same-turn Arabic references such as “المنح اللي بحصل عليها” cannot open old dialogue. The semantic planner may add bounded claims and soft source preferences, but textual entities must occur verbatim in the authorized user context and it cannot replace context mode, hard metadata filters, or the standalone query. `adaptive` is the recommended/default mode; provider failure falls back to the deterministic plan.
 
 For a confidently outside-university, stable, low-risk general question, the same planner call may supply the final Arabic answer, so there is no second answer-generation call. A deterministic gate rejects university context, privacy/safety requests, live/current information, and medical/legal/financial/security shapes. Planner answer text is excluded from diagnostic logs.
 
-The semantic verifier remains conditional on sensitive university answer shapes. Retrieval has one bounded retry and generation has one bounded repair, with no open loops. Live university questions are reported as the latest dated information rather than asserted as current state.
+The Evidence Map reports claim coverage and may trigger one bounded retrieval expansion, but it is explicitly advisory. University generation is exactly one LLM call. The old semantic verifier, semantic repair, answer-check repair, and conservative rescue are absent from the online path; high-precision integrity findings are recorded for offline regression without replacing or rejecting the first answer. Live university questions are reported as the latest dated information rather than asserted as current state.
 
 No trusted-fact, admission, privacy, or final-answer-cache shortcut returns a Python-authored answer. University answers still use authorized evidence and final LLM wording; only the gated outside-domain route reuses the planner's own LLM text. Embedding caching remains enabled, while final-answer caching defaults to off (`LLM_ALWAYS_ANSWER=true`, `ANSWER_CACHE_ENABLED=false`).
 

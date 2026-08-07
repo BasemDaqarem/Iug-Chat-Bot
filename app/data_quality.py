@@ -435,8 +435,15 @@ def deduplicate_evidence(
     *,
     source_recency: Mapping[str, str] | None = None,
     conflict_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+    report_unresolved_conflicts: bool = True,
 ) -> EvidenceDeduplication:
-    """Deduplicate complete fact-equivalent chunks and surface value conflicts."""
+    """Deduplicate evidence and optionally surface unresolved value conflicts.
+
+    Online RAG keeps deterministic newest/admin resolutions but disables the
+    unresolved global conflict report: broad candidate sets naturally contain
+    neighboring values, and treating those as a generation gate caused false
+    refusals.  Offline ingestion/evaluation retains the default full report.
+    """
     grouped = evidence_items_from_chunks(chunks, candidate_metadata)
     seen_fingerprints: set[str] = set()
     values_by_key: dict[str, dict[str, list[EvidenceItem]]] = {}
@@ -563,7 +570,8 @@ def deduplicate_evidence(
                     ),
                 })
                 continue
-        conflicts.append({**base, "resolution": None})
+        if report_unresolved_conflicts:
+            conflicts.append({**base, "resolution": None})
     return EvidenceDeduplication(
         chunks=[chunks[index] for index in kept_indexes],
         kept_indexes=kept_indexes,

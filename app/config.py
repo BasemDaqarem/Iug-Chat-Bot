@@ -225,12 +225,12 @@ PIPELINE_V2_ENABLED = os.getenv("PIPELINE_V2_ENABLED", "true").lower() == "true"
 # this non-configurable avoids a production environment silently falling back
 # to a different retrieval path than the one evaluated in tests.
 AGENTIC_RAG_ENABLED = True
-RAG_PIPELINE_VERSION = "bounded-agentic-rag-v5-semantic-understanding"
+RAG_PIPELINE_VERSION = "stable-single-pass-rag-v6"
 SEMANTIC_RAG_ENABLED = os.getenv(
     "SEMANTIC_RAG_ENABLED", "true"
 ).lower() == "true"
 SEMANTIC_PLANNER_MODE = os.getenv(
-    "SEMANTIC_PLANNER_MODE", "assist"
+    "SEMANTIC_PLANNER_MODE", "adaptive"
 ).strip().lower()
 if SEMANTIC_PLANNER_MODE not in {"off", "shadow", "adaptive", "assist"}:
     raise ValueError(
@@ -265,18 +265,15 @@ SEMANTIC_DIRECT_ANSWER_MIN_CONFIDENCE = float(os.getenv(
 SEMANTIC_DIRECT_ANSWER_MAX_CHARS = int(os.getenv(
     "SEMANTIC_DIRECT_ANSWER_MAX_CHARS", "1800"
 ))
-SEMANTIC_VERIFIER_MAX_TOKENS = int(os.getenv(
-    "SEMANTIC_VERIFIER_MAX_TOKENS", "650"
-))
-SEMANTIC_VERIFIER_MAX_EVIDENCE_CHARS = int(os.getenv(
-    "SEMANTIC_VERIFIER_MAX_EVIDENCE_CHARS", "14000"
-))
 HIERARCHICAL_CHUNKING_ENABLED = os.getenv(
     "HIERARCHICAL_CHUNKING_ENABLED", "true"
 ).lower() == "true"
-EVIDENCE_CONTRACT_ENABLED = os.getenv(
-    "EVIDENCE_CONTRACT_ENABLED", "true"
+EVIDENCE_MAP_RETRY_ENABLED = os.getenv(
+    "EVIDENCE_MAP_RETRY_ENABLED",
+    # Backward-compatible deployment fallback for one release.
+    os.getenv("EVIDENCE_CONTRACT_ENABLED", "true"),
 ).lower() == "true"
+EVIDENCE_CONTRACT_ENABLED = EVIDENCE_MAP_RETRY_ENABLED
 PARENT_EXPANSION_MAX_CHUNKS = int(
     os.getenv("PARENT_EXPANSION_MAX_CHUNKS", "4")
 )

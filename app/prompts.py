@@ -53,6 +53,8 @@ class PromptContext:
     role_policy: str = ""
     private_context: str = ""
     conversation_frame: str = ""
+    evidence_map: str = ""
+    # Deprecated input retained for callers outside this repository.
     evidence_contract: str = ""
     dynamic_instructions: list[str] = field(default_factory=list)
 
@@ -65,7 +67,7 @@ _BASE_POLICY = """\
 1. الأمان والخصوصية ومنع كشف بيانات الآخرين.
 2. طلب المستخدم وقيوده وتصحيحاته الصريحة، والأحدث منها يلغي الأقدم.
 3. حالة الحوار الحالية المبيّنة أدناه.
-4. الحقائق المنظمة والعقود الدليلية.
+4. الحقائق المنظمة وخريطة تغطية الأدلة التشخيصية.
 5. المقاطع النصية المسترجعة من مصادر الجامعة.
 6. أسلوب العرض والاختصار.
 
@@ -141,7 +143,10 @@ def build_system_prompt(ctx: PromptContext) -> str:
         + "\n────────────────────────────────────────"
     )
     parts.append(_section("حالة الحوار الحالية", ctx.conversation_frame))
-    parts.append(_section("عقد الأدلة", ctx.evidence_contract))
+    parts.append(_section(
+        "خريطة الأدلة (تشخيصية وليست بوابة رفض)",
+        ctx.evidence_map or ctx.evidence_contract,
+    ))
     parts.append(_section("سياسة الصلاحية", ctx.role_policy))
     parts.append(_section("السياق الخاص المصرح", ctx.private_context))
     dynamic = "\n".join(

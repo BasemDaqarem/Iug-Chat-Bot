@@ -27,10 +27,10 @@ class BoundedAgentPlan:
     allow_evidence_retry: bool
     ask_for_clarification: bool
     max_retrieval_attempts: int = 2
-    # One initial answer plus one bounded repair.  A second repair made
-    # identical questions depend too heavily on provider sampling and added
-    # latency without improving grounding.
-    max_generation_attempts: int = 2
+    # The online answer path is single-pass.  Repairs and verifier judgements
+    # are measured offline so identical evidence cannot produce a different
+    # answer merely because another LLM call sampled differently.
+    max_generation_attempts: int = 1
     reason: str = ""
 
     def as_metadata(self) -> dict[str, Any]:

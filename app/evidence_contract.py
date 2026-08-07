@@ -1,7 +1,8 @@
-"""Deterministic evidence requirements for a generated answer.
+"""Deterministic, advisory evidence coverage for a generated answer.
 
-The contract does not answer questions.  It tells the LLM what is and is not
-supported, and exposes structured metadata to tests and diagnostics.
+The map never approves or rejects an answer.  It shows which requested claims
+have matching evidence, helps reserve prompt space, and exposes diagnostics for
+offline evaluation.  Privacy/RBAC remain hard gates outside this module.
 """
 
 from __future__ import annotations
@@ -83,7 +84,7 @@ _SENSITIVE_FIELDS = {
 
 
 @dataclass(slots=True)
-class EvidenceContract:
+class EvidenceMap:
     required_fields: list[str] = field(default_factory=list)
     resolved_fields: list[str] = field(default_factory=list)
     missing_fields: list[str] = field(default_factory=list)
@@ -98,7 +99,13 @@ class EvidenceContract:
     unresolved_clauses: list[str] = field(default_factory=list)
 
     def as_metadata(self) -> dict[str, Any]:
-        return asdict(self)
+        metadata = asdict(self)
+        metadata.update({
+            "map_version": 1,
+            "advisory_only": True,
+            "coverage_complete": self.sufficient,
+        })
+        return metadata
 
     def prompt_block(self) -> str:
         lines = []
@@ -128,7 +135,14 @@ class EvidenceContract:
             lines.append("- نطاق الكيان المطلوب: " + "، ".join(self.entity_terms))
         if not self.entity_supported:
             lines.append("- لم يظهر الكيان المطلوب مع الحقل المطلوب في دليل واحد.")
-        lines.append(f"- كفاية الأدلة: {'كافية' if self.sufficient else 'ناقصة أو جزئية'}")
+        lines.append(
+            "- اكتمال التغطية التشخيصية: "
+            + ("مكتملة" if self.sufficient else "ناقصة أو جزئية")
+        )
+        lines.append(
+            "- هذه خريطة تشخيصية وليست بوابة رفض: أجب بما تسنده الأدلة "
+            "واذكر حدود الجزء الناقص فقط."
+        )
         if self.fact_sensitive:
             lines.append("- الأرقام والروابط والمراحل والجهات يجب نقلها حرفياً من الدليل.")
         if self.missing_fields:
@@ -400,14 +414,14 @@ def _contradictions(text: str, frame: ConversationFrame) -> list[str]:
     return issues
 
 
-def build_evidence_contract(
+def build_evidence_map(
     plan: QueryPlan,
     frame: ConversationFrame,
     evidence: list[str],
     *,
     authoritative_evidence: list[str] | None = None,
     evidence_conflicts: list[dict[str, Any]] | None = None,
-) -> EvidenceContract:
+) -> EvidenceMap:
     authoritative_evidence = authoritative_evidence or []
     evidence_conflicts = evidence_conflicts or []
     all_evidence = list(dict.fromkeys([*authoritative_evidence, *evidence]))
@@ -555,7 +569,7 @@ def build_evidence_contract(
             value["resolved"] for value in claim_coverage.values()
         )
     )
-    return EvidenceContract(
+    return EvidenceMap(
         required_fields=required,
         resolved_fields=resolved,
         missing_fields=missing,
@@ -571,7 +585,19 @@ def build_evidence_contract(
     )
 
 
-__all__ = ["EvidenceContract", "build_evidence_contract"]
+# Compatibility aliases keep external callers and old trace readers working
+# while the online runtime and new metadata use the non-gating Evidence Map.
+EvidenceContract = EvidenceMap
+
+
+def build_evidence_contract(*args, **kwargs) -> EvidenceMap:
+    return build_evidence_map(*args, **kwargs)
+
+
+__all__ = [
+    "EvidenceMap", "build_evidence_map",
+    "EvidenceContract", "build_evidence_contract",
+]
 
 _FIELD_EXPANSIONS = {
     "institution_type": "نوع الجامعة مؤسسة مستقلة حكومية خاصة أهلية",
@@ -596,7 +622,7 @@ _FIELD_EXPANSIONS = {
 }
 
 
-def missing_field_query(plan: QueryPlan, contract: EvidenceContract) -> str | None:
+def missing_field_query(plan: QueryPlan, contract: EvidenceMap) -> str | None:
     """One bounded deterministic expansion for uncovered/conflicting evidence."""
     additions = [
         _FIELD_EXPANSIONS[field_name]

@@ -1,7 +1,10 @@
-"""فاحص إجابة حتمي (المرحلة 3 من خطة التحسين) — regex لا LLM حاكم.
+"""فحوص سلامة/نزاهة حتمية لإجابات RAG.
 
-فحوص عالية الدقة بعد التوليد، كلفتها صفرية، وعند فشل أحدها يعاد التوليد مرة
-واحدة بتعليمة تصحيحية:
+المسار الحديث يستخدم :func:`integrity_findings` للرصد فقط؛ لا تعيد هذه
+الوحدة التوليد ولا ترفض جواباً. بقي :func:`problems` للتقييمات القديمة
+والانحدارات غير المتصلة بمسار الإجابة الحي.
+
+الفحوص عالية الدقة تشمل:
   ١. نسب مئوية يتيمة: نسبة في الجواب لا وجود لأرقامها في المقاطع/السؤال/
      الذاكرة = هلوسة رقم (النمط القاتل: «الطب 80%» المنتحلة). النسب حصراً —
      لا كل الأرقام — لأن مجاميع الرسوم المحسوبة (13+18×15=283) مشروعة
@@ -847,6 +850,48 @@ def missing_personalized_admission_rate_lead(
 _COHORT_SCOPE_RE = re.compile(
     r"(?<!\d)((?:19|20)\d{2})\s*(?:او\s+|ف)?(اقل|اعل[ىي])"
 )
+
+
+def integrity_findings(
+    answer: str,
+    *,
+    sources: Iterable[str],
+    excluded: Iterable[str] = (),
+    question: str = "",
+    entity_terms: Iterable[str] = (),
+) -> List[str]:
+    """Return high-precision diagnostics without judging answer acceptance.
+
+    These findings are telemetry for regression evaluation and operator
+    review.  The online pipeline always returns the first generated answer;
+    missing detail, style, coverage, and semantic-verifier opinions are not
+    part of this narrow integrity surface.
+    """
+    evidence = list(sources)
+    findings: List[str] = []
+
+    def add(category: str, values: Iterable[str]) -> None:
+        unique = list(dict.fromkeys(str(value) for value in values if value))
+        if unique:
+            findings.append(f"{category}: " + "، ".join(unique))
+
+    add("malformed_url", malformed_urls(answer))
+    add("unsupported_url", unsupported_urls(answer, evidence))
+    add("unsupported_email", unsupported_emails(answer, evidence))
+    add("unsupported_phone", unsupported_phones(answer, evidence))
+    add("internal_metadata", exposed_internal_metadata(answer))
+    add("explicit_exclusion", violated_exclusions(answer, excluded))
+    add("unsupported_percentage", unsupported_percentages(answer, evidence))
+    add(
+        "unsupported_money",
+        unsupported_money_amounts(
+            answer,
+            evidence,
+            question=question,
+            entity_terms=entity_terms,
+        ),
+    )
+    return findings
 _COHORT_RATE_RE = re.compile(
     r"(?:ال)?معدل(?:ه|ها)?(?:\s+التراكمي)?"
     r"[^0-9]{0,32}(\d{2,3})\s*%?\s*(?:ف?اعل[ىي])?"
