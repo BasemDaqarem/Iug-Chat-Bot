@@ -1,12 +1,15 @@
 """
-Single MongoDB connection manager for BOTH logical databases:
+Single MongoDB connection manager for three logical databases:
 
-  • main DB     (MONGO_DB_NAME, default "iug_chatbot")      → RAG source collections
-  • uploaded DB (UPLOADED_DB_NAME, default "uploaded_files") → one collection per uploaded JSON file
+  • main DB     (MONGO_DB_NAME, default "iug_chatbot")       → shared RAG/source data
+  • uploaded DB (UPLOADED_DB_NAME, default "uploaded_files") → shared uploaded JSON data
+  • runtime DB  (RUNTIME_DB_NAME, default main DB)            → deployment-local
+                                                               embedding/session state
 
-Both databases live on the same cluster (same MONGO_URI), so ONE shared
-MongoClient serves them — previously database.py and uploaded_files_db.py
-each opened their own client to the same server.
+All databases live on the same cluster (same MONGO_URI), so ONE shared
+MongoClient serves them.  RUNTIME_DB_NAME defaults to MONGO_DB_NAME for full
+backward compatibility; a second deployment may point it at a separate DB
+while still reading the exact same knowledge data.
 """
 
 from typing import Iterable, Optional
@@ -16,7 +19,7 @@ from pymongo.collection import Collection
 from pymongo.database import Database
 from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
 
-from app.config import MONGO_DB_NAME, MONGO_URI, UPLOADED_DB_NAME
+from app.config import MONGO_DB_NAME, MONGO_URI, RUNTIME_DB_NAME, UPLOADED_DB_NAME
 from app.log import get_logger
 
 log = get_logger("db")
@@ -51,8 +54,12 @@ def _get_uploaded_db() -> Database:
     return _get_client()[UPLOADED_DB_NAME]
 
 
+def _get_runtime_db() -> Database:
+    return _get_client()[RUNTIME_DB_NAME]
+
+
 # ═════════════════════════════════════════════════════════════════════════
-#  Main DB — RAG source collections
+# Main DB — shared RAG/source collections
 # ═════════════════════════════════════════════════════════════════════════
 
 def get_collection(name: str) -> Collection:
@@ -62,9 +69,6 @@ def get_collection(name: str) -> Collection:
 _SYSTEM_PREFIXES = ("system.",)
 
 
-# Single source of truth used by the RAG pipeline: whatever collection
-# exists here (today or added tomorrow) is picked up automatically, with
-# zero code changes elsewhere.
 def list_collection_names(exclude: Optional[Iterable[str]] = None) -> list[str]:
     db = _get_db()
     exclude_set = set(exclude or ())
@@ -83,6 +87,25 @@ def get_all_collections() -> dict[str, Collection]:
     db = _get_db()
     return {name: db[name] for name in list_collection_names()}
 
+
+# ═════════════════════════════════════════════════════════════════════════
+# Runtime DB — deployment-local index/session persistence
+# ═════════════════════════════════════════════════════════════════════════
+
+def get_runtime_collection(name: str) -> Collection:
+    return _get_runtime_db()[name]
+
+
+def list_runtime_collections() -> list[str]:
+    return [
+        name for name in _get_runtime_db().list_collection_names()
+        if not name.startswith(_SYSTEM_PREFIXES)
+    ]
+
+
+# ═════════════════════════════════════════════════════════════════════════
+# Connectivity / lifecycle
+# ═════════════════════════════════════════════════════════════════════════
 
 def ping() -> bool:
     try:
@@ -104,7 +127,7 @@ def close() -> None:
 
 
 # ═════════════════════════════════════════════════════════════════════════
-#  Uploaded-files DB — one collection per uploaded JSON file
+# Uploaded-files DB — one collection per uploaded JSON file
 # ═════════════════════════════════════════════════════════════════════════
 
 def get_uploaded_collection(collection_name: str) -> Collection:
