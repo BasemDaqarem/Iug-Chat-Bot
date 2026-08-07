@@ -5,8 +5,10 @@ Two interchangeable backends behind the same tiny interface (get / push /
 clear / format_for_prompt):
 
   • SessionStore       — in-process dict; lost on restart (used by tests).
-  • MongoSessionStore  — a `chat_sessions` collection; survives restarts and
-                         is shared across processes (production default).
+  • MongoSessionStore  — a `chat_sessions` collection in RUNTIME_DB_NAME;
+                         survives restarts and is shared across processes of
+                         the same deployment without colliding with another
+                         deployment that reads the same knowledge database.
 
 make_session_store() picks one from config.SESSION_BACKEND.
 """
@@ -220,16 +222,17 @@ class SessionStore:
 
 
 class MongoSessionStore:
-    """History persisted in MongoDB — survives restarts and is shared across
-    workers. One document per session: {_id: session_id, turns: [...]}, with
-    turns atomically appended and capped to max_history."""
+    """History persisted in the runtime MongoDB — survives restarts and is
+    shared across workers of this deployment. One document per session:
+    {_id: session_id, turns: [...]}, with turns atomically appended and capped
+    to max_history."""
 
     def __init__(self, max_history: int = MAX_HISTORY):
         self._max_history = max_history
 
     def _col(self):
         from app import db  # lazy: avoid importing the Mongo client at load time
-        return db.get_collection(SESSIONS_COLLECTION)
+        return db.get_runtime_collection(SESSIONS_COLLECTION)
 
     def get(self, sid: str) -> list:
         if _is_guest(sid):
