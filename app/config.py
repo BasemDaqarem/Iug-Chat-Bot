@@ -183,6 +183,10 @@ API_CORS_ORIGINS = [
 MONGO_URI = os.getenv("MONGO_URI")
 MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "iug_chatbot")
 UPLOADED_DB_NAME = os.getenv("UPLOADED_DB_NAME", "uploaded_files")
+# Runtime-only persistence (embedding_index + chat_sessions).  By default it
+# stays in the main DB for backward compatibility.  A second deployment can
+# point this at its own DB while reading the exact same knowledge databases.
+RUNTIME_DB_NAME = os.getenv("RUNTIME_DB_NAME", MONGO_DB_NAME)
 
 # ── RAG / chat tuning ─────────────────────────────────────────────────────
 TOP_K = 10
