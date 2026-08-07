@@ -3,8 +3,8 @@ Persistence/cache for embedding indexes, with two interchangeable backends
 (config.INDEX_BACKEND):
 
   • "disk"  → .npy + .meta.json files under INDEX_CACHE_DIR (great locally).
-  • "mongo" → an `embedding_index` collection (survives ephemeral disks, e.g.
-              Render redeploys, so Jina is not re-billed on every boot).
+  • "mongo" → an `embedding_index` collection in RUNTIME_DB_NAME (survives
+              Render redeploys without colliding with another deployment).
 
 Both key an index by a fingerprint of the exact (model + chunk texts) it was
 built from; on load the fingerprint is recomputed and the cache is reused only
@@ -94,7 +94,7 @@ def _disk_save(name: str, chunks: List[str], index: np.ndarray, model: str) -> N
 
 def _index_col():
     from app import db  # lazy import
-    return db.get_collection(INDEX_COLLECTION)
+    return db.get_runtime_collection(INDEX_COLLECTION)
 
 
 def _mongo_load(name: str, chunks: List[str], model: str) -> Optional[np.ndarray]:
