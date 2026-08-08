@@ -5,6 +5,7 @@ on:
     types: [synchronize, opened, reopened]
   workflow_dispatch:
 
+# Temporary live smoke test for the semantic-contract branch.
 jobs:
   smoke:
     runs-on: ubuntu-latest
@@ -18,7 +19,6 @@ jobs:
           import os
           import time
           import urllib.request
-          import urllib.error
 
           base = os.environ["BASE_URL"]
           sequences = {
@@ -66,7 +66,6 @@ jobs:
                   except Exception as exc:
                       status = 0
                       answer = f"ERROR:{type(exc).__name__}:{exc}"
-                      data = {}
                   rows.append({
                       "question": question,
                       "status": status,
