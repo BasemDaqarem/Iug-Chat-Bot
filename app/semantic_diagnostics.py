@@ -8,6 +8,10 @@ views in the returned metadata:
 * ``deterministic_reading``: the plan that existed before the semantic call.
 * ``effective_reading``: the semantic planner result after code-owned guards.
 
+It also mirrors those safe diagnostics into the final ``RAG_TRACE`` summary so
+production logs expose the model/deterministic/effective authority decision
+without changing retrieval, planning, or answer behavior.
+
 Free-text queries and entity values are never copied into diagnostics.  They
 are represented by length + SHA-256 fingerprints so production traces remain
 useful for disagreement analysis without leaking conversation text.
@@ -22,6 +26,12 @@ from typing import Any
 
 
 _TEXT_LIMIT = 4000
+_TRACE_DIAGNOSTIC_KEYS = (
+    "model_reading",
+    "deterministic_reading",
+    "effective_reading",
+    "authority_diagnostics",
+)
 
 
 def _text_fingerprint(value: Any) -> dict[str, Any] | None:
@@ -227,12 +237,54 @@ def _authority_diagnostics(
     }
 
 
+def _semantic_trace_metadata(prepared: Any) -> dict[str, Any]:
+    """Return the already-redacted semantic planner metadata used by tracing."""
+    if not isinstance(prepared, dict):
+        return {}
+    retrieval_metadata = prepared.get("retrieval_metadata")
+    if not isinstance(retrieval_metadata, dict):
+        return {}
+    semantic = retrieval_metadata.get("semantic_planner")
+    return semantic if isinstance(semantic, dict) else {}
+
+
+def _install_trace_summary_diagnostics(chatbot_module: Any) -> None:
+    """Mirror authority diagnostics into the top-level RAG_TRACE summary."""
+    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
+    if chatbot_class is None:
+        return
+    if getattr(chatbot_class, "_semantic_trace_diagnostics_installed", False):
+        return
+    original = getattr(chatbot_class, "_build_trace_summary", None)
+    if not callable(original):
+        return
+
+    @wraps(original)
+    def wrapped_build_trace_summary(self, *args, **kwargs):
+        summary = original(self, *args, **kwargs)
+        if not isinstance(summary, dict):
+            return summary
+
+        semantic = _semantic_trace_metadata(kwargs.get("prepared"))
+        for key in _TRACE_DIAGNOSTIC_KEYS:
+            if key in semantic:
+                summary[key] = semantic[key]
+        if "model_reading_error" in semantic:
+            summary["model_reading_error"] = semantic["model_reading_error"]
+        return summary
+
+    chatbot_class._build_trace_summary = wrapped_build_trace_summary
+    chatbot_class._semantic_trace_diagnostics_installed = True
+
+
 def install_semantic_planner_diagnostics(chatbot_module: Any) -> None:
-    """Wrap ``chatbot_module.run_semantic_planner`` once, without behavior changes."""
+    """Install diagnostic-only planner capture and RAG_TRACE projection."""
     if getattr(chatbot_module, "_semantic_authority_diagnostics_installed", False):
+        _install_trace_summary_diagnostics(chatbot_module)
         return
     original = getattr(chatbot_module, "run_semantic_planner", None)
     if original is None:
+        _install_trace_summary_diagnostics(chatbot_module)
         return
 
     @wraps(original)
@@ -277,6 +329,7 @@ def install_semantic_planner_diagnostics(chatbot_module: Any) -> None:
 
     chatbot_module.run_semantic_planner = wrapped
     chatbot_module._semantic_authority_diagnostics_installed = True
+    _install_trace_summary_diagnostics(chatbot_module)
 
 
 __all__ = ["install_semantic_planner_diagnostics"]
