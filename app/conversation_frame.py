@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, field
 import re
 from typing import Any
 
+from app import name_vocabulary
 from app import query_rewrite
 from app.sessions import is_fresh
 from app.text_norm import normalize_arabic, tokenize
@@ -630,8 +631,31 @@ def _has_first_person_how_action(tokens: list[str]) -> bool:
     return False
 
 
+# «ليش أسجل بالجامعة الإسلامية؟» — «لماذا» يسأل عن السبب والميزة، لا عن
+# خطوات التسجيل؛ الفعل نفسه في الجملتين والذي يفرّقهما أداة الاستفهام.
+_REASON_QUESTION_RE = re.compile(
+    r"(?:^|\s)(?:و)?(?:ليش|ليه|لماذا|لمذا|لشو|علاش|لايه|ليس)(?:\s|$)"
+)
+# «ليش ما بقدر أسجل؟» شكوى إجرائية لا سؤال عن ميزة: النفي أو ذكر تعثّر
+# يعيد الجملة إلى الإجراءات.
+_PROCEDURE_TROUBLE_RE = re.compile(
+    r"(?:^|\s)(?:ما|مش|لا|مو|بدون)(?:\s|$)|"
+    r"(?:فشل|رفض|مرفوض|معلق|متعطل|مشكله|خطا|عالق|توقف|زبط)"
+)
+
+
+def _asks_for_reasons(clause: str) -> bool:
+    """A «why» question wants motives, not the steps of the action it names."""
+    norm = normalize_arabic(clause)
+    if not _REASON_QUESTION_RE.search(norm):
+        return False
+    return not _PROCEDURE_TROUBLE_RE.search(norm)
+
+
 def _has_procedure_action(clause: str) -> bool:
     """Detect an actual administrative action without treating bare «كيف» as one."""
+    if _asks_for_reasons(clause):
+        return False
     token_list = tokenize(clause)
     tokens = set(token_list)
     # خطأ لوحة مفاتيح شائع بعد همزة الاستفهام/المتكلم: «اأجل» تصبح
@@ -775,6 +799,23 @@ def _eligibility_faculty_entity(clause: str) -> str | None:
 def _academic_context(text: str) -> bool:
     norm = normalize_arabic(text)
     return any(normalize_arabic(marker) in norm for marker in _ACADEMIC_ENTITY_MARKERS)
+
+
+def _names_an_institution(text: str) -> bool:
+    """Whether the turn names a university outright, ours or another's.
+
+    ``_academic_context`` anchors a turn by *our* academic nouns, so a turn
+    whose subject is another university read as unanchored — «قصدي عن جامعة
+    الأزهر بغزة» names its subject as plainly as a question can, yet the
+    referential «قصدي» made it ambiguous and the answer became a request for
+    clarification standing beside an instruction to answer.  A named
+    institution is an anchor whoever owns it.
+    """
+    vocabulary = name_vocabulary.installed()
+    return bool(
+        vocabulary.names_host_institution(text)
+        or vocabulary.foreign_institutions_in(text)
+    )
 
 
 def _latest_academic_anchor(history: list) -> str | None:
@@ -1049,6 +1090,14 @@ def _claim_query(clause: str, entity: str | None, field_name: str) -> str:
     query = " — ".join(dict.fromkeys(value for value in values if value))
     if expansion:
         query += f" ({expansion})"
+    # This is the query the claim actually retrieves with, so the records' own
+    # name has to be in *here*: adding it only to the standalone query left the
+    # fee claim searching for «الملتيميديا» in a corpus that only ever writes
+    # «الوسائط المتعددة», and the one record holding the answer never became a
+    # candidate.
+    official = query_rewrite.official_name_addition(query)
+    if official:
+        query += f" ({official})"
     return query
 
 
@@ -1547,6 +1596,7 @@ def build_conversation_frame(question: str, history: list) -> ConversationFrame:
             and reference is None
             and not same_turn_reference
             and not _academic_context(positive)
+            and not _names_an_institution(positive)
         )
         or (_transfer_scope(expanded) == "unspecified")
     )
@@ -1803,6 +1853,15 @@ def build_query_plan(
         needs_semantic_planner=needs_semantic_planner,
         requires_clarification=requires_clarification,
         live_policy=live_policy,
+        # سؤال «كم تخصص في كلية الهندسة؟» يسأل عن المجموعة، وسجلّ القائمة
+        # وحده يعرف حجمها: البرامج المفردة تعيد دائماً عدداً ناقصاً لأن
+        # الاسترجاع يعيد شريحةً منها (14 سجلاً مفرداً مقابل قائمةٍ تذكر 15).
+        # تفضيلٌ ليّن لا مرشِّح: ترتيبٌ فقط، وكل المرشحين يبقون.
+        preferred_record_types=(
+            ["program_catalog"]
+            if query_rewrite.wants_program_roster(planning_question)
+            else []
+        ),
     )
     return frame, plan
 

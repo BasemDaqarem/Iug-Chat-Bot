@@ -52,9 +52,47 @@ _PHRASE_VARIANTS = (
 )
 
 
+# ── زلّة مفتاحٍ في كلمةٍ بنيويّة ──────────────────────────────────────────
+# «جامعة» ليست كلمةً كأيّ كلمة في هذه المدوّنة: هي الكلمة التي تُخبر كلَّ طبقةٍ
+# أنّ موضوع الجملة مؤسسةٌ، فعليها يقوم تمييزُ «جامعة الأزهر» من «الجامعة
+# الإسلامية».  و«ج ح خ» رسمٌ واحد لا يفرّقه إلا النقط، وهي متجاورةٌ على لوحة
+# المفاتيح، فزلّةٌ واحدة تُخرج «حامعة» — وهي ليست كلمةً عربيةً أصلاً.  مسحُ
+# مونجو كلَّه (713 وثيقة) لم يجد «[حخ]امع» ولا مرّة، فالطيُّ لا يُتلف نصاً
+# قائماً؛ وهذا شرطُ إدراج أيّ قاعدةٍ هنا: أن يكون الرسم الخاطئ غائباً عن
+# المدوّنة وأن يكون الصحيح حاضراً فيها.  لذلك لا تُطوى «منحة/منجة» ولا
+# «درجة/درحة»: لكلٍّ منها نظيرٌ قد يكون كلمةً حقيقية.
+_TYPO_VARIANTS = (
+    (re.compile(r"[حخ](امع(?:ه|ات))(?![ء-ي])"), r"ج\1"),
+)
+# القاعدةُ نفسها على السطح كما كتبه المستخدم: «ة» لم تُطوَ بعد إلى «ه»، ولا
+# شيء آخر في النصّ يُمسّ.  التطبيعُ الكامل مطابقةٌ فقط ولا يصحّ أن يُرى، فلو
+# دُفع ناتجُه إلى المطالبة لوصلت الهمزاتُ ممسوحةً؛ وهذا الإصلاحُ وحده يُرى.
+_SURFACE_TYPO_VARIANTS = (
+    (re.compile(r"[حخ](امع(?:[هة]|ات))(?![ء-ي])"), r"ج\1"),
+)
+
+
 def fold_phrase_variants(text: str) -> str:
-    """Rewrite accepted spelling variants to the form used in the records."""
-    for pattern, replacement in _PHRASE_VARIANTS:
+    """Rewrite accepted spellings — and proven typos — to the records' form."""
+    for pattern, replacement in _PHRASE_VARIANTS + _TYPO_VARIANTS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def repair_structural_typos(text: str) -> str:
+    """Undo a proven keyboard slip in place, keeping the writer's spelling.
+
+    A misspelt *structural* word is not a wrong answer waiting to be caught
+    downstream — it is a word that stops meaning anything.  «حامعة» defeated
+    the institution recogniser, defeated lexical retrieval, and then reached
+    the model as a non-word it dutifully invented a meaning for («مسجد»).  One
+    repair at the door leaves every later layer reading Arabic.  Restricted to
+    the same rule ``_TYPO_VARIANTS`` proves against the corpus, so it can only
+    ever turn a string that appears nowhere into one the records use.
+    """
+    if not text:
+        return text
+    for pattern, replacement in _SURFACE_TYPO_VARIANTS:
         text = pattern.sub(replacement, text)
     return text
 

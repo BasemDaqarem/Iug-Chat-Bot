@@ -13,7 +13,7 @@ from typing import List, Optional
 
 import numpy as np
 
-from app import config, index_store, kb_v2
+from app import config, index_store, kb_v2, name_vocabulary
 from app.admissions import AdmissionCatalog, AdmissionResolution
 from app.chunking import (
     ChunkRecord,
@@ -41,6 +41,63 @@ def _index_name(collection_name: str, *, version: str | None = None) -> str:
     once left orphaned embeddings behind after file deletion."""
     selected = version or ("v2" if config.HIERARCHICAL_CHUNKING_ENABLED else "v1")
     return f"uploaded::{selected}::{collection_name}"
+
+
+# The two metadata fields that hold a *name*, and are therefore the two the
+# corpus spells more than one way.  Everything else in the filter is a code
+# value and stays an exact comparison.
+_NAME_FIELDS = frozenset({"faculty", "program"})
+
+
+def _canonical_name(value: object, *, scan_text: bool = False) -> str | None:
+    """The single name behind one spelling, or None if the corpus never said it.
+
+    ``scan_text`` also finds a name *inside* a longer phrase, which suits a
+    value the user or the planner wrote.  Stored metadata is matched whole, so
+    a record can never be pulled in by a name merely mentioned in its title.
+    """
+    vocabulary = name_vocabulary.installed()
+    if not vocabulary:
+        return None
+    canonical = vocabulary.resolve(value)
+    if canonical or not scan_text:
+        return canonical
+    return vocabulary.longest_name_in(value)
+
+
+def _names_conflict(expected: object, actual: object) -> bool:
+    """Do a requested name and a stored name refer to different things?
+
+    Students say «كلية التجارة» for the faculty the records file under
+    «الاقتصاد والعلوم الإدارية», and half the corpus writes «الهندسة» where the
+    other half writes «كلية الهندسة» — comparing the strings dropped the record
+    either way.  Identity is decided here by the vocabulary the corpus built
+    from its own records.  When either side is a name the corpus never said,
+    the exact comparison this replaced still governs, so an unknown value never
+    starts matching more than it did before.
+    """
+    if normalize_arabic(str(expected)) == normalize_arabic(str(actual)):
+        return False
+    requested = _canonical_name(expected, scan_text=True)
+    stored = _canonical_name(actual)
+    if not requested or not stored:
+        return True
+    return requested != stored
+
+
+def _entity_names_record(entity: object, metadata: dict) -> bool:
+    """Is the asked-for entity this record's own faculty or program, spelled
+    differently?
+
+    Token containment cannot see that «التجارة» and «الاقتصاد والعلوم
+    الإدارية» are one faculty; only the corpus's own vocabulary can say so.
+    """
+    requested = _canonical_name(entity, scan_text=True)
+    if not requested:
+        return False
+    return any(
+        _canonical_name(metadata.get(key)) == requested for key in _NAME_FIELDS
+    )
 
 
 class UploadedFilesStore:
@@ -142,6 +199,17 @@ class UploadedFilesStore:
         self._publish_generation(
             collection_name, docs, generation, rebuild_admissions
         )
+        # The names this collection declares become resolvable only once the
+        # collection is actually live, so a failed build never teaches the
+        # resolver a name the retriever cannot reach.
+        try:
+            name_vocabulary.observe(collection_name, docs)
+        except Exception:  # pragma: no cover - name indexing is advisory
+            logger.warning(
+                "تعذّر تحديث قاموس الأسماء من %s؛ يبقى القاموس السابق فعّالاً",
+                collection_name,
+                exc_info=True,
+            )
         return True
 
     def _build_generation(self, collection_name: str, docs: list[dict]) -> dict:
@@ -381,6 +449,7 @@ class UploadedFilesStore:
 
     def delete(self, collection_name: str) -> bool:
         drop_uploaded_collection(collection_name)
+        name_vocabulary.forget(collection_name)
         with self._state_lock:
             self._chunks.pop(collection_name, None)
             self._indexes.pop(collection_name, None)
@@ -1318,10 +1387,13 @@ class UploadedFilesStore:
             # Missing metadata does not hard-reject a legacy record.  A known
             # contradictory value does, and the caller retries without the
             # whole filter if it yields no confident candidates.
-            if expected and actual and (
-                normalize_arabic(str(expected))
-                != normalize_arabic(str(actual))
-            ):
+            if not expected or not actual:
+                continue
+            if key in _NAME_FIELDS:
+                if _names_conflict(expected, actual):
+                    return False
+                continue
+            if normalize_arabic(str(expected)) != normalize_arabic(str(actual)):
                 return False
 
         entity = normalize_arabic(str(wanted.get("entity") or ""))
@@ -1341,7 +1413,11 @@ class UploadedFilesStore:
             ))
             if wanted.get("strict_entity") and not haystack:
                 return False
-            if haystack and not all(term in haystack for term in entity_terms):
+            if (
+                haystack
+                and not all(term in haystack for term in entity_terms)
+                and not _entity_names_record(wanted.get("entity"), metadata)
+            ):
                 return False
         return True
 

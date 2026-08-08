@@ -12,6 +12,7 @@ import hashlib
 import re
 from typing import Any
 
+from app import name_vocabulary
 from app.conversation_frame import ConversationFrame, QueryPlan
 from app.text_norm import normalize_arabic, tokenize
 
@@ -242,6 +243,16 @@ def _claim_entity_terms(value: str | None) -> list[str]:
     if not value:
         return []
     value = _strip_discourse_prefix(value)
+    # A name the user typed and the name the records carry are the same thing
+    # spelled two ways: «كلية التجارة» is the old name of «الاقتصاد والعلوم
+    # الإدارية», «الملتيميديا» is «الوسائط المتعددة».  Comparing the user's
+    # spelling against evidence text matched nothing and produced «لا توجد
+    # معلومات» about a programme the corpus documents in full.  Identity is
+    # therefore the corpus's own name; an unrecognised entity is left exactly
+    # as it was, and an empty vocabulary changes nothing.
+    recognised = name_vocabulary.installed().official_name_in(value)
+    if recognised:
+        value = recognised
     terms = []
     for token in tokenize(value):
         raw = normalize_arabic(token)

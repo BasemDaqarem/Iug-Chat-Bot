@@ -16,6 +16,7 @@ the LLM (and stored in history) stays exactly what the student typed.
 import re
 from typing import Optional
 
+from app import name_vocabulary
 from app.sessions import is_fresh
 from app.text_norm import fold_phrase_variants, normalize_arabic, tokenize
 
@@ -475,6 +476,38 @@ def inherits_admission_intent(raw_question: str, base: str, expanded: str) -> bo
     return any(m in norm_base for m in _MAJOR_MARKS + _FACULTY_MARKS)
 
 
+def official_name_addition(query: str) -> str | None:
+    """The records' own spelling for a name the question spelled differently.
+
+    A student asks about «الملتيميديا» and the records file the program under
+    «الوسائط المتعددة»; the two share no word, so dense retrieval lands
+    elsewhere and BM25 has nothing to match at all — the one record holding the
+    answer never becomes a candidate.  The table above is hand-written per verb,
+    which cannot cover names; this reads the vocabulary the corpus built from
+    its own records, so every documented name is covered and no undocumented
+    name can be introduced.  The user's own words are kept either way.
+    """
+    vocabulary = name_vocabulary.installed()
+    if not vocabulary:
+        return None
+    canonical = vocabulary.longest_name_in(query)
+    if not canonical:
+        return None
+    # A faculty is reachable without this: every record inside it carries
+    # scope.faculty, so the metadata filter binds it by canonical identity and
+    # restating the name in the query only perturbs the dense vector — measured
+    # at 11 → 4 chunks for «كلية التجارة», which drops the roster.  A program is
+    # reached by its text, so an alias sharing no word with the records' name
+    # («الملتيميديا» / «الوسائط المتعددة») leaves it unreachable by dense and
+    # lexical search alike.
+    if vocabulary.kind_of(canonical) != "program":
+        return None
+    official = vocabulary.official_name(canonical)
+    if not official or normalize_arabic(official) in normalize_arabic(query):
+        return None
+    return official
+
+
 def add_canonical_terms(query: str) -> str:
     # الاسترجاع الكثيف يقرأ النص كما هو (لا يمرّ بالتطبيع)، فصيغةُ السائل
     # «الذكاء الصناعي» كانت تبعده عن سجل «هندسة الذكاء الاصطناعي» بينما
@@ -487,6 +520,9 @@ def add_canonical_terms(query: str) -> str:
         noun for noun, verbs in _CANONICAL_TERMS.items()
         if tokens & verbs and not set(tokenize(noun)) <= tokens
     ]
+    official = official_name_addition(query)
+    if official:
+        additions.append(official)
     stage = registration_stage(query)
     if stage == "course_registration":
         additions.append("تسجيل المساقات")
@@ -739,13 +775,83 @@ def wants_faculty_catalog(question: str) -> bool:
     )
 
 
+# الفئات المعدودة التي يسأل عنها السائل كمجموعة: «كم تخصص»، «ما الأقسام».
+# اسم الفئة وحده لا يعني طلب قائمة؛ يلزمه عاملٌ يحكمه (انظر أدناه).
+_SET_CATEGORY_NOUNS = frozenset({
+    "تخصص", "تخصصات", "برنامج", "برامج", "قسم", "اقسام", "كليه", "كليات",
+    "مساق", "مساقات", "مسار", "مسارات", "شعبه", "شعب", "خيار", "خيارات",
+    "درجه", "درجات", "دبلوم", "دبلومات",
+})
+# العوامل التي تحوّل اسم الفئة إلى طلب مجموعة كاملة: عدٌّ، أو استيعاب،
+# أو أمرٌ بالسرد، أو استفهامٌ عن الهوية.
+_SET_OPERATORS = frozenset({
+    "كم", "قديش", "كام", "عدد", "احص",
+    "كل", "جميع", "كافه", "سائر", "مختلف", "شتي",
+    "اذكر", "اذكري", "اسرد", "اسردي", "اعطني", "اعطيني", "عددي", "عدديهم",
+    "ما", "شو", "ايش", "وش", "وشو", "ماهي", "مالتخصصات",
+})
+# ما يجوز أن يفصل العامل عن اسم الفئة من دون أن يغيّر ما يحكمه العامل.
+_SET_CONNECTORS = frozenset({
+    "لي", "لنا", "لك", "هي", "هو", "هيا", "عدد", "اسماء", "اسامي",
+    "قائمه", "لائحه", "من", "في", "بكل", "كل", "جميع", "كافه",
+})
+
+
+def _governs_set_category(question: str) -> bool:
+    """هل يحكم عاملُ تعدادٍ اسمَ فئةٍ معدودة؟
+
+    الجدولان أعلاه كانا قائمة عبارات جاهزة، فكان «كم تخصص في كلية الهندسة؟»
+    سؤالاً عن قيمة واحدة فيُجاب من البرامج التي صادفها الاسترجاع لا من سجل
+    القائمة نفسه.  القاعدة هنا تركيبية: العامل يجب أن يحكم اسم الفئة فعلاً —
+    تمييزُ العدد في «كم تخصص»، والمضافُ إليه في «جميع البرامج» — فيبقى «كم
+    رسوم الساعة في كلية الهندسة؟» سؤالاً عن قيمة واحدة لأن العامل يحكم
+    «رسوم» لا «تخصص».
+    """
+    tokens = [_strip_article(token) for token in tokenize(question)]
+    for index, token in enumerate(tokens):
+        if token not in _SET_OPERATORS:
+            continue
+        for offset in (1, 2, 3):
+            if index + offset >= len(tokens):
+                break
+            candidate = tokens[index + offset]
+            if candidate in _SET_CATEGORY_NOUNS:
+                return True
+            if candidate not in _SET_CONNECTORS:
+                break
+    return False
+
+
+def _strip_article(token: str) -> str:
+    normalized = normalize_arabic(token)
+    if normalized.startswith("ال") and len(normalized) > 4:
+        return normalized[2:]
+    return normalized
+
+
 def wants_complete_list(question: str) -> bool:
     """هل طلب السائل تغطية/قائمة كاملة لا مجرد مثال؟"""
     norm = normalize_arabic(question)
     tokens = set(tokenize(question))
     normalized_tokens = {normalize_arabic(token) for token in _COMPLETE_LIST_TOKENS}
-    return wants_faculty_catalog(question) or bool(tokens & normalized_tokens) or any(
-        normalize_arabic(phrase) in norm for phrase in _COMPLETE_LIST_PHRASES
+    return (
+        wants_faculty_catalog(question)
+        or _governs_set_category(question)
+        or bool(tokens & normalized_tokens)
+        or any(
+            normalize_arabic(phrase) in norm for phrase in _COMPLETE_LIST_PHRASES
+        )
+    )
+
+
+def wants_program_roster(question: str) -> bool:
+    """طلبُ مجموعةِ برامجَ كاملة، لا خاصيةٍ في برنامجٍ واحد.
+
+    سجلّ القائمة (``program_catalog``) هو وحده ما يعرف حجم المجموعة؛ سجلات
+    البرامج المفردة تُجيب دائماً بعددٍ ناقص لأن الاسترجاع يعيد شريحةً منها.
+    """
+    return wants_academic_programs(question) and (
+        _governs_set_category(question) or wants_complete_list(question)
     )
 
 

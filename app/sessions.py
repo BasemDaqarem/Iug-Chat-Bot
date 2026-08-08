@@ -195,6 +195,7 @@ class SessionStore:
         self, sid: str, user: str, assistant: str, embedding=None,
         *, status: str = TurnStatus.VERIFIED,
         verification: dict | None = None,
+        planning: dict | None = None,
     ):
         if _is_guest(sid):
             return
@@ -208,6 +209,8 @@ class SessionStore:
         }
         if verification:
             turn["verification"] = dict(verification)
+        if planning:
+            turn["planning"] = dict(planning)
         if embedding is not None:  # يُخزَّن مرة واحدة — لا يُعاد حسابه أبداً
             turn["embedding"] = np.asarray(embedding).ravel().tolist()
         h.append(turn)
@@ -248,6 +251,7 @@ class MongoSessionStore:
         self, sid: str, user: str, assistant: str, embedding=None,
         *, status: str = TurnStatus.VERIFIED,
         verification: dict | None = None,
+        planning: dict | None = None,
     ):
         if _is_guest(sid):
             return  # anonymous single-use subject → never persisted
@@ -260,6 +264,10 @@ class MongoSessionStore:
         }
         if verification:
             turn["verification"] = dict(verification)
+        # ما فهمته الطبقة الدلالية عن هذا الدور — يورَث للدور التالي بدل
+        # إعادة اشتقاق أضعف منه (app.semantic_rag.semantic_planning_summary).
+        if planning:
+            turn["planning"] = dict(planning)
         if embedding is not None:  # يُخزَّن مرة واحدة — لا يُعاد حسابه أبداً
             turn["embedding"] = np.asarray(embedding).ravel().tolist()
         try:

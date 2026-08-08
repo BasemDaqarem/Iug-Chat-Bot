@@ -10,12 +10,13 @@ loop.
 
 from __future__ import annotations
 
+import difflib
 import json
 import hashlib
 import re
 from typing import Any, Callable
 
-from app import query_rewrite
+from app import name_vocabulary, query_rewrite
 from app.conversation_frame import (
     CANONICAL_DOMAINS,
     CANONICAL_FIELDS,
@@ -182,6 +183,191 @@ def ground_semantic_entities(
     }
 
 
+_ACADEMIC_ANCHOR_DOMAINS = frozenset({
+    "fees", "admissions", "programs", "scholarships", "procedures",
+    "documents", "deadlines", "faculties", "account_access", "privacy",
+})
+
+# Words that fill an entity slot without naming anything: «بدي الرئيسية فقط».
+_GENERIC_ENTITY_TOKENS = frozenset({
+    "كليه", "قسم", "برنامج", "برامج", "تخصص", "تخصصات",
+    "مسار", "مسارات", "رييسي", "رييسيه", "فقط",
+    "المتاح", "المتاحه", "الموجود", "الموجوده",
+})
+
+_QUESTION_TOKENS = frozenset({
+    "شو", "ايش", "كيف", "وين", "ليش", "مين", "كم", "هل", "متي", "اي", "ما",
+    "بدي", "بديت", "اريد", "عايز", "ابغي", "احتاج",
+})
+
+# Longest first: «بالتمريض» must lose «بال», not «ب».
+_CLITIC_PREFIXES = (
+    "وال", "فال", "بال", "كال", "لل", "ال", "و", "ف", "ب", "ل", "ك",
+)
+_SURFACE_PREPOSITIONS = ("و", "ف", "ب", "ك", "ل")
+_SLOT_PUNCTUATION = "؟?!.,،:؛\"'()[]«»"
+
+
+def _core_token(token: str) -> str:
+    """A token without the clitics Arabic glues onto a following noun.
+
+    «بالتمريض», «التمريض» and «تمريض» are one word in three positions, so any
+    slot comparison has to read them as equal.
+    """
+    for prefix in _CLITIC_PREFIXES:
+        if token.startswith(prefix) and len(token) - len(prefix) >= 3:
+            return token[len(prefix):]
+    return token
+
+
+def _slot_tokens(text: Any) -> list[str]:
+    return [
+        token
+        for token in (
+            value.strip(_SLOT_PUNCTUATION)
+            for value in re.split(r"\s+", str(text or "").strip())
+        )
+        if token
+    ]
+
+
+def _slot_prefix_length(prior_slot: list[str], anchor: str) -> int:
+    """How many letters the previous turn glued in front of its own anchor.
+
+    The resolved slot «بالتمريض» carries the anchor «التمريض» behind one
+    preposition.  Measuring that offset on the turn whose entity is already
+    known beats guessing which leading letter is a clitic here: «بكلية» loses
+    its «ب», while «كلية» — same letter, part of the word — keeps everything.
+    """
+    if not prior_slot:
+        return 0
+    slot_norm = normalize_arabic(prior_slot[0].lower())
+    anchor_norm = normalize_arabic(str(anchor or "").lower())
+    anchor_head = anchor_norm.split(" ")[0] if anchor_norm else ""
+    if not anchor_head or not slot_norm.endswith(anchor_head):
+        return 0
+    offset = len(slot_norm) - len(anchor_head)
+    return offset if offset <= 3 else 0
+
+
+def _strip_slot_prefix(span: list[str], prefix_length: int) -> str:
+    surface = list(span)
+    head = surface[0]
+    if prefix_length and len(head) - prefix_length >= 3:
+        surface[0] = head[prefix_length:]
+    else:
+        for prefix in _SURFACE_PREPOSITIONS:
+            if head.startswith(prefix + "ال") and len(head) > len(prefix) + 2:
+                surface[0] = head[len(prefix):]
+                break
+    return " ".join(surface).strip()
+
+
+def switched_topic_entity(
+    question: str,
+    recent_dialogue: list[dict] | None,
+) -> tuple[str, dict[str, Any]] | None:
+    """This turn's subject, when it re-asks a resolved turn about another one.
+
+    Live, a visitor asked the same sentence twice with one word changed:
+
+        «بدي اسجل بالتمريض شو بيلزم معدل وسعر وغيرو??»       → التمريض ✔
+        «بدي اسجل باللغة العربية شو بيلزم معدل وسعر وغيرو??» → no entity ✘
+
+    The planner scored `entity` 0.2-0.3 on the second one and left the whole
+    question unresolved.  The elliptical turn after it therefore found no
+    anchor to inherit, reached back past it to the first turn, and answered
+    confidently about التمريض — a topic the user had already left.
+
+    Aligning the two token sequences shows a single edit, and it lands exactly
+    on the slot the resolved anchor occupied, so whatever stands there now is
+    this turn's subject.  The value is read out of the user's own words and is
+    grounded by construction; the previous turn only says which slot to read.
+    Returns that subject with the summary it was matched against, or None when
+    nothing about the turn says "same question, new subject".
+    """
+    surface = _slot_tokens(question)
+    if len(surface) < 3:
+        return None
+    current = [_core_token(normalize_arabic(token.lower())) for token in surface]
+
+    for item in reversed(recent_dialogue or []):
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        # Only the turn immediately before this one: a template repeat is a
+        # statement about what the user just said, not about the session.
+        summary = item.get("planning_summary") or {}
+        anchors = list(dict.fromkeys(
+            str(value).strip()
+            for value in (summary.get("entity_candidates") or [])
+            if str(value).strip()
+        ))
+        if len(anchors) != 1:
+            return None
+        anchor_tokens = {_core_token(token) for token in tokenize(anchors[0])}
+        prior_surface = _slot_tokens(item.get("text"))
+        prior = [
+            _core_token(normalize_arabic(token.lower()))
+            for token in prior_surface
+        ]
+        if not anchor_tokens or len(prior) < 3:
+            return None
+        if anchor_tokens & set(current):
+            # Same subject named again — ordinary handling already covers it.
+            return None
+        matcher = difflib.SequenceMatcher(None, prior, current, autojunk=False)
+        opcodes = matcher.get_opcodes()
+        edits = [opcode for opcode in opcodes if opcode[0] != "equal"]
+        kept = sum(
+            opcode[2] - opcode[1] for opcode in opcodes if opcode[0] == "equal"
+        )
+        # One edit, and the rest of the sentence repeated verbatim.  Ratio on
+        # its own is too blunt for a short question: «شو رسوم التمريض» →
+        # «شو رسوم هندسة الحاسوب» keeps two thirds of the turn and is plainly
+        # the same request, yet scores 0.57.
+        if len(edits) != 1 or kept < 2 or kept < 0.6 * len(prior):
+            return None
+        replacements = [
+            opcode for opcode in edits
+            if opcode[0] == "replace"
+            and anchor_tokens & set(prior[opcode[1]:opcode[2]])
+            # The edit has to cover the subject slot and nothing else.  When it
+            # also swallows a neighbouring word, «بدي اسجل بالتمريض» →
+            # «بدي احول» reads as a new subject called «احول».
+            and all(
+                token in anchor_tokens or len(token) < 3
+                for token in prior[opcode[1]:opcode[2]]
+            )
+        ]
+        if len(replacements) != 1:
+            return None
+        _, _, _, start, end = replacements[0]
+        old_start, old_end = replacements[0][1], replacements[0][2]
+        span = surface[start:end]
+        if not 1 <= len(span) <= 4:
+            return None
+        informative = [
+            token for token in (
+                _core_token(normalize_arabic(value.lower())) for value in span
+            )
+            if len(token) >= 3
+            and token not in _GENERIC_ENTITY_TOKENS
+            and token not in _QUESTION_TOKENS
+        ]
+        if not informative:
+            return None
+        entity = _strip_slot_prefix(
+            span,
+            _slot_prefix_length(prior_surface[old_start:old_end], anchors[0]),
+        )
+        if query_rewrite.detect_degree_level(entity):
+            # «شو رسوم الماجستير» after «شو رسوم التمريض» changed the stage,
+            # not the program.
+            return None
+        return entity, summary
+    return None
+
+
 def _allowed_strings(values: Any, allowed: set[str]) -> list[str]:
     if not isinstance(values, list):
         return []
@@ -299,6 +485,11 @@ _DIRECT_UNIVERSITY_MARKERS = (
     "جامع", "كليه", "كلية", "قبول", "تنسيق", "تخصص", "برنامج", "منحه",
     "رسوم", "تسجيل", "طالب", "معدل", "فرع علمي", "فرع ادبي", "iug",
 )
+# «جامعة» and «كلية» say that higher education is the subject, not that *this*
+# university is.  On their own they are not enough to claim a question about
+# another institution as ours; every other marker names business only this
+# university transacts.
+_DIRECT_INSTITUTION_WORDS = frozenset({"جامع", "كليه", "كلية"})
 _DIRECT_HIGH_RISK_OR_LIVE_MARKERS = (
     "اليوم", "حاليا", "الان", "آخر خبر", "احدث", "latest", "current",
     "today", "news", "طقس", "سعر", "بورص", "سهم", "استثمار", "عمله",
@@ -309,6 +500,30 @@ _DIRECT_HIGH_RISK_OR_LIVE_MARKERS = (
     "قرض", "اشتري", "ضريبه", "تامين", "فتوى", "حلال", "حرام",
     "انتحار", "اقتل", "اوذي", "ايذاء",
 )
+
+
+def question_claims_this_university(question: str) -> bool:
+    """Whether a question's own words claim *this* university as its subject.
+
+    «جامعة» and «كلية» say that higher education is the subject, not that this
+    university is: on the bare word «جامع», «ايش بتعرف عن جامعة الأزهر؟» was
+    read as our business and answered «لا توجد معلومات في ملفات الجامعة».
+    Every other marker names business only this university transacts, so one of
+    those is proof; an institution word is proof only when the question names
+    no other institution.
+    """
+    university_hits = name_vocabulary.marker_hits(
+        question, _DIRECT_UNIVERSITY_MARKERS
+    )
+    iug_business = [
+        marker
+        for marker in university_hits
+        if marker not in _DIRECT_INSTITUTION_WORDS
+    ]
+    if iug_business:
+        return True
+    foreign = name_vocabulary.installed().foreign_institutions_in(question)
+    return bool(university_hits) and not foreign
 
 
 def direct_answer_decision(
@@ -328,7 +543,11 @@ def direct_answer_decision(
     code.  A rejected direct answer simply falls back to the normal pipeline.
     """
     reason = "eligible"
-    normalized = normalize_arabic(question).lower()
+    # A question that names some other university is exactly the case the
+    # planner's «outside_university» is for.  Answering «لا توجد معلومات في
+    # ملفات الجامعة الإسلامية حول جامعة الأزهر» to a general question was this
+    # veto firing on the bare word «جامع».
+    claims_this_university = question_claims_this_university(question)
     if not enabled:
         reason = "disabled"
     elif safety_blocked:
@@ -350,14 +569,10 @@ def direct_answer_decision(
         ),
     ) < min_confidence:
         reason = "low_confidence"
-    elif university_context or any(
-        normalize_arabic(marker).lower() in normalized
-        for marker in _DIRECT_UNIVERSITY_MARKERS
-    ):
+    elif university_context or claims_this_university:
         reason = "university_context"
-    elif any(
-        normalize_arabic(marker).lower() in normalized
-        for marker in _DIRECT_HIGH_RISK_OR_LIVE_MARKERS
+    elif name_vocabulary.marker_hits(
+        question, _DIRECT_HIGH_RISK_OR_LIVE_MARKERS
     ):
         reason = "live_or_high_risk"
     answer = _bounded_text(semantic.get("direct_answer"), max_chars)
@@ -368,6 +583,45 @@ def direct_answer_decision(
         "reason": reason,
         "answer": answer if reason == "eligible" else None,
     }
+
+
+def inherited_outside_scope(
+    *,
+    question: str,
+    previous_user_turns: list[str] | None,
+    context_mode: str,
+) -> str | None:
+    """``outside_university`` when a correction keeps an outside subject.
+
+    «ايش بتعرف عن جامعة الأزهر؟» is scored ``outside_university``; the turn
+    that narrows it — «قصدي عن حامعة الزهر بغزة» — was scored ``university``
+    at 0.99 and answered by describing the other university as a faculty of
+    this one.  Nothing in that turn says «this university»; what it does say
+    is misspelled twice, which is exactly the input a stochastic scope call is
+    worst at and a carried decision is unaffected by.
+
+    So the previous turn's evidence is carried, not re-derived: the subject is
+    still elsewhere unless this turn names something here.  Both conditions are
+    read from the corpus's own vocabulary, so an empty vocabulary returns None
+    and every caller keeps its previous behaviour.  This never sends a turn
+    *to* the university's documents — only the opposite — so a wrong inherit
+    costs a general answer, never a fabricated institutional one.
+    """
+    if context_mode not in {"followup", "correction"}:
+        return None
+    previous = next(
+        (turn for turn in reversed(previous_user_turns or []) if turn), None
+    )
+    if not previous:
+        return None
+    vocabulary = name_vocabulary.installed()
+    if not vocabulary.foreign_institutions_in(previous):
+        return None
+    if vocabulary.names_host_institution(question):
+        return None
+    if vocabulary.longest_name_in(question):
+        return None
+    return "outside_university"
 
 
 def planner_trace_metadata(
@@ -430,6 +684,117 @@ def planner_execution_policy(
     return {"call": False, "apply": False, "allow_direct": False}
 
 
+def semantic_planning_summary(semantic: dict[str, Any]) -> dict[str, Any]:
+    """The planner's own reading of a turn, in `planning_summary` shape.
+
+    This is what the next turn needs in order to resolve an elliptical
+    follow-up.  Re-deriving it deterministically throws away exactly the
+    understanding the semantic layer was added to provide: for
+    «بدي اسجل بالتمريض» the deterministic parser yields no entity at all, so
+    the next turn («بكالوريوس») saw an empty anchor list and could not bind.
+    """
+    if not isinstance(semantic, dict) or semantic.get("status") != "applied":
+        return {}
+    entities = semantic.get("entities") or {}
+    claims = [
+        {
+            "canonical_field": item.get("canonical_field"),
+            "entity": item.get("entity"),
+        }
+        for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+    ]
+    candidates = [
+        str(item["entity"]).strip()
+        for item in claims
+        if str(item.get("entity") or "").strip()
+    ]
+    if not candidates:
+        candidates = [
+            str(entities[key]).strip()
+            for key in ("program", "faculty", "department", "person_role")
+            if str(entities.get(key) or "").strip()
+        ]
+    summary = {
+        "context_mode": semantic.get("context_mode"),
+        "domains": list(semantic.get("domains") or []),
+        "requested_fields": list(semantic.get("requested_fields") or []),
+        "entity_candidates": list(dict.fromkeys(candidates)),
+        "claims": claims,
+        "source": "semantic",
+    }
+    return summary
+
+
+def merge_planning_summary(
+    deterministic: dict[str, Any] | None,
+    semantic: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Union of both readings, with the semantic one preferred per key.
+
+    The deterministic reading is never discarded — it is the fallback for any
+    key the planner left empty — but it never overwrites a semantic value.
+    """
+    base = dict(deterministic or {})
+    overlay = dict(semantic or {})
+    if not overlay:
+        return base
+    for key in ("context_mode", "domains", "requested_fields",
+                "entity_candidates", "claims"):
+        value = overlay.get(key)
+        if value:
+            base[key] = value
+    base["source"] = "semantic" if overlay.get("source") else base.get("source")
+    return base
+
+
+_TURN_PLAN_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_TURN_PLAN_CACHE_MAX = 512
+
+
+def turn_plan_key(previous_user_turn: str, question: str) -> str:
+    """Cache key for one turn, scoped to the turn it follows.
+
+    A guest mints a fresh subject per request (`app.rbac.Principal`), so there
+    is no server-side session to hang this on.  Keying on the normalized
+    (previous turn, current turn) pair means a hit requires the same
+    conversation position, which keeps one visitor's resolution out of
+    another's turn while still surviving the guest's next request.
+    """
+    payload = "␟".join((
+        normalize_arabic(str(previous_user_turn or "")),
+        normalize_arabic(str(question or "")),
+    ))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def remember_turn_plan(
+    key: str, summary: dict[str, Any], *, now: float, ttl_seconds: float
+) -> None:
+    if not key or not summary:
+        return
+    if len(_TURN_PLAN_CACHE) >= _TURN_PLAN_CACHE_MAX:
+        for stale_key, (stored_at, _) in list(_TURN_PLAN_CACHE.items()):
+            if now - stored_at > ttl_seconds:
+                _TURN_PLAN_CACHE.pop(stale_key, None)
+        while len(_TURN_PLAN_CACHE) >= _TURN_PLAN_CACHE_MAX:
+            _TURN_PLAN_CACHE.pop(next(iter(_TURN_PLAN_CACHE)), None)
+    _TURN_PLAN_CACHE[key] = (now, dict(summary))
+
+
+def recall_turn_plan(
+    key: str, *, now: float, ttl_seconds: float
+) -> dict[str, Any]:
+    entry = _TURN_PLAN_CACHE.get(key)
+    if not entry:
+        return {}
+    stored_at, summary = entry
+    if now - stored_at > ttl_seconds:
+        _TURN_PLAN_CACHE.pop(key, None)
+        return {}
+    return dict(summary)
+
+
 def _extract_json(text: str) -> dict[str, Any]:
     value = (text or "").strip()
     value = re.sub(r"^```(?:json)?\s*|\s*```$", "", value, flags=re.IGNORECASE)
@@ -472,10 +837,13 @@ def run_semantic_planner(
 
 إذا كان السؤال عن الجامعة أو قد يكون متعلقاً بها، اختر answer_mode=rag ولا
 تكتب direct_answer مطلقاً. إذا كان السؤال بثقة عالية خارج نطاق الجامعة وكان
-معرفة عامة مستقرة منخفضة المخاطر أو محادثة عادية، يجوز أن تختار answer_mode=direct
-وتكتب جواباً عربياً موجزاً كاملاً في نفس JSON. لا تجب مباشرة عن معلومات حية
-أو حديثة، طب/قانون/مال، سياسة وأخبار، أمن، بيانات شخصية، أو أي سؤال يحتاج الويب؛
-اختر rag أو clarify واترك direct_answer فارغاً.
+معرفة عامة مستقرة منخفضة المخاطر أو محادثة عادية، فاختر answer_mode=direct
+واكتب جواباً عربياً موجزاً كاملاً في نفس JSON: الفهرس لا يحوي إلا وثائق هذه
+الجامعة، فـrag مع scope=outside_university يردّ «لا توجد معلومات» عن سؤالٍ
+عامٍّ تعرف جوابه. ودورٌ تالٍ يصحّح السؤال السابق أو يضيّقه («قصدي…») يرث نطاقه
+ونوع طلبه ما لم يذكر المستخدم كياناً من هذه الجامعة. لا تجب مباشرة عن معلومات
+حية أو حديثة، طب/قانون/مال، سياسة وأخبار، أمن، بيانات شخصية، أو أي سؤال يحتاج
+الويب؛ اختر rag أو clarify واترك direct_answer فارغاً.
 
 حلل كل طلب في السؤال المركب إلى claim مستقل. حافظ على نية الطلب السابق عند
 التصحيح وغيّر الكيان أو القيد فقط. عبارة مثل «هذه الكلية» بعد ذكر كلية الهندسة
@@ -627,6 +995,16 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             # describe a disagreement in trace metadata, but may not open or
             # close conversation history based on a stochastic classification.
             context_mode = deterministic_context_mode
+        inherited_scope = inherited_outside_scope(
+            question=question,
+            previous_user_turns=recent_user_turns,
+            context_mode=context_mode,
+        )
+        if inherited_scope and scope != inherited_scope:
+            scope = inherited_scope
+            confidence_by_dimension["scope"] = max(
+                confidence_by_dimension["scope"], overall_confidence
+            )
         operation = str(parsed.get("operation") or "lookup").strip()
         if operation not in _ALLOWED_OPERATIONS:
             operation = "lookup"
@@ -864,6 +1242,26 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                     else "program"
                 )
                 entities[entity_key] = inferred_entity
+        # ── The same question about a new subject ────────────────────────────
+        # Read before any anchor is inherited: a turn that names its own
+        # subject must never be re-pointed at the previous one.
+        topic_switch = False
+        switch_entity = ""
+        switch_summary: dict[str, Any] = {}
+        if not any(
+            entities.get(key) for key in ("faculty", "program", "department")
+        ):
+            switched = switched_topic_entity(question, recent_dialogue)
+            if switched:
+                switch_entity, switch_summary = switched
+                switch_key = (
+                    "faculty"
+                    if "كليه" in normalize_arabic(switch_entity)
+                    else "program"
+                )
+                entities[switch_key] = switch_entity
+                topic_switch = True
+
         recent_anchor = None
         recent_anchor_field = None
         recent_anchor_domains: set[str] = set()
@@ -878,8 +1276,14 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 for value in (summary.get("entity_candidates") or [])
                 if str(value).strip()
             ))
-            if len(anchors) != 1:
+            if not anchors:
                 continue
+            if len(anchors) > 1:
+                # Newest resolved turn wins, and an ambiguous one ends the
+                # scan.  Skipping past it to reach an older, unambiguous turn
+                # is how a follow-up came back answered about a topic the user
+                # had already left two turns ago.
+                break
             recent_anchor = anchors[0]
             matching_claim = next((
                 item for item in (summary.get("claims") or [])
@@ -892,17 +1296,64 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             }
             break
 
+        if topic_switch:
+            # The subject came out of this turn's own words, so the planner's
+            # «I could not read this turn» is refuted by evidence rather than
+            # by another opinion.  Everything else the repeated template
+            # already established — which fields were asked for, and that the
+            # question is academic — is filled in only where this turn's
+            # reading left a hole.
+            confidence_by_dimension["entity"] = max(
+                confidence_by_dimension["entity"], 0.95
+            )
+            confidence_by_dimension["context"] = max(
+                confidence_by_dimension["context"], 0.9
+            )
+            overall_confidence = max(overall_confidence, 0.9)
+            if decision == "clarify":
+                decision = "planned"
+            switch_domains = {
+                str(value) for value in (switch_summary.get("domains") or [])
+            }
+            if switch_domains & _ACADEMIC_ANCHOR_DOMAINS:
+                scope = "university"
+                answer_mode = "rag"
+                direct_safety = "not_eligible"
+                if not domains:
+                    domains = _allowed_strings(
+                        sorted(switch_domains), _ALLOWED_DOMAINS
+                    )
+            if not requested_fields:
+                requested_fields = _allowed_strings(
+                    switch_summary.get("requested_fields"), _ALLOWED_FIELDS
+                )
+            if not claims:
+                for item in switch_summary.get("claims") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    field_name = str(item.get("canonical_field") or "")
+                    if field_name not in _ALLOWED_FIELDS:
+                        continue
+                    if requested_fields and field_name not in requested_fields:
+                        continue
+                    claims.append({
+                        "canonical_field": field_name,
+                        "entity": switch_entity,
+                        "surface_text": _bounded_text(question, 500),
+                        "refined_query": _bounded_text(
+                            f"{question} — {switch_entity}", 600
+                        ),
+                        "answer_type": "text",
+                        "confidence": 0.9,
+                    })
+
         explicit_correction = query_rewrite.is_correction(question)
         if recent_anchor and explicit_correction:
             # «لا، أريد كلية العلوم» تصحيح بنيوي مؤكد حتى لو وصفه النموذج
             # بأنه followup. الكيان الجديد نفسه يبقى من نص المستخدم أدناه.
             context_mode = "correction"
 
-        generic_replacement_tokens = {
-            "كليه", "قسم", "برنامج", "برامج", "تخصص", "تخصصات",
-            "مسار", "مسارات", "رييسي", "رييسيه", "فقط",
-            "المتاح", "المتاحه", "الموجود", "الموجوده",
-        }
+        generic_replacement_tokens = _GENERIC_ENTITY_TOKENS
         explicit_replacement_entity = False
         if explicit_correction:
             for key in ("faculty", "program", "department"):
@@ -917,6 +1368,9 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
 
         reference_dependency = bool(
             recent_anchor
+            # A turn that named its own new subject is not a reference to the
+            # old one, whatever grammatical hook it also carries.
+            and not topic_switch
             and deterministic_context_mode in {
                 "followup", "correction", "assistant_reference",
             }
@@ -935,12 +1389,7 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             if context_mode not in {"correction", "assistant_reference"}:
                 context_mode = "followup"
             academic_anchor = bool(
-                recent_anchor_domains
-                & {
-                    "fees", "admissions", "programs", "scholarships",
-                    "procedures", "documents", "deadlines", "faculties",
-                    "account_access", "privacy",
-                }
+                recent_anchor_domains & _ACADEMIC_ANCHOR_DOMAINS
             )
             if academic_anchor:
                 scope = "university"
@@ -1040,8 +1489,24 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
         needs_clarification = bool(
             parsed.get("needs_clarification") or decision == "clarify"
         )
-        if reference_dependency:
+        if reference_dependency or topic_switch:
             needs_clarification = False
+        unresolved_clauses = [
+            _bounded_text(value, 500)
+            for value in (parsed.get("unresolved_clauses") or [])
+            if _bounded_text(value, 500)
+        ]
+        if topic_switch:
+            # Live, this list held the whole question verbatim while the
+            # subject was sitting in plain sight inside it.  One open clause is
+            # enough for the evidence contract to report insufficient, so the
+            # turn became a clarification request about a sentence this layer
+            # had just read.  A genuinely partial fragment still survives.
+            question_norm = normalize_arabic(question)
+            unresolved_clauses = [
+                value for value in unresolved_clauses
+                if normalize_arabic(value) != question_norm
+            ]
         # The deterministic rewriter owns the online retrieval query.  Keeping
         # this value stable prevents planner temperature/model variance from
         # changing top-k, while semantic claims and source hints remain soft.
@@ -1082,12 +1547,17 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             "preferred_record_types": preferred_record_types,
             "metadata_filters": metadata_filters,
             "needs_clarification": needs_clarification,
+            "topic_switch": (
+                {
+                    "entity": switch_entity,
+                    "replaced": next(iter(
+                        switch_summary.get("entity_candidates") or []
+                    ), None),
+                }
+                if topic_switch else None
+            ),
             "claims": claims,
-            "unresolved_clauses": [
-                _bounded_text(value, 500)
-                for value in (parsed.get("unresolved_clauses") or [])
-                if _bounded_text(value, 500)
-            ],
+            "unresolved_clauses": unresolved_clauses,
             "concept_resolutions": concept_resolutions,
             "clarification_question": (
                 _bounded_text(parsed.get("clarification_question"), 500)
@@ -1134,8 +1604,10 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
 
 __all__ = [
     "direct_answer_decision",
+    "inherited_outside_scope",
     "planner_comparison",
     "planner_execution_policy",
     "planner_trace_metadata",
+    "question_claims_this_university",
     "run_semantic_planner",
 ]

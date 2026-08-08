@@ -58,9 +58,10 @@ from app.prompts import (
     PromptRoute,
     build_system_prompt,
 )
+from app import name_vocabulary
 from app import sessions as sessions_mod
 from app.sessions import SessionStore, make_session_store
-from app.text_norm import normalize_arabic
+from app.text_norm import normalize_arabic, repair_structural_typos
 from app.uploaded_files import UploadedFilesStore
 from app.context_builder import build_private_context
 from app.rbac import Principal, Role, prompt_for
@@ -68,13 +69,40 @@ from app.rag_agent import plan_rag_actions
 from app.semantic_rag import (
     direct_answer_decision,
     ground_semantic_entities,
+    merge_planning_summary,
     planner_comparison,
     planner_execution_policy,
     planner_trace_metadata,
+    question_claims_this_university,
+    recall_turn_plan,
+    remember_turn_plan,
     run_semantic_planner,
+    semantic_entity_is_grounded,
+    semantic_planning_summary,
+    turn_plan_key,
 )
 
 log = get_logger("chatbot")
+
+
+def has_searchable_anchor(plan, frame) -> bool:
+    """Is there something concrete to retrieve on, clarification aside?
+
+    A pending clarification used to zero out retrieval, so one low planner
+    self-score produced an empty evidence map for a turn whose entity was
+    already known.  Retrieval is cheap and non-destructive; when an anchor
+    exists we read the evidence and let the evidence contract decide afterwards
+    whether to answer or to ask.
+    """
+    if getattr(plan, "claims", None):
+        return True
+    entities = getattr(plan, "entities", None)
+    if isinstance(entities, dict) and any(
+        str(entities.get(key) or "").strip()
+        for key in ("faculty", "program", "department", "person_role")
+    ):
+        return True
+    return bool(str(getattr(frame, "reference", "") or "").strip())
 
 
 def _conflicts_relevant_to_plan(plan, conflicts: list[dict]) -> list[dict]:
@@ -353,10 +381,11 @@ class IUGChatbot:
         self, sid: str, user: str, assistant: str, embedding=None,
         *, status: str = sessions_mod.TurnStatus.VERIFIED,
         verification: dict | None = None,
+        planning: dict | None = None,
     ):
         self._sessions.push(
             sid, user, assistant, embedding, status=status,
-            verification=verification,
+            verification=verification, planning=planning,
         )
 
     def clear_history(self, sid: str):
@@ -1109,8 +1138,6 @@ class IUGChatbot:
             overall_confidence = float(semantic.get("confidence") or 0)
         except (TypeError, ValueError):
             overall_confidence = 0.0
-        if overall_confidence < min_confidence:
-            return False
         dimension_confidence = dict(
             semantic.get("confidence_by_dimension") or {}
         )
@@ -1124,55 +1151,94 @@ class IUGChatbot:
                 value = 0.0
             return value >= min_confidence
 
+        # Grounding runs before any confidence gate on purpose: it keeps only
+        # the entities the planner named that actually appear in the user's own
+        # words, so whatever survives is verified by this code rather than
+        # asserted by the model.  That is the calibrated signal here; a
+        # self-reported score is not.
+        grounding_texts = [
+            plan.original_question,
+            *(
+                [plan.standalone_query]
+                if plan.context_mode in {
+                    CONTEXT_FOLLOWUP,
+                    CONTEXT_CORRECTION,
+                    CONTEXT_ASSISTANT_REFERENCE,
+                }
+                else []
+            ),
+        ]
         semantic_entities = ground_semantic_entities(
             semantic.get("entities") or {},
-            reference_texts=[
-                plan.original_question,
-                *(
-                    [plan.standalone_query]
-                    if plan.context_mode in {
-                        CONTEXT_FOLLOWUP,
-                        CONTEXT_CORRECTION,
-                        CONTEXT_ASSISTANT_REFERENCE,
-                    }
-                    else []
-                ),
-            ],
+            reference_texts=grounding_texts,
         )
         semantic_reference = next((
             semantic_entities.get(key)
             for key in ("faculty", "program", "department", "person_role")
             if semantic_entities.get(key)
         ), None)
-        if not confident_dimension("entity"):
+
+        def _claim_entity_grounded(value) -> bool:
+            """Per-claim entities bypass ground_semantic_entities, so check them
+            here with the same rule: present in the user's wording, not merely
+            asserted with a high self-score."""
+            return semantic_entity_is_grounded(value, grounding_texts)
+
+        # An entire validated reading used to be discarded because the model
+        # graded itself below the threshold.  Measured live, «بدي اسجل
+        # بالتمريض شو بيلزم معدل وسعر وغيرو» self-scored 0.75-0.8 in 4 of 6
+        # identical runs; each time the whole plan was dropped, which also
+        # starved the follow-up «بكالوريوس» of any anchor to inherit.  A
+        # reading is discarded now only when nothing in it survives grounding.
+        # A planner that truly cannot read the turn still says so through
+        # needs_clarification, which stays authoritative below.
+        if overall_confidence < min_confidence and not semantic_entities:
+            return False
+
+        # Grounding already proved these entities came from the user's text,
+        # so the model's own entity score cannot add to that — and must not
+        # erase it.
+        entity_trusted = bool(semantic_entities) or confident_dimension(
+            "entity"
+        )
+
+        # A per-dimension score is the planner grading itself, and nothing
+        # calibrates it.  Measured on one identical repeated turn, "request"
+        # alternated 0.70/0.85 around this 0.82 threshold while scope, context
+        # and entity all held ≥0.92 — so a coin flip decided whether the whole
+        # semantic reading survived.  When the planner is confident about the
+        # structure of the turn (what is being asked about, in what context,
+        # within which scope) and it does not itself ask for clarification, its
+        # reading of *what* was requested is trusted even if that one
+        # self-score dips.  A genuinely unsure planner still says so through
+        # needs_clarification, which remains authoritative.
+        request_trusted = confident_dimension("request") or (
+            entity_trusted
+            and confident_dimension("context")
+            and confident_dimension("scope")
+            and not semantic.get("needs_clarification")
+        )
+
+        if not entity_trusted:
             semantic_reference = None
         deterministic_context_mode = plan.context_mode
         semantic_mode = deterministic_context_mode
 
-        if semantic_reference and confident_dimension("entity"):
+        if semantic_reference:
             frame.reference = str(semantic_reference)
             frame.active_topic = str(semantic_reference)
         if not isinstance(plan.entities, dict):
             plan.entities = {}
-        if confident_dimension("entity"):
+        if entity_trusted:
             plan.entities.update(semantic_entities)
-        if (
-            confident_dimension("entity")
-            and semantic_entities.get("degree_level")
-        ):
-            frame.degree_level = str(semantic_entities["degree_level"])
-        if confident_dimension("entity") and semantic_entities.get("branch"):
-            frame.branch = str(semantic_entities["branch"])
-        if (
-            confident_dimension("entity")
-            and semantic_entities.get("rate") is not None
-        ):
-            frame.rate = float(semantic_entities["rate"])
-        if (
-            confident_dimension("entity")
-            and semantic_entities.get("transfer_scope")
-        ):
-            frame.transfer_scope = str(semantic_entities["transfer_scope"])
+            if semantic_entities.get("degree_level"):
+                frame.degree_level = str(semantic_entities["degree_level"])
+            if semantic_entities.get("branch"):
+                frame.branch = str(semantic_entities["branch"])
+            if semantic_entities.get("rate") is not None:
+                frame.rate = float(semantic_entities["rate"])
+            if semantic_entities.get("transfer_scope"):
+                frame.transfer_scope = str(semantic_entities["transfer_scope"])
 
         # Query rewrite and context framing are a single deterministic owner.
         # The semantic planner contributes only bounded claims and soft source
@@ -1182,13 +1248,22 @@ class IUGChatbot:
             plan.preferred_collections = list(
                 semantic.get("preferred_collections") or []
             )
+            # Both lists are soft ordering hints scored by membership, so the
+            # union is strictly the stronger signal.  Replacing here dropped the
+            # code-owned roster preference — a schema fact, not a guess — every
+            # time the planner named record types of its own.
             plan.preferred_record_types = list(
-                semantic.get("preferred_record_types") or []
+                dict.fromkeys(
+                    [
+                        *(plan.preferred_record_types or []),
+                        *(semantic.get("preferred_record_types") or []),
+                    ]
+                )
             )
             plan.semantic_metadata_filters = dict(
                 semantic.get("metadata_filters") or {}
             )
-        if confident_dimension("request"):
+        if request_trusted:
             plan.program_granularity = str(
                 semantic.get("program_granularity") or "unspecified"
             )
@@ -1197,7 +1272,7 @@ class IUGChatbot:
             semantic.get("comparison_entities") or []
         )
         comparison_mode = bool(
-            confident_dimension("request")
+            request_trusted
             and semantic.get("operation") == "compare"
             and len(comparison_entities) >= 2
         )
@@ -1245,10 +1320,9 @@ class IUGChatbot:
             )
             if claim_key in existing_by_key:
                 existing = existing_by_key[claim_key]
-                if (
-                    item_entity
-                    and confident_dimension("entity")
-                    and float(item.get("confidence") or 0) >= min_confidence
+                if item_entity and (
+                    _claim_entity_grounded(item_entity)
+                    or float(item.get("confidence") or 0) >= min_confidence
                 ):
                     existing.entity = str(item_entity)
                 # Existing deterministic claim queries are immutable.  A
@@ -1301,14 +1375,88 @@ class IUGChatbot:
             plan.claims.append(claim)
             existing_by_key[claim_key] = claim
             resolved_surfaces.add(normalized_surface)
-        if resolved_surfaces:
+        # ── Whose unresolved list wins ───────────────────────────────────────
+        # The old rule dropped a deterministic clause only when a planner
+        # surface_text normalized to the exact same string.  The planner writes
+        # a canonical phrase («سعر التسجيل للتمريض») while the deterministic
+        # clause is the whole raw sentence, so the two practically never match:
+        # a fully resolved turn kept a stale clause, which made
+        # evidence_contract report sufficient=False, forced
+        # NEEDS_CLARIFICATION, and injected «اطلب توضيحاً» into the answer
+        # prompt.  The bot then asked about what it had already understood
+        # while holding selected evidence for it.
+        #
+        # The planner states what it could not parse in its own
+        # unresolved_clauses.  When it is applied and trusted, that list is the
+        # answer; a deterministic leftover survives only where the planner
+        # agrees the clause is still open.
+        if request_trusted:
+            semantic_unresolved = [
+                str(value).strip()
+                for value in (semantic.get("unresolved_clauses") or [])
+                if str(value).strip()
+            ]
+            # A clause spanning the whole turn contradicts a reading that
+            # resolved that same turn.  Two ways it appeared live: the planner
+            # returned unresolved_clauses=["بكالوريوس"] for turn 2 while the
+            # same result bound degree_level=bachelor at 0.98, and the raw
+            # deterministic sentence survived _still_open below merely because
+            # it *contains* a genuinely open fragment like «وغيرو».  Either way
+            # the whole question then reached the answer prompt labelled
+            # "not yet understood", and one open clause is enough for
+            # evidence_contract to report insufficient — so the bot asked again
+            # about what it had just understood.  Narrow on purpose: the
+            # fragment itself stays open, and a planner that raised
+            # needs_clarification never reaches this branch.
+            question_norm = normalize_arabic(plan.original_question or "")
+            turn_resolved = bool(
+                question_norm and (semantic_entities or plan.claims)
+            )
+
+            def _spans_whole_turn(clause_norm: str) -> bool:
+                return turn_resolved and clause_norm == question_norm
+
+            semantic_unresolved = [
+                value for value in semantic_unresolved
+                if not _spans_whole_turn(normalize_arabic(value))
+            ]
+            semantic_unresolved_norm = [
+                normalize_arabic(value) for value in semantic_unresolved
+            ]
+
+            def _still_open(clause: str) -> bool:
+                clause_norm = normalize_arabic(clause)
+                if not clause_norm or _spans_whole_turn(clause_norm):
+                    return False
+                return any(
+                    clause_norm in value or value in clause_norm
+                    for value in semantic_unresolved_norm
+                )
+
+            kept = [
+                value for value in plan.unresolved_clauses
+                if _still_open(value)
+            ]
+            kept_norm = {normalize_arabic(value) for value in kept}
+            for value, value_norm in zip(
+                semantic_unresolved, semantic_unresolved_norm
+            ):
+                if value_norm and value_norm not in kept_norm:
+                    kept.append(value)
+                    kept_norm.add(value_norm)
+            plan.unresolved_clauses = kept
+        elif resolved_surfaces:
             plan.unresolved_clauses = [
                 value for value in plan.unresolved_clauses
                 if normalize_arabic(value) not in resolved_surfaces
             ]
+        # Only ever relaxed here: semantic planning may clear a deterministic
+        # clarification request, never raise a new one.
+        if plan.requires_clarification:
             plan.requires_clarification = bool(
                 plan.unresolved_clauses and not plan.claims
             )
+        if resolved_surfaces:
             for item in semantic.get("concept_resolutions", []):
                 surface = str(item.get("surface_text") or "").strip()
                 if normalize_arabic(surface) not in resolved_surfaces:
@@ -1359,7 +1507,7 @@ class IUGChatbot:
         )
         semantic_fields = (
             list(semantic.get("requested_fields") or [])
-            if confident_dimension("request") else []
+            if request_trusted else []
         )
         if semantic_fields:
             existing_fields = list(frame.requested_fields)
@@ -1395,7 +1543,7 @@ class IUGChatbot:
         )
         operation = (
             semantic.get("operation")
-            if confident_dimension("request") else None
+            if request_trusted else None
         )
         if operation == "list":
             plan.is_list_question = True
@@ -1405,7 +1553,7 @@ class IUGChatbot:
         if (
             not semantic.get("needs_clarification")
             and confident_dimension("context")
-            and confident_dimension("request")
+            and request_trusted
             and semantic_mode != CONTEXT_AMBIGUOUS
             and (semantic_fields or plan.claims)
         ):
@@ -2195,6 +2343,13 @@ class IUGChatbot:
         LLM, while history still records what the user actually typed.
         """
         trace_id = trace_id or uuid4().hex
+        # زلّةُ مفتاحٍ في كلمةٍ بنيويّة تُفسد الدور كلَّه لا جزءاً منه: تعطّل
+        # مميِّزَ المؤسسات، وتعطّل البحث اللفظيّ، ثم تصل النموذجَ كلمةً غير
+        # عربيةٍ فيخترع لها معنى.  إصلاحُها عند الباب — بالقاعدة المُثبَتة على
+        # المدوّنة وحدها — يجعل كلَّ طبقةٍ بعدها تقرأ الكلمة نفسها.
+        question = repair_structural_typos(question)
+        if retrieval_question:
+            retrieval_question = repair_structural_typos(retrieval_question)
         trace_token = retrieval.begin_trace()
         turn_started = time.perf_counter()
         retrieval_started = time.perf_counter()
@@ -2357,6 +2512,7 @@ class IUGChatbot:
                 "evidence_ids": trace_summary["selected_evidence_ids"],
                 "evidence_sufficient": trace_summary["evidence_sufficient"],
             },
+            planning=(prepared or {}).get("planning_summary") or None,
         )
 
         retrieval_metadata = dict(prepared.get("retrieval_metadata", {}))
@@ -2416,6 +2572,18 @@ class IUGChatbot:
             "last_error": mongo_diagnostics.get("last_error"),
         })
         history = client_history if client_history is not None else self.get_history(session_id)
+        # الدورُ المصحِّح يضيّق موضوعه ولا يعيد تسميته: «جامعة الزهر» بعد
+        # «جامعة الأزهر» ألفٌ ساقطة لا جهةٌ أخرى، وقراءتها اسماً جديداً تُسقط
+        # الموضوع كلَّه فيصير الجواب «لا توجد معلومات» عن سؤالٍ سبق أن أُجيب.
+        # الجلسةُ الحاليةُ وحدها تُورِّث، فالتاريخ يبقى عبر الأيام.
+        question = name_vocabulary.installed().restate_institution(
+            question,
+            [
+                str(turn.get("user") or "")
+                for turn in history[-4:]
+                if sessions_mod.is_fresh(turn)
+            ],
+        )
         frame, plan = build_query_plan(
             question,
             history,
@@ -2462,9 +2630,24 @@ class IUGChatbot:
             "unresolved_clauses": list(plan.unresolved_clauses),
         }
         semantic_plan_applied = False
+        # Filled by the planner call below and returned to the caller so the
+        # session turn can persist it (authenticated sessions survive restarts
+        # and other workers this way; the in-process cache covers guests).
+        semantic_turn_summary: dict = {}
 
+        # What the previous turns were understood to mean.  The deterministic
+        # re-derivation below is a floor, not the answer: it cannot see what the
+        # semantic planner resolved on that turn, so on its own it hands the
+        # planner an empty `entity_candidates` for a turn whose entity was in
+        # fact identified — which is what broke «بكالوريوس» after
+        # «بدي اسجل بالتمريض».  The planner's own resolution is layered on top,
+        # from the stored session turn (authenticated) or the turn-plan cache
+        # (guests, who have no server-side session at all).
+        turn_plan_ttl = config.MEMORY_FRESH_MINUTES * 60
+        now_ts = time.time()
         recent_dialogue: list[dict] = []
         planning_history: list[dict] = []
+        previous_user_text = ""
         for turn in history[-4:]:
             if not sessions_mod.is_fresh(turn):
                 continue
@@ -2491,15 +2674,27 @@ class IUGChatbot:
                             }
                             for claim in prior_plan.claims
                         ],
+                        "source": "deterministic",
                     }
                 except Exception:
                     planning_summary = {}
+                stored_summary = turn.get("planning")
+                if not isinstance(stored_summary, dict) or not stored_summary:
+                    stored_summary = recall_turn_plan(
+                        turn_plan_key(previous_user_text, user_text),
+                        now=now_ts,
+                        ttl_seconds=turn_plan_ttl,
+                    )
+                planning_summary = merge_planning_summary(
+                    planning_summary, stored_summary
+                )
                 recent_dialogue.append({
                     "role": "user",
                     "text": user_text[:800],
                     "knowledge_trust": "context_only",
                     "planning_summary": planning_summary,
                 })
+                previous_user_text = user_text
             assistant_text = str(turn.get("assistant") or "").strip()
             if assistant_text:
                 recent_dialogue.append({
@@ -2515,6 +2710,7 @@ class IUGChatbot:
             apply_result: bool,
         ):
             nonlocal semantic_planner, semantic_plan_applied
+            nonlocal semantic_turn_summary
             if semantic_planner.get("called") or not config.SEMANTIC_RAG_ENABLED:
                 if not config.SEMANTIC_RAG_ENABLED:
                     semantic_planner["status"] = "disabled"
@@ -2578,6 +2774,22 @@ class IUGChatbot:
                     min_confidence=config.SEMANTIC_PLANNER_MIN_CONFIDENCE,
                 )
             semantic_planner["applied_to_retrieval"] = semantic_plan_applied
+            # Keep this turn's semantic reading so the *next* turn inherits it
+            # instead of re-deriving a weaker one.  Written on every applied
+            # plan, including guest turns that will never reach a session
+            # document.
+            summary = semantic_planning_summary(semantic_planner)
+            if summary:
+                semantic_turn_summary = summary
+                remember_turn_plan(
+                    turn_plan_key(
+                        recent_user_turns[-1] if recent_user_turns else "",
+                        question,
+                    ),
+                    summary,
+                    now=now_ts,
+                    ttl_seconds=turn_plan_ttl,
+                )
 
         planner_policy = planner_execution_policy(
             planner_mode,
@@ -2665,6 +2877,7 @@ class IUGChatbot:
                 "excluded": [],
                 "retrieval_metadata": direct_metadata,
                 "generation_max_tokens": None,
+                "planning_summary": dict(semantic_turn_summary),
             }
         previous_turn = history[-1] if history else {}
         repeated_after_low_confidence = bool(
@@ -2851,11 +3064,23 @@ class IUGChatbot:
             if rerank_requested
             else target_k
         )
+        # Needing a clarification is not the same as having nothing to look up.
+        # This condition used to return zero documents whenever
+        # requires_clarification was set, so a single low self-score on the
+        # planner's "request" dimension produced an empty evidence map and a
+        # generic reply for a turn whose entity was already known.  Retrieval
+        # is cheap and non-destructive: when an entity or a claim exists, read
+        # the evidence first and let the evidence contract decide afterwards
+        # whether to answer or to ask.  Retrieval is skipped only when there is
+        # genuinely nothing to search with.
         skip_general_retrieval = (
             conversation_only
             or
             not agent_plan.use_hybrid_retrieval
-            or plan.requires_clarification
+            or (
+                plan.requires_clarification
+                and not has_searchable_anchor(plan, frame)
+            )
         )
         if safety_directive:
             relevant_chunks = []
@@ -3935,21 +4160,26 @@ class IUGChatbot:
         # «غير موجود في المصادر». عقد الأدلة وحده كان يفرض «أجب بالمسند
         # فقط» فيخنق قاعدة المعرفة العامة في _BASE_POLICY. الشروط متحفظة:
         # لا مرساة جامعية في السؤال، ولا أدلة كافية، ولا سياق خاص/أمني.
-        norm_general = normalize_arabic(search_question or question)
-        university_anchor = any(
-            marker in norm_general
-            for marker in (
-                "جامع", "كليه", "كليت", "iug", "قبول", "تسجيل", "رسوم",
-                "منح", "معدل", "تخصص", "برنامج", "طالب", "موظف", "مفتاح",
-                "توجيهي", "ثانوي", "فصل", "ساعه", "مساق", "امتحان",
-            )
+        # المرساة نفسها التي تحكم الجواب المباشر: كلمة «جامعة» وحدها تقول إن
+        # الموضوع تعليم عالٍ لا أن هذه الجامعة هي المقصودة، فسؤال «جامعة
+        # الأزهر» كان يُقرأ شأناً جامعياً فيُردّ عليه بـ«لا توجد معلومات».
+        university_anchor = question_claims_this_university(
+            search_question or question
+        )
+        planner_scope = semantic_planner.get("scope")
+        planner_says_outside = bool(
+            semantic_planner.get("status") == "applied"
+            and planner_scope == "outside_university"
         )
         # لا نشترط نقص عقد الأدلة هنا: عقد general يتشبع بأي مقطع يشارك
         # السؤال كلمةً (سؤال «الفيزياء الحيوية» أسنده مقطعُ «منحة تخصص
         # الفيزياء») فكانت التعليمة لا تُحقن أبداً. الأولوية للدليل الجامعي
         # إن أجاب فعلاً، والمعرفة العامة عند خلوّه من الجواب.
+        # المخطِّط الدلالي سلطةٌ مستقلة على النطاق: حين يقرر بثقةٍ أن السؤال
+        # خارج الجامعة فالفهرس لا يحوي جوابه بحكم بنائه، ولو صنّف المُخطِّط
+        # المجالَ شأناً جامعياً.  هذا مسار المعرفة العامة نفسه، لا مسار جديد.
         if (
-            plan.domains == ["general"]
+            (plan.domains == ["general"] or planner_says_outside)
             and not university_anchor
             and private_context is None
             and not safety_directive
@@ -3961,6 +4191,15 @@ class IUGChatbot:
                 "إلى ملفات الجامعة، ودون أن تقول إن المعلومة غير موجودة "
                 "في المصادر. إن كان الموضوع متغيراً بمرور الوقت فاذكر أن "
                 "التفاصيل الحديثة تحتاج تحققاً من مصادرها الرسمية."
+            )
+        if planner_says_outside:
+            dynamic_instructions.append(
+                "موضوع السؤال مؤسسة أو شأن خارج الجامعة الإسلامية بغزة، "
+                "والمقاطع المرفقة كلها وثائق هذه الجامعة وحدها. لا تحوّل "
+                "المؤسسة المسؤول عنها إلى كلية أو برنامج أو موقع داخل هذه "
+                "الجامعة، ولا تصف بها ما تقوله المقاطع عن هذه الجامعة. "
+                "استعمل من المقاطع ما ذكر تلك الجهة صراحةً فقط، وأكمل من "
+                "معرفتك العامة الموثوقة."
             )
 
         prompt_route = (
@@ -4244,6 +4483,7 @@ class IUGChatbot:
             "excluded": excluded,
             "retrieval_metadata": retrieval_metadata,
             "generation_max_tokens": generation_max_tokens,
+            "planning_summary": dict(semantic_turn_summary),
         }
 
     def chat_as_student(self, question: str, student_id: str) -> dict:
