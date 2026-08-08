@@ -89,6 +89,43 @@ def test_diagnostics_preserve_raw_model_vs_deterministic_authority():
     assert "اشرح شروط هندسة الحاسوب" not in diagnostic_text
 
 
+def test_semantic_input_context_is_counted_and_redacted():
+    def fake_planner(*, deterministic_plan, completion, **kwargs):
+        completion("system", "payload")
+        return {
+            "status": "applied",
+            "context_mode": deterministic_plan["context_mode"],
+            "requested_fields": [],
+            "domains": [],
+            "claims": [],
+        }
+
+    module = SimpleNamespace(run_semantic_planner=fake_planner)
+    install_semantic_planner_diagnostics(module)
+
+    result = module.run_semantic_planner(
+        question="وضح",
+        deterministic_plan={"context_mode": "independent", "claims": []},
+        recent_user_turns=["ما شروط التحويل الداخلي؟"],
+        recent_dialogue=[
+            {"role": "user", "text": "ما شروط التحويل الداخلي؟"},
+            {"role": "assistant", "text": "الحد الأقصى للتحويل مرتان..."},
+        ],
+        completion=lambda *args, **kwargs: '{"context_mode":"ambiguous"}',
+    )
+
+    input_context = result["semantic_input_context"]
+    assert input_context["recent_dialogue_count"] == 2
+    assert input_context["recent_user_turn_count"] == 1
+    assert input_context["dialogue_roles"] == ["user", "assistant"]
+    assert input_context["latest_user"]["chars"] > 0
+    assert input_context["latest_assistant"]["chars"] > 0
+
+    serialized = repr(input_context)
+    assert "ما شروط التحويل الداخلي" not in serialized
+    assert "الحد الأقصى للتحويل" not in serialized
+
+
 def test_install_is_idempotent():
     calls = {"planner": 0}
 
