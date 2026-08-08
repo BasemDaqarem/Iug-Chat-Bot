@@ -157,7 +157,7 @@ def guest_chat_rate_limit(request: Request) -> None:
 def login_rate_limit(request: Request) -> None:
     """Throttle login/registration by client IP to blunt brute-force attempts."""
     ip = request.client.host if request.client else "unknown"
-    allowed, retry = _login_limiter.check(f"chat-ip:{ip}")
+    allowed, retry = _login_limiter.check(f"login:{ip}")
     if not allowed:
         raise TooManyRequestsError(
             "محاولات دخول كثيرة — انتظر قليلاً ثم حاول مجدداً.", retry_after=retry
