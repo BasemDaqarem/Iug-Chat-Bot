@@ -23,16 +23,20 @@ from app.ratelimit import RateLimiter
 from app.semantic_contract import install_semantic_contract
 from app.semantic_diagnostics import install_semantic_planner_diagnostics
 from app.semantic_plan_bridge import install_semantic_plan_bridge
+from app.semantic_set_contract import install_semantic_set_contract
 from app.tokens import InvalidTokenError
 from app.rbac import Principal, Role
 
 # The semantic model owns language understanding; deterministic code validates
 # and canonicalizes that reading without replacing a valid subject with a stale
 # historical anchor.  The plan bridge projects only contract-validated subjects
-# into the live QueryPlan. Diagnostics wrap the planner afterwards so RAG_TRACE
-# continues to show raw model vs deterministic vs final effective readings.
+# into the live QueryPlan.  The set contract then removes superseded generic
+# claims, preserves referenced-set scope, and enumerates complete programme
+# sets from structured corpus metadata. Diagnostics wrap the planner afterwards
+# so RAG_TRACE continues to show raw model vs deterministic vs final readings.
 install_semantic_contract(chatbot_mod)
 install_semantic_plan_bridge(chatbot_mod)
+install_semantic_set_contract(chatbot_mod)
 install_semantic_planner_diagnostics(chatbot_mod)
 
 _chat_limiter = RateLimiter(config.RATE_LIMIT_CHAT_PER_MIN)
