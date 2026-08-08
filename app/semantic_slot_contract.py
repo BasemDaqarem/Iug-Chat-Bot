@@ -2,10 +2,9 @@
 
 The semantic model may correctly understand the current words while the legacy
 conversation frame still carries unrelated scalar state (rate, branch, topic)
-from older turns.  It can also encounter one surface name that is meaningful as
-both a faculty and a programme (for example a programme having the same words
-as its faculty).  Treating the whole turn as merely ``followup`` or
-``independent`` is too coarse for both cases.
+from older turns. It can also encounter one surface name that is meaningful as
+both a faculty and a programme. Treating the whole turn as merely ``followup``
+or ``independent`` is too coarse for both cases.
 
 This contract therefore works at slot level:
 
@@ -29,7 +28,6 @@ from app import name_vocabulary
 from app.text_norm import normalize_arabic, tokenize
 
 
-_TEXTUAL_ENTITY_KEYS = ("faculty", "program", "department", "person_role")
 _REFERENCE_WORDS = {
     normalize_arabic(value)
     for value in {
@@ -71,34 +69,27 @@ def _requested_fields(semantic: dict[str, Any]) -> set[str]:
 
 
 def _current_subject(question: str) -> str | None:
+    """Canonical subject from current words, deliberately without a role prefix.
+
+    ``تكنولوجيا المعلومات`` can be both the bare name of a faculty and the
+    exact name of one of its programmes. Returning the first corpus spelling
+    here (often ``كلية تكنولوجيا المعلومات``) would bake the faculty role into
+    the identity before the current sentence says ``تخصص``/``برنامج``.
+    """
     vocabulary = name_vocabulary.installed()
-    official = vocabulary.official_name_in(question)
-    if official:
-        return str(official).strip()
     canonical = vocabulary.longest_name_in(question)
-    if not canonical:
-        return None
-    spellings = vocabulary.spellings_of(canonical)
-    return (spellings[0] if spellings else str(canonical)).strip()
+    return str(canonical).strip() if canonical else None
 
 
 def _role_hint(question: str) -> tuple[str | None, str]:
-    """Return a soft academic role and why it was selected.
-
-    The wording of the *current request* is authoritative only when it gives a
-    useful grammatical cue.  Conflicting cues deliberately return ``None`` so
-    retrieval can stay broad instead of interrogating the user about a harmless
-    category-word mistake.
-    """
+    """Return a soft academic role and why it was selected."""
     text = _norm(question)
     has_faculty = bool(_FACULTY_WORD_RE.search(text))
     has_program = bool(_PROGRAM_WORD_RE.search(text))
     has_programs = bool(_PROGRAMS_WORD_RE.search(text))
 
-    # «تخصصات كلية X» / «برامج كلية X» names X as a container faculty.
     if has_faculty and has_programs:
         return "faculty", "current_plural_programs_in_faculty"
-    # «شو تخصص X» / «برنامج X» names X as the programme being discussed.
     if has_program and not has_faculty:
         return "program", "current_program_word"
     if has_faculty and not has_program:
@@ -144,13 +135,7 @@ def _history_dependencies(
         "followup", "correction", "assistant_reference"
     }
 
-    # Entity history is only needed when the current turn does not name its own
-    # academic subject and actually contains a reference expression.
     entity = not explicit_subject and reference
-
-    # A previous applicant rate may validly carry into «يعني بنقبل؟» or
-    # «طيب بهالتخصص بنقبل؟».  It must not leak into plain programme/faculty
-    # lookup turns merely because the conversation is marked follow-up.
     rate = (
         operation == "eligibility"
         and not _has_explicit_rate(question)
@@ -224,8 +209,6 @@ def _set_subject_role(
         filters[role] = subject
         semantic["metadata_filters"] = filters
     else:
-        # No strong current wording: preserve the semantic model's role rather
-        # than guessing from a corpus name that can legally have two roles.
         for key in ("faculty", "program"):
             if entities.get(key):
                 entities[key] = subject
@@ -258,8 +241,6 @@ def reconcile_semantic_slots(
 
     self_contained = not any(dependencies.values())
     if subject and self_contained:
-        # Conversational words such as «طيب» do not make a fully specified
-        # academic lookup depend on previous facts.
         semantic["context_mode"] = "independent"
         semantic["standalone_query"] = _safe_current_query(
             question,
@@ -268,9 +249,8 @@ def reconcile_semantic_slots(
             semantic=semantic,
         )
         for claim in semantic.get("claims") or []:
-            if not isinstance(claim, dict):
-                continue
-            claim["refined_query"] = semantic["standalone_query"]
+            if isinstance(claim, dict):
+                claim["refined_query"] = semantic["standalone_query"]
 
     semantic["semantic_slot_contract"] = {
         "version": "semantic-slot-contract-v1",
@@ -324,13 +304,9 @@ def _clear_stale_plan_slots(plan: Any, frame: Any, semantic: dict[str, Any]) -> 
         current_value = current_entities.get(slot)
         if current_value not in (None, ""):
             entities[slot] = current_value
-            continue
-        if not dependencies.get(dependency_key, False):
+        elif not dependencies.get(dependency_key, False):
             entities[slot] = None
 
-    # ``rate_type`` and old topical labels are deterministic frame state, not
-    # semantic facts.  Keep them only for an admission request that can use
-    # them; otherwise they make a new programme lookup look like admissions.
     if not (fields & _ADMISSION_FIELDS) and operation != "eligibility":
         entities["rate_type"] = None
     if fields == {"programs"}:
@@ -351,8 +327,6 @@ def _clear_stale_plan_slots(plan: Any, frame: Any, semantic: dict[str, Any]) -> 
             if hasattr(frame, "active_topic"):
                 frame.active_topic = subject
 
-    # Claim scope is another common place where a prior 79% survived even after
-    # the semantic entity itself had changed.
     for claim in getattr(plan, "claims", []) or []:
         scope = dict(getattr(claim, "scope", {}) or {})
         for slot, dependency_key in scalar_slots:
@@ -393,8 +367,6 @@ def _clear_stale_plan_slots(plan: Any, frame: Any, semantic: dict[str, Any]) -> 
         if frame is not None and hasattr(frame, "context_mode"):
             frame.context_mode = "independent"
 
-    # Answer-shape state must come from the current semantic operation, not from
-    # an older deterministic list turn.
     if hasattr(plan, "is_list_question"):
         plan.is_list_question = operation == "list"
     semantic_claims = [
