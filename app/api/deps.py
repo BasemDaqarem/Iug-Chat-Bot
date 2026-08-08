@@ -20,14 +20,16 @@ from app.api.errors import (
 )
 from app.chatbot import IUGChatbot
 from app.ratelimit import RateLimiter
+from app.semantic_contract import install_semantic_contract
 from app.semantic_diagnostics import install_semantic_planner_diagnostics
 from app.tokens import InvalidTokenError
 from app.rbac import Principal, Role
 
-# Diagnostic-only wrapper: capture what the semantic LLM said before
-# deterministic post-processing, then expose model/deterministic/effective
-# readings in the existing semantic-planner trace metadata.  It never changes
-# the returned plan or retrieval behavior.
+# The semantic model owns language understanding; deterministic code validates
+# and canonicalizes that reading without replacing a valid subject with a stale
+# historical anchor.  Diagnostics wrap the contract afterwards so RAG_TRACE
+# continues to show raw model vs deterministic vs final effective readings.
+install_semantic_contract(chatbot_mod)
 install_semantic_planner_diagnostics(chatbot_mod)
 
 _chat_limiter = RateLimiter(config.RATE_LIMIT_CHAT_PER_MIN)
