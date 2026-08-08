@@ -75,48 +75,123 @@ def get_current_principal(request: Request) -> Principal:
         raise UnauthorizedError(exc.message)
 
     # Production/dev applications backed by the real chatbot validate the
-    # account on every protected request. This makes password resets, role
+    # account on every protected request.  This makes password resets, role
     # changes, account suspension, and "end sessions" effective across all
     # workers instead of relying only on an in-process revocation map.
     # Injected test bots deliberately skip Mongo so API unit tests stay pure.
     if getattr(request.app.state, "verify_account_tokens", True):
         try:
-            account = auth.get_user(principal.sub)
+            account = auth.find_account(principal.subject)
         except Exception as exc:
             raise ServiceUnavailableError(
-                "تعذر التحقق من حالة الحساب حالياً — حاول لاحقاً."
+                "تعذّر التحقق من الجلسة حاليًا — حاول لاحقًا."
             ) from exc
-        if not account or not account.get("active", True):
-            raise UnauthorizedError("الحساب غير متاح أو تم تعطيله.")
-        if str(account.get("role", "")) != principal.role.value:
-            raise UnauthorizedError("صلاحيات الحساب تغيرت — سجّل الدخول مجدداً.")
-        current_epoch = int(account.get("token_epoch", 0) or 0)
-        if current_epoch != int(principal.token_epoch or 0):
-            raise UnauthorizedError("انتهت صلاحية الجلسة — سجّل الدخول مجدداً.")
+        if account is None or not account.get("active", True):
+            raise UnauthorizedError("الحساب غير موجود أو موقوف — سجّل الدخول من جديد.")
+        try:
+            account_role = Role(str(account.get("role") or Role.STUDENT.value))
+            account_version = int(account.get("token_version", 1))
+        except (TypeError, ValueError) as exc:
+            raise UnauthorizedError("بيانات الجلسة غير صالحة — سجّل الدخول من جديد.") from exc
+        if account_role != principal.role or account_version != principal.token_version:
+            raise UnauthorizedError("تم إنهاء هذه الجلسة — سجّل الدخول من جديد.")
+        request.state.auth_account = account
+
     return principal
 
 
-def require_roles(*roles: Role):
-    allowed = set(roles)
-
-    def dependency(request: Request) -> Principal:
-        principal = get_current_principal(request)
-        if principal.role not in allowed:
-            raise ForbiddenError("لا تملك صلاحية تنفيذ هذه العملية.")
-        return principal
-
-    return dependency
+def get_current_student(request: Request) -> str:
+    """Backward-compatible dependency for student-only routes."""
+    principal = get_current_principal(request)
+    if principal.role != Role.STUDENT:
+        raise ForbiddenError("هذه العملية متاحة للطلاب فقط.")
+    return principal.subject
 
 
-def enforce_chat_rate_limit(request: Request) -> None:
-    _chat_limiter.check(request.client.host if request.client else "unknown")
+def require_employee_or_admin(request: Request) -> Principal:
+    principal = get_current_principal(request)
+    if principal.role not in {Role.EMPLOYEE, Role.ADMIN}:
+        raise ForbiddenError("هذه العملية متاحة للموظفين والأدمن فقط.")
+    return principal
 
 
-def enforce_login_rate_limit(request: Request) -> None:
-    _login_limiter.check(request.client.host if request.client else "unknown")
+def require_admin_role(request: Request) -> Principal:
+    principal = get_current_principal(request)
+    if principal.role != Role.ADMIN:
+        raise ForbiddenError("هذه العملية تتطلب صلاحية الأدمن.")
+    account = getattr(request.state, "auth_account", None)
+    if account is not None and account.get("must_change_password", False):
+        raise ForbiddenError(
+            "يجب تغيير كلمة المرور المؤقتة قبل استخدام لوحة الإدارة.",
+            code="PASSWORD_CHANGE_REQUIRED",
+        )
+    return principal
 
 
-def verify_admin_key(value: str | None) -> None:
-    expected = config.ADMIN_API_KEY
-    if not expected or not value or not hmac.compare_digest(value, expected):
-        raise UnauthorizedError("مفتاح الإدارة غير صالح.")
+def rate_limited_student(request: Request) -> str:
+    """Authenticated student id, additionally rate-limited per student. Used by
+    the chat endpoints so one student can't hammer the LLM/embeddings."""
+    student_id = get_current_student(request)
+    allowed, retry = _chat_limiter.check(f"chat:{student_id}")
+    if not allowed:
+        raise TooManyRequestsError(
+            "طلبات كثيرة خلال وقت قصير — تمهّل قليلاً ثم أعد المحاولة.", retry_after=retry
+        )
+    return student_id
+
+
+def rate_limited_principal(request: Request) -> Principal:
+    """Authenticated principal (any role), rate-limited per subject — the
+    role-aware twin of rate_limited_student for the Principal chat routes."""
+    principal = get_current_principal(request)
+    allowed, retry = _chat_limiter.check(f"chat:{principal.subject}")
+    if not allowed:
+        raise TooManyRequestsError(
+            "طلبات كثيرة خلال وقت قصير — تمهّل قليلاً ثم أعد المحاولة.", retry_after=retry
+        )
+    return principal
+
+
+def guest_chat_rate_limit(request: Request) -> None:
+    """The guest chat route has no token to key on, so throttle by client IP —
+    otherwise an anonymous caller could hammer the LLM/embeddings for free."""
+    ip = request.client.host if request.client else "unknown"
+    allowed, retry = _chat_limiter.check(f"chat-ip:{ip}")
+    if not allowed:
+        raise TooManyRequestsError(
+            "طلبات كثيرة خلال وقت قصير — تمهّل قليلاً ثم أعد المحاولة.", retry_after=retry
+        )
+
+
+def login_rate_limit(request: Request) -> None:
+    """Throttle login/registration by client IP to blunt brute-force attempts."""
+    ip = request.client.host if request.client else "unknown"
+    allowed, retry = _login_limiter.check(f"login:{ip}")
+    if not allowed:
+        raise TooManyRequestsError(
+            "محاولات دخول كثيرة — انتظر قليلاً ثم حاول مجدداً.", retry_after=retry
+        )
+
+
+def require_admin(request: Request) -> None:
+    """Compatibility gate for the legacy file endpoints.
+
+    New admin APIs use the JWT role. The old X-Admin-Key path remains so
+    existing deployments and clients do not break during migration.
+    """
+    # A valid session is mandatory even on the transitional X-Admin-Key path.
+    # The key only supplements a non-admin JWT for legacy clients; it is never
+    # an anonymous bearer credential by itself.
+    principal = get_current_principal(request)
+    if principal.role == Role.ADMIN:
+        account = getattr(request.state, "auth_account", None)
+        if account is not None and account.get("must_change_password", False):
+            raise ForbiddenError(
+                "يجب تغيير كلمة المرور المؤقتة قبل استخدام لوحة الإدارة.",
+                code="PASSWORD_CHANGE_REQUIRED",
+            )
+        return
+    provided = request.headers.get("X-Admin-Key", "")
+    # مقارنة ثابتة الزمن — المفتاح بوابة صلاحيات كاملة ولا يصح كشفه بقياس التوقيت.
+    if not config.ADMIN_API_KEY or not hmac.compare_digest(provided, config.ADMIN_API_KEY):
+        raise ForbiddenError("عملية إدارية — تتطلب مفتاح إدارة صحيحاً (X-Admin-Key).")
