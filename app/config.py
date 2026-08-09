@@ -229,7 +229,7 @@ PIPELINE_V2_ENABLED = os.getenv("PIPELINE_V2_ENABLED", "true").lower() == "true"
 # this non-configurable avoids a production environment silently falling back
 # to a different retrieval path than the one evaluated in tests.
 AGENTIC_RAG_ENABLED = True
-RAG_PIPELINE_VERSION = "stable-single-pass-rag-v7"
+RAG_PIPELINE_VERSION = "stable-single-pass-rag-v8"
 SEMANTIC_RAG_ENABLED = os.getenv(
     "SEMANTIC_RAG_ENABLED", "true"
 ).lower() == "true"

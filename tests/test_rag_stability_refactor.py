@@ -263,6 +263,72 @@ def test_semantic_compare_decision_owns_context_fields_and_retrieval_queries():
     ]
 
 
+def test_semantic_prompt_keeps_deterministic_plan_out_of_meaning_authority():
+    captured = {}
+    semantic_json = {
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "direct_answer_safety": "not_eligible",
+        "confidence": 0.98,
+        "context_mode": "independent",
+        "operation": "compare",
+        "program_granularity": "unspecified",
+        "domains": ["general"],
+        "requested_fields": ["general"],
+        "entities": {},
+        "comparison_entities": ["الخيار الأول", "الخيار الثاني"],
+        "standalone_query": "مقارنة الخيار الأول بالخيار الثاني",
+        "preferred_collections": [],
+        "preferred_record_types": [],
+        "metadata_filters": {},
+        "needs_clarification": False,
+        "claims": [
+            {
+                "surface_text": "الخيار الأول",
+                "canonical_field": "general",
+                "entity": "الخيار الأول",
+                "answer_type": "comparison",
+                "confidence": 0.98,
+                "refined_query": "مزايا الخيار الأول",
+            },
+            {
+                "surface_text": "الخيار الثاني",
+                "canonical_field": "general",
+                "entity": "الخيار الثاني",
+                "answer_type": "comparison",
+                "confidence": 0.98,
+                "refined_query": "مزايا الخيار الثاني",
+            },
+        ],
+        "unresolved_clauses": [],
+        "concept_resolutions": [],
+        "clarification_question": None,
+    }
+
+    def completion(system, _payload, **_kwargs):
+        captured["system"] = system
+        return json.dumps(semantic_json, ensure_ascii=False)
+
+    run_semantic_planner(
+        question="لماذا أختار الخيار الأول بدل الخيار الثاني؟",
+        deterministic_plan={
+            "context_mode": "independent",
+            "standalone_query": "خطوات تنفيذ الخيار الأول",
+            "claims": [{"canonical_field": "procedures"}],
+        },
+        recent_user_turns=[],
+        completion=completion,
+    )
+
+    prompt = captured["system"]
+    assert "كمدخل مساعد للحقائق الصريحة والحالة فقط" in prompt
+    assert "لا كسلطة على معنى" in prompt
+    assert "اختر\nprocedure فقط عندما يطلب السائل كيفية التنفيذ" in prompt
+    assert "اختلاف الرسم وحده يبدّل intent أو operation" in prompt
+    assert "لا تحذف ادعاءً موجوداً في الخطة الحتمية" not in prompt
+
+
 def test_semantic_followup_beats_lexical_correction_without_replacement_fact():
     question = "وماذا عن شروطه؟"
     semantic_json = {
