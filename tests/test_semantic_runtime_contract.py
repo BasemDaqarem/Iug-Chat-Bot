@@ -295,6 +295,7 @@ def test_verified_exhaustiveness_followup_instructs_answer_llm_not_to_relist():
     assert instruction is not None
     assert "لا توجد تخصصات أخرى مطابقة خارجها" in instruction
     assert "لا تعِد سرد القائمة" in instruction
+    assert "لا تذكر حدود قبول تفصيلية" in instruction
     assert _verified_result_set_exhaustiveness_instruction(
         plan, ["مقطع سردي غير مكتمل"]
     ) is None
