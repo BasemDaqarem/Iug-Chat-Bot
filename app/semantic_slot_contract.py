@@ -95,6 +95,10 @@ _RATE_REFERENCE_RE = re.compile(
     r"(?:المعدل|المعدّل|النسبة|النسبه)\s+نفسه)",
     re.IGNORECASE,
 )
+_CONSTRAINT_CHANGE_REFERENCE_RE = re.compile(
+    r"(?:^|\s)(?:طيب\s+)?و?لو\s+(?:معدلي|نسبتي|فرعي)(?:\s|$)",
+    re.IGNORECASE,
+)
 _BRANCH_ALIASES = (
     ("علمي", "علمي"),
     ("صناعي", "صناعي"),
@@ -1057,7 +1061,12 @@ def _strip_invalid_history_academic_anchor(semantic: dict[str, Any]) -> bool:
 
 def _is_result_set_reference(question: str) -> bool:
     text = _norm(question)
-    if _RESULT_SET_REFERENCE_RE.search(text):
+    if (
+        _RESULT_SET_REFERENCE_RE.search(text)
+        or _RATE_REFERENCE_RE.search(text)
+        or _DEGREE_REFERENCE_RE.search(text)
+        or _CONSTRAINT_CHANGE_REFERENCE_RE.search(text)
+    ):
         return True
     tokens = set(tokenize(text))
     return bool(tokens & {"غيرهم", "غيرها", "غيره", "هذول", "هدول", "هؤلاء"})
@@ -1154,12 +1163,30 @@ def _apply_referenced_result_set(
         question, str(semantic.get("operation") or "list")
     )
     filters = dict(active.get("filters") or {})
-    filters.update({
+    changed_constraints = []
+    explicit_filter_updates = {
         key: value for key, value in explicit_slots.items()
         if key in {"rate", "branch", "degree_level"}
         and value not in (None, "")
-    })
+    }
+    for key, value in explicit_filter_updates.items():
+        before = filters.get(key)
+        if before not in (None, "") and before != value:
+            changed_constraints.append(key)
+        elif before in (None, ""):
+            changed_constraints.append(key)
+    filters.update(explicit_filter_updates)
     active = {**active, "filters": filters}
+    if changed_constraints:
+        for key in (
+            "members", "unique_count", "completeness_verified", "strategy",
+            "index_version", "access_scope_hash",
+        ):
+            active.pop(key, None)
+        active["requires_recompute"] = True
+        active["invalidated_by_current_constraints"] = list(dict.fromkeys(
+            changed_constraints
+        ))
     entity = str(active.get("entity") or "").strip() or None
     entity_kind = str(active.get("entity_kind") or "").strip() or None
     state_projection = {

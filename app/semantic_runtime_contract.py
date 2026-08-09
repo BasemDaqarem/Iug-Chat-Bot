@@ -18,7 +18,9 @@ the already-selected semantic decision executable:
 from __future__ import annotations
 
 from functools import wraps
+import hashlib
 import re
+import time
 from typing import Any
 
 from app import name_vocabulary, retrieval
@@ -636,6 +638,11 @@ def _filtered_eligible_program_set(
     entities = getattr(plan, "entities", {}) or {}
     if not isinstance(entities, dict):
         return None
+    reused = _verified_active_result_set_chunk(
+        bot, plan, allowed_collections
+    )
+    if reused is not None:
+        return reused
     rate = entities.get("rate")
     branch = entities.get("branch")
     degree = entities.get("degree_level") or "bachelor"
@@ -676,6 +683,7 @@ def _filtered_eligible_program_set(
         f"المعدل: {rate_value:g}%",
         f"الفرع: {branch or 'غير محدد'}",
         f"المرحلة: {degree or 'غير محدد'}",
+        "استراتيجية المجموعة: structured_admission_filtered_enumeration",
         f"عدد البرامج الفريدة: {len(rows)}",
         "البرامج:",
     ]
@@ -714,6 +722,7 @@ def _parse_filtered_set(chunks: Any) -> dict[str, Any] | None:
         branch = ""
         degree = ""
         declared = None
+        strategy = "structured_admission_filtered_enumeration"
         rows = []
         in_programs = False
         for raw in text.splitlines()[1:]:
@@ -728,6 +737,8 @@ def _parse_filtered_set(chunks: Any) -> dict[str, Any] | None:
                 branch = line.split(":", 1)[1].strip()
             elif line.startswith("المرحلة:"):
                 degree = line.split(":", 1)[1].strip()
+            elif line.startswith("استراتيجية المجموعة:"):
+                strategy = line.split(":", 1)[1].strip() or strategy
             elif line.startswith("عدد البرامج الفريدة:"):
                 try:
                     declared = int(line.split(":", 1)[1].strip().translate(_DIGIT_TRANS))
@@ -743,14 +754,25 @@ def _parse_filtered_set(chunks: Any) -> dict[str, Any] | None:
             declared = len(rows)
         if declared != len(rows):
             return None
+        members = []
+        for row in rows:
+            parts = [part.strip() for part in row.split(" | ", 2)]
+            if len(parts) < 2 or not parts[1]:
+                return None
+            members.append({
+                "faculty": parts[0],
+                "program": parts[1],
+            })
         return {
             "kind": "eligible_programs",
             "rate": rate,
-            "branch": branch,
-            "degree": degree,
+            "branch": "" if branch == "غير محدد" else branch,
+            "degree": "" if degree == "غير محدد" else degree,
             "count": declared,
             "rows": rows,
-            "strategy": "structured_admission_filtered_enumeration",
+            "members": members,
+            "completeness_verified": True,
+            "strategy": strategy,
         }
     return None
 
@@ -789,8 +811,183 @@ def _parse_existing_complete_set(chunks: Any) -> dict[str, Any] | None:
 def _verified_set(prepared: Any) -> dict[str, Any] | None:
     if not isinstance(prepared, dict):
         return None
-    chunks = prepared.get("chunks") or prepared.get("validation_chunks") or []
-    return _parse_filtered_set(chunks) or _parse_existing_complete_set(chunks)
+    # ``chunks`` is the bounded Answer-LLM envelope and may legitimately cut
+    # the tail from a long exact set.  Completeness validation must inspect the
+    # unbounded de-duplicated evidence first; falling back to prompt chunks is
+    # only for callers that do not provide a separate validation collection.
+    for chunks in (
+        prepared.get("validation_chunks") or [],
+        prepared.get("chunks") or [],
+    ):
+        exact = _parse_filtered_set(chunks) or _parse_existing_complete_set(
+            chunks
+        )
+        if exact:
+            return exact
+    return None
+
+
+def _access_scope_value(
+    allowed_collections: set[str] | None,
+    *,
+    private_context: bool = False,
+    session_id: str = "",
+) -> str:
+    value = (
+        "*" if allowed_collections is None
+        else "\x00".join(sorted(str(item) for item in allowed_collections))
+    )
+    if private_context:
+        value += "\x00private-session:" + str(session_id)
+    return value
+
+
+def _access_scope_fingerprint(allowed_collections: set[str] | None) -> str:
+    return hashlib.sha256(
+        _access_scope_value(allowed_collections).encode("utf-8")
+    ).hexdigest()
+
+
+def _enrich_prepared_active_result_set(
+    prepared: Any,
+    *,
+    index_version: str,
+    allowed_collections: set[str] | None,
+) -> dict[str, Any] | None:
+    """Persist the verified eligibility members for the next follow-up."""
+    exact = _verified_set(prepared)
+    if not isinstance(exact, dict) or exact.get("kind") != "eligible_programs":
+        return None
+    members = exact.get("members")
+    if not isinstance(members, list) or len(members) != exact.get("count"):
+        return None
+    summary = prepared.get("planning_summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    active = summary.get("active_result_set")
+    active = dict(active) if isinstance(active, dict) else {}
+    filters = dict(active.get("filters") or {})
+    for key, value in {
+        "rate": exact.get("rate"),
+        "branch": exact.get("branch"),
+        "degree_level": exact.get("degree"),
+    }.items():
+        if value not in (None, ""):
+            filters[key] = value
+        else:
+            filters.pop(key, None)
+    active.update({
+        "field": "programs",
+        "kind": "eligible_programs",
+        "filters": filters,
+        "members": [dict(member) for member in members],
+        "unique_count": int(exact["count"]),
+        "completeness_verified": True,
+        "strategy": exact.get("strategy"),
+        "collection_semantics": "filtered_complete_set",
+        "source": "verified_structured_result_set",
+        "index_version": str(index_version or ""),
+        "access_scope_hash": _access_scope_fingerprint(allowed_collections),
+    })
+    for key in ("invalidated_by_current_constraints", "requires_recompute"):
+        active.pop(key, None)
+    summary["active_result_set"] = active
+    prepared["planning_summary"] = summary
+    return active
+
+
+def _same_result_set_filters(
+    stored: dict[str, Any], current: dict[str, Any]
+) -> bool:
+    stored_rate = stored.get("rate")
+    current_rate = current.get("rate")
+    if stored_rate not in (None, "") or current_rate not in (None, ""):
+        try:
+            if float(stored_rate) != float(current_rate):
+                return False
+        except (TypeError, ValueError):
+            return False
+    stored_branch = str(stored.get("branch") or "")
+    current_branch = str(current.get("branch") or "")
+    if normalize_arabic(stored_branch) != normalize_arabic(current_branch):
+        return False
+    stored_degree = str(stored.get("degree_level") or "")
+    current_degree = str(current.get("degree_level") or "")
+    if stored_degree or current_degree:
+        if not stored_degree or not current_degree:
+            return False
+        if not _degree_matches(stored_degree, current_degree):
+            return False
+    return True
+
+
+def _verified_active_result_set_chunk(
+    bot: Any,
+    plan: Any,
+    allowed_collections: set[str] | None,
+) -> str | None:
+    active = getattr(plan, "referenced_result_set", None)
+    if not isinstance(active, dict):
+        return None
+    if (
+        active.get("kind") != "eligible_programs"
+        or not active.get("completeness_verified")
+        or active.get("requires_recompute")
+    ):
+        return None
+    current_version = str(getattr(bot, "index_version", "") or "")
+    if not current_version or active.get("index_version") != current_version:
+        return None
+    if active.get("access_scope_hash") != _access_scope_fingerprint(
+        allowed_collections
+    ):
+        return None
+    entities = getattr(plan, "entities", {}) or {}
+    if not isinstance(entities, dict) or not _same_result_set_filters(
+        dict(active.get("filters") or {}), entities
+    ):
+        return None
+    members = active.get("members")
+    count = active.get("unique_count")
+    if not isinstance(members, list) or not isinstance(count, int):
+        return None
+    if count != len(members):
+        return None
+    rows = []
+    for member in members:
+        if not isinstance(member, dict):
+            return None
+        faculty = str(member.get("faculty") or "").strip()
+        program = str(member.get("program") or "").strip()
+        if not program:
+            return None
+        rows.append(f"- {faculty} | {program}" if faculty else f"- {program}")
+    filters = dict(active.get("filters") or {})
+    rate = filters.get("rate")
+    branch = filters.get("branch")
+    degree = filters.get("degree_level")
+    lines = [
+        _FILTERED_HEADER,
+        f"المعدل: {float(rate):g}%" if rate not in (None, "") else "المعدل: غير محدد",
+        f"الفرع: {branch or 'غير محدد'}",
+        f"المرحلة: {degree or 'غير محدد'}",
+        "استراتيجية المجموعة: structured_eligibility_active_set_reuse",
+        f"عدد البرامج الفريدة: {count}",
+        "البرامج:",
+        *rows,
+    ]
+    retrieval.record_trace({
+        "scope": "complete_set_retrieval",
+        "strategy": "structured_eligibility_active_set_reuse",
+        "field": "programs",
+        "rate": rate,
+        "branch": branch,
+        "degree_level": degree,
+        "unique_count": count,
+        "set_completeness_verified": True,
+        "reused_verified_set": True,
+    })
+    return "\n".join(lines)
 
 
 def _object_claim_fields(plan: Any) -> set[str]:
@@ -1055,8 +1252,71 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                 )
                 if isinstance(semantic, dict):
                     _propagate_clarification(plan, frame, semantic)
+                    slot_contract = semantic.get("semantic_slot_contract")
+                    referenced = (
+                        slot_contract.get("referenced_result_set")
+                        if isinstance(slot_contract, dict) else None
+                    )
+                    if hasattr(plan, "referenced_result_set"):
+                        plan.referenced_result_set = (
+                            dict(referenced)
+                            if isinstance(referenced, dict) else {}
+                        )
                 return applied
             chatbot_class._apply_semantic_plan = staticmethod(apply_wrapped)
+
+        original_prepare = getattr(chatbot_class, "_prepare_all_files", None)
+        if callable(original_prepare):
+            @wraps(original_prepare)
+            def prepare_wrapped(
+                self, question, session_id, *args, **kwargs
+            ):
+                prepared = original_prepare(
+                    self, question, session_id, *args, **kwargs
+                )
+                if not isinstance(prepared, dict):
+                    return prepared
+                allowed_collections = kwargs.get("allowed_collections")
+                active = _enrich_prepared_active_result_set(
+                    prepared,
+                    index_version=str(getattr(self, "index_version", "")),
+                    allowed_collections=allowed_collections,
+                )
+                if not active:
+                    return prepared
+                history = kwargs.get("client_history")
+                if history is None:
+                    history = self.get_history(session_id)
+                previous_user = ""
+                sessions_module = getattr(chatbot_module, "sessions_mod", None)
+                for turn in reversed(history or []):
+                    if not isinstance(turn, dict):
+                        continue
+                    if (
+                        sessions_module is not None
+                        and not sessions_module.is_fresh(turn)
+                    ):
+                        continue
+                    previous_user = str(turn.get("user") or "").strip()
+                    if previous_user:
+                        break
+                scope = _access_scope_value(
+                    allowed_collections,
+                    private_context=bool(kwargs.get("private_context")),
+                    session_id=str(session_id),
+                )
+                key_builder = getattr(chatbot_module, "turn_plan_key", None)
+                remember = getattr(chatbot_module, "remember_turn_plan", None)
+                config = getattr(chatbot_module, "config", None)
+                if callable(key_builder) and callable(remember) and config:
+                    remember(
+                        key_builder(previous_user, str(question), scope),
+                        dict(prepared.get("planning_summary") or {}),
+                        now=time.time(),
+                        ttl_seconds=config.MEMORY_FRESH_MINUTES * 60,
+                    )
+                return prepared
+            chatbot_class._prepare_all_files = prepare_wrapped
 
         original_search = getattr(chatbot_class, "_search_claims_for_plan", None)
         if callable(original_search):
@@ -1165,6 +1425,9 @@ __all__ = [
     "_filtered_eligible_program_set",
     "_parse_filtered_set",
     "_prepare_set_completeness",
+    "_verified_set",
+    "_enrich_prepared_active_result_set",
+    "_access_scope_fingerprint",
     "_evidence_advisory",
     "_propagate_clarification",
 ]

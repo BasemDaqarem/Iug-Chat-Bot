@@ -99,7 +99,21 @@ class GuestTurn(BaseModel):
     السؤال ليفهم البوت المتابعات («هل ممكن انقبل بالتمريض؟» بعد ذكر معدله)."""
 
     user: str = Field(..., min_length=1, max_length=2000)
-    assistant: str = Field(..., min_length=1, max_length=6000)
+    # Exact eligibility lists can legitimately exceed the old 6000-character
+    # transport ceiling.  The guest route still folds at most 1200 characters
+    # into the planner/Answer-LLM context, so accepting the browser's complete
+    # prior answer does not enlarge the model prompt.
+    assistant: str = Field(..., min_length=1, max_length=20000)
+
+
+def guest_history_for_prompt(
+    turns: List[GuestTurn], *, now: float
+) -> list[dict[str, Any]]:
+    """Accept complete browser turns but bound what reaches model context."""
+    return [
+        {"user": turn.user[:500], "assistant": turn.assistant[:1200], "at": now}
+        for turn in turns
+    ]
 
 
 class StudentChatRequest(BaseModel):

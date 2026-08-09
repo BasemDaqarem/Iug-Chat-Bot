@@ -903,16 +903,21 @@ _TURN_PLAN_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _TURN_PLAN_CACHE_MAX = 512
 
 
-def turn_plan_key(previous_user_turn: str, question: str) -> str:
+def turn_plan_key(
+    previous_user_turn: str,
+    question: str,
+    access_scope: str = "",
+) -> str:
     """Cache key for one turn, scoped to the turn it follows.
 
     A guest mints a fresh subject per request (`app.rbac.Principal`), so there
-    is no server-side session to hang this on.  Keying on the normalized
-    (previous turn, current turn) pair means a hit requires the same
-    conversation position, which keeps one visitor's resolution out of
-    another's turn while still surviving the guest's next request.
+    is no server-side session to hang this on.  The normalized access scope is
+    part of the key before the (previous turn, current turn) pair, preventing a
+    cached structured result set from crossing RBAC/private-context boundaries
+    while still allowing public guest follow-ups to recover their prior turn.
     """
     payload = "␟".join((
+        str(access_scope or ""),
         normalize_arabic(str(previous_user_turn or "")),
         normalize_arabic(str(question or "")),
     ))

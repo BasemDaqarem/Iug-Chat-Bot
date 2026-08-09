@@ -267,7 +267,7 @@ _TRACE_FREE_TEXT_KEYS = {
 _TRACE_FREE_TEXT_COLLECTION_KEYS = {
     "comparison_entities", "entity_candidates", "unresolved_clauses",
     "rejected_history_academic_anchor", "entity_terms",
-    "unevaluated_programs", "indeterminate_programs",
+    "unevaluated_programs", "indeterminate_programs", "members",
 }
 _TRACE_SENSITIVE_MAPPING_KEYS = {
     "entities", "metadata_filters", "filters", "current_explicit_slots",
@@ -2709,6 +2709,12 @@ class IUGChatbot:
             "last_error": mongo_diagnostics.get("last_error"),
         })
         history = client_history if client_history is not None else self.get_history(session_id)
+        turn_plan_access_scope = (
+            "*" if allowed_collections is None
+            else "\x00".join(sorted(str(item) for item in allowed_collections))
+        )
+        if private_context:
+            turn_plan_access_scope += "\x00private-session:" + str(session_id)
         # الدورُ المصحِّح يضيّق موضوعه ولا يعيد تسميته: «جامعة الزهر» بعد
         # «جامعة الأزهر» ألفٌ ساقطة لا جهةٌ أخرى، وقراءتها اسماً جديداً تُسقط
         # الموضوع كلَّه فيصير الجواب «لا توجد معلومات» عن سؤالٍ سبق أن أُجيب.
@@ -2818,7 +2824,11 @@ class IUGChatbot:
                 stored_summary = turn.get("planning")
                 if not isinstance(stored_summary, dict) or not stored_summary:
                     stored_summary = recall_turn_plan(
-                        turn_plan_key(previous_user_text, user_text),
+                        turn_plan_key(
+                            previous_user_text,
+                            user_text,
+                            turn_plan_access_scope,
+                        ),
                         now=now_ts,
                         ttl_seconds=turn_plan_ttl,
                     )
@@ -2922,6 +2932,7 @@ class IUGChatbot:
                     turn_plan_key(
                         recent_user_turns[-1] if recent_user_turns else "",
                         question,
+                        turn_plan_access_scope,
                     ),
                     summary,
                     now=now_ts,

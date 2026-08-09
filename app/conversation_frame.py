@@ -222,6 +222,7 @@ class QueryPlan:
     preferred_record_types: list[str] = field(default_factory=list)
     semantic_metadata_filters: dict[str, Any] = field(default_factory=dict)
     program_granularity: str = "unspecified"
+    referenced_result_set: dict[str, Any] = field(default_factory=dict)
 
     def as_metadata(self) -> dict[str, Any]:
         return asdict(self)

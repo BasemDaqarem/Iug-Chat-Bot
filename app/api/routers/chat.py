@@ -27,7 +27,12 @@ from app.api.deps import (
     rate_limited_student,
 )
 from app.api.errors import NotFoundError
-from app.api.schemas import ChatResponse, ErrorResponse, StudentChatRequest
+from app.api.schemas import (
+    ChatResponse,
+    ErrorResponse,
+    StudentChatRequest,
+    guest_history_for_prompt,
+)
 from app.chatbot import IUGChatbot
 from app.rbac import Principal, Role
 
@@ -154,12 +159,10 @@ def chat_guest(
     if body.history:
         now = time.time()
         # قصّ أجوبة السجل الطويلة قبل طيّها في البرومت: 5 أدوار بأجوبة كاملة
-        # (حتى 6000 حرف للدور) تُضخّم السياق فتتفكك أمانة الإجابة في
+        # (وقد تتجاوز 6000 حرف في القوائم الكاملة) تُضخّم السياق فتتفكك
+        # أمانة الإجابة في
         # المحادثات الطويلة (ثبت من ترانسكريبت حي) — أول الجواب يحمل جوهره.
-        client_history = [
-            {"user": t.user[:500], "assistant": t.assistant[:1200], "at": now}
-            for t in body.history
-        ]
+        client_history = guest_history_for_prompt(body.history, now=now)
     return ChatResponse(**bot.chat_as_principal(
         body.question, principal, allowed_collections=allowed,
         client_history=client_history,

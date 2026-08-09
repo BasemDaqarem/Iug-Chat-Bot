@@ -7,12 +7,15 @@ from app import config
 from app.chatbot import IUGChatbot, _merge_admission_evidence
 from app.conversation_frame import build_query_plan
 from app.semantic_runtime_contract import (
+    _access_scope_fingerprint,
+    _enrich_prepared_active_result_set,
     _evidence_advisory,
     _eligible_fact_rows,
     _filtered_eligible_program_set,
     _parse_filtered_set,
     _prepare_set_completeness,
     _propagate_clarification,
+    _verified_set,
     install_semantic_runtime_contract,
     reconcile_runtime_semantics,
 )
@@ -134,6 +137,131 @@ def test_filtered_set_exposes_verified_set_completeness():
         "unique_count": 2,
         "kind": "eligible_programs",
     }
+
+
+def test_verified_set_prefers_full_validation_evidence_over_truncated_prompt():
+    bot = SimpleNamespace(
+        _uploaded=SimpleNamespace(
+            _admissions=SimpleNamespace(facts=tuple(_admission_facts()))
+        )
+    )
+    plan = SimpleNamespace(
+        claims=[SimpleNamespace(canonical_field="programs")],
+        entities={"rate": 91.0, "branch": "علمي", "degree_level": "bachelor"},
+    )
+    full = _filtered_eligible_program_set(bot, plan, None)
+    assert full is not None
+    truncated = "\n".join(full.splitlines()[:-2])
+    prepared = {
+        "chunks": [truncated],
+        "validation_chunks": [full],
+        "retrieval_metadata": {"query_plan": {}},
+    }
+
+    exact = _verified_set(prepared)
+
+    assert exact is not None
+    assert exact["count"] == 2
+    assert len(exact["members"]) == 2
+    assert _prepare_set_completeness(prepared)["verified"] is True
+
+
+def test_verified_eligibility_members_are_persisted_and_scope_safe_for_reuse():
+    initial_bot = SimpleNamespace(
+        _uploaded=SimpleNamespace(
+            _admissions=SimpleNamespace(facts=tuple(_admission_facts()))
+        )
+    )
+    initial_plan = SimpleNamespace(
+        claims=[SimpleNamespace(canonical_field="programs")],
+        entities={"rate": 91.0, "branch": "علمي", "degree_level": "bachelor"},
+    )
+    full = _filtered_eligible_program_set(initial_bot, initial_plan, None)
+    prepared = {
+        "chunks": ["bounded prompt without the complete set"],
+        "validation_chunks": [full],
+        "planning_summary": {
+            "active_result_set": {
+                "field": "programs",
+                "filters": {
+                    "rate": 91.0,
+                    "branch": "علمي",
+                    "degree_level": "bachelor",
+                },
+            },
+        },
+    }
+
+    active = _enrich_prepared_active_result_set(
+        prepared,
+        index_version="index-v1",
+        allowed_collections={"academic_programs"},
+    )
+
+    assert active is not None
+    assert active["unique_count"] == 2
+    assert active["completeness_verified"] is True
+    assert [item["program"] for item in active["members"]] == [
+        "التمريض", "الهندسة المدنية",
+    ]
+    assert active["access_scope_hash"] == _access_scope_fingerprint(
+        {"academic_programs"}
+    )
+
+    followup_plan = SimpleNamespace(
+        claims=[SimpleNamespace(canonical_field="programs")],
+        entities={"rate": 91.0, "branch": "علمي", "degree_level": "bachelor"},
+        referenced_result_set=active,
+    )
+    reuse_bot = SimpleNamespace(
+        index_version="index-v1",
+        _uploaded=SimpleNamespace(_admissions=SimpleNamespace(facts=())),
+    )
+    reused = _filtered_eligible_program_set(
+        reuse_bot, followup_plan, {"academic_programs"}
+    )
+    parsed = _parse_filtered_set([reused])
+    assert parsed is not None
+    assert parsed["count"] == 2
+    assert parsed["strategy"] == "structured_eligibility_active_set_reuse"
+    assert [item["program"] for item in parsed["members"]] == [
+        "التمريض", "الهندسة المدنية",
+    ]
+    assert _filtered_eligible_program_set(
+        reuse_bot, followup_plan, {"private_admissions"}
+    ) is None
+
+
+def test_validated_referenced_result_set_is_projected_into_query_plan():
+    class FakeBot:
+        @staticmethod
+        def _apply_semantic_plan(plan, frame, semantic, *, min_confidence=0.82):
+            return True
+
+    module = SimpleNamespace(IUGChatbot=FakeBot)
+    install_semantic_runtime_contract(module)
+    active = {
+        "field": "programs",
+        "kind": "eligible_programs",
+        "filters": {"rate": 91.0, "branch": "علمي"},
+        "members": [],
+        "unique_count": 0,
+        "completeness_verified": True,
+    }
+    semantic = {
+        "decision": "planned",
+        "needs_clarification": False,
+        "semantic_slot_contract": {"referenced_result_set": active},
+    }
+    plan = SimpleNamespace(referenced_result_set={})
+
+    applied = module.IUGChatbot._apply_semantic_plan(
+        plan, SimpleNamespace(), semantic
+    )
+
+    assert applied is True
+    assert plan.referenced_result_set == active
+    assert plan.referenced_result_set is not active
 
 
 def test_semantic_clarification_is_hard_query_plan_state():

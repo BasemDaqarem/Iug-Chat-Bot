@@ -424,7 +424,11 @@ def test_raw_field_authority_cannot_restore_rejected_conversational_entity():
     assert "invented_domain" not in result["domains"]
 
 
-def test_explicit_current_rate_replaces_referenced_result_set_rate():
+@pytest.mark.parametrize(
+    "question",
+    ["في غيرهم لو معدلي 75؟", "طيب لو معدلي 75؟"],
+)
+def test_explicit_current_rate_replaces_referenced_result_set_rate(question):
     dialogue = [{
         "role": "user",
         "text": "معدلي 91 وفرعي علمي، شو التخصصات المناسبة؟",
@@ -439,6 +443,16 @@ def test_explicit_current_rate_replaces_referenced_result_set_rate():
                     "degree_level": "bachelor",
                 },
                 "collection_semantics": "filtered_complete_set",
+                "kind": "eligible_programs",
+                "members": [{
+                    "faculty": "كلية الهندسة",
+                    "program": "الهندسة المدنية",
+                }],
+                "unique_count": 1,
+                "completeness_verified": True,
+                "strategy": "structured_admission_filtered_enumeration",
+                "index_version": "index-v1",
+                "access_scope_hash": "scope-v1",
             }
         },
     }]
@@ -459,7 +473,7 @@ def test_explicit_current_rate_replaces_referenced_result_set_rate():
 
     result = reconcile_semantic_slots(
         semantic,
-        question="في غيرهم لو معدلي 75؟",
+        question=question,
         recent_dialogue=dialogue,
     )
 
@@ -467,8 +481,74 @@ def test_explicit_current_rate_replaces_referenced_result_set_rate():
     assert result["entities"]["rate"] == 75.0
     assert contract["referenced_result_set"]["filters"]["rate"] == 75.0
     assert contract["active_result_set"]["filters"]["rate"] == 75.0
+    assert contract["referenced_result_set"]["requires_recompute"] is True
+    assert contract["referenced_result_set"][
+        "invalidated_by_current_constraints"
+    ] == ["rate"]
+    assert "members" not in contract["referenced_result_set"]
+    assert "unique_count" not in contract["referenced_result_set"]
+    assert "completeness_verified" not in contract["referenced_result_set"]
     assert "75%" in result["standalone_query"]
     assert "91%" not in result["standalone_query"]
+
+
+def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
+    dialogue = [{
+        "role": "user",
+        "text": "معدلي 75 وفرعي علمي، شو التخصصات المناسبة؟",
+        "planning_summary": {
+            "active_result_set": {
+                "field": "programs",
+                "filters": {
+                    "rate": 75.0,
+                    "branch": "علمي",
+                    "degree_level": "bachelor",
+                },
+                "collection_semantics": "filtered_complete_set",
+                "kind": "eligible_programs",
+                "members": [{
+                    "faculty": "كلية الهندسة",
+                    "program": "الهندسة المدنية",
+                }],
+                "unique_count": 1,
+                "completeness_verified": True,
+                "strategy": "structured_admission_filtered_enumeration",
+                "index_version": "index-v1",
+                "access_scope_hash": "scope-v1",
+            }
+        },
+    }]
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "context_mode": "followup",
+        "operation": "list",
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entities": {},
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": None,
+            "answer_type": "list",
+        }],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="ولو فرعي أدبي ونفس المعدل؟",
+        recent_dialogue=dialogue,
+    )
+
+    active = result["semantic_slot_contract"]["referenced_result_set"]
+    assert result["entities"]["rate"] == 75.0
+    assert result["entities"]["branch"] == "أدبي"
+    assert active["filters"]["rate"] == 75.0
+    assert active["filters"]["branch"] == "أدبي"
+    assert active["requires_recompute"] is True
+    assert active["invalidated_by_current_constraints"] == ["branch"]
+    assert "members" not in active
+    assert "لمعدل 75%" in result["standalone_query"]
+    assert "للفرع أدبي" in result["standalone_query"]
 
 
 def test_explicit_requirements_field_is_not_overwritten_by_result_set_reference():
