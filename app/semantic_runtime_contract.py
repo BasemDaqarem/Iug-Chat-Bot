@@ -684,6 +684,7 @@ def _filtered_eligible_program_set(
         f"الفرع: {branch or 'غير محدد'}",
         f"المرحلة: {degree or 'غير محدد'}",
         "استراتيجية المجموعة: structured_admission_filtered_enumeration",
+        "اكتمال المجموعة: مكتملة ومتحقق منها؛ لا توجد نتائج مطابقة للقيود خارجها.",
         f"عدد البرامج الفريدة: {len(rows)}",
         "البرامج:",
     ]
@@ -972,6 +973,7 @@ def _verified_active_result_set_chunk(
         f"الفرع: {branch or 'غير محدد'}",
         f"المرحلة: {degree or 'غير محدد'}",
         "استراتيجية المجموعة: structured_eligibility_active_set_reuse",
+        "اكتمال المجموعة: مكتملة ومتحقق منها؛ لا توجد نتائج مطابقة للقيود خارجها.",
         f"عدد البرامج الفريدة: {count}",
         "البرامج:",
         *rows,

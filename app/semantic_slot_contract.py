@@ -56,7 +56,7 @@ _ALLOWED_FIELDS = {
 }
 _ALLOWED_OPERATIONS = {
     "lookup", "explain", "list", "count", "compare", "eligibility",
-    "conversation", "procedure", "clarify",
+    "exhaustiveness", "conversation", "procedure", "clarify",
 }
 _ALLOWED_SCOPES = {"university", "outside_university", "ambiguous"}
 _ALLOWED_ANSWER_MODES = {"rag", "direct", "clarify"}
@@ -97,6 +97,11 @@ _RATE_REFERENCE_RE = re.compile(
 )
 _CONSTRAINT_CHANGE_REFERENCE_RE = re.compile(
     r"(?:^|\s)(?:طيب\s+)?و?لو\s+(?:معدلي|نسبتي|فرعي)(?:\s|$)",
+    re.IGNORECASE,
+)
+_RESULT_SET_MORE_RE = re.compile(
+    r"(?:غيرهم|غيرها|غيره|غيرهن|خيارات?\s+(?:اخرى|أخرى)|"
+    r"تخصصات?\s+(?:اخرى|أخرى)|برامج?\s+(?:اخرى|أخرى))",
     re.IGNORECASE,
 )
 _BRANCH_ALIASES = (
@@ -571,6 +576,8 @@ def _expected_answer_semantics(
         return "list"
     if operation == "eligibility":
         return "eligibility_or_list" if "programs" in distinct_fields else "eligibility"
+    if operation == "exhaustiveness":
+        return "boolean"
     if len(distinct_fields) > 1:
         return "multipart"
     if len(claims) == 1 and claims[0].get("answer_type"):
@@ -1119,6 +1126,13 @@ def _result_set_operation(question: str, fallback: str = "list") -> str:
     text = _norm(question)
     if "كم" in text or "عدد" in text:
         return "count"
+    if (
+        _RESULT_SET_MORE_RE.search(text)
+        or query_rewrite.asks_if_prior_admission_options_are_exhaustive(
+            question
+        )
+    ):
+        return "exhaustiveness"
     return "list" if fallback != "count" else fallback
 
 
@@ -1130,7 +1144,13 @@ def _result_set_query(active: dict[str, Any], operation: str) -> str:
     branch = str(filters.get("branch") or "").strip()
     degree = str(filters.get("degree_level") or "").strip()
     if field == "programs" and (rate is not None or branch):
-        pieces = ["عدد التخصصات" if operation == "count" else "التخصصات", "المناسبة"]
+        if operation == "exhaustiveness":
+            pieces = ["هل توجد تخصصات أخرى غير المجموعة الكاملة المناسبة"]
+        else:
+            pieces = [
+                "عدد التخصصات" if operation == "count" else "التخصصات",
+                "المناسبة",
+            ]
         if rate is not None:
             pieces.append(f"لمعدل {float(rate):g}%")
         if branch:
@@ -1139,6 +1159,8 @@ def _result_set_query(active: dict[str, Any], operation: str) -> str:
             pieces.append(f"في مرحلة {degree}")
         return " ".join(pieces)
     if field == "programs" and entity:
+        if operation == "exhaustiveness":
+            return f"هل توجد تخصصات أخرى غير المجموعة الكاملة في {entity}"
         return f"عدد تخصصات {entity}" if operation == "count" else f"تخصصات {entity}"
     return entity or field
 
@@ -1149,9 +1171,32 @@ def _apply_referenced_result_set(
 ) -> dict[str, Any] | None:
     if not _is_result_set_reference(question):
         return None
+    operation = _result_set_operation(
+        question, str(semantic.get("operation") or "list")
+    )
     current_fields = _requested_fields(semantic, include_general=True)
     specific_fields = current_fields - {"general"}
-    if specific_fields and not specific_fields <= {"programs", "faculties"}:
+    normalized_question = _norm(question)
+    explicit_cutoff_request = bool(
+        any(marker in normalized_question for marker in (
+            "مفتاح", "مفاتيح", "تنسيق", "نسبة قبول", "معدل قبول",
+            "حد ادنى", "الحد الادنى",
+        ))
+        and not _CONSTRAINT_CHANGE_REFERENCE_RE.search(normalized_question)
+    )
+    contextual_cutoff_noise = bool(
+        operation == "exhaustiveness"
+        and specific_fields
+        and specific_fields <= {
+            "programs", "faculties", "admission_cutoff",
+        }
+        and not explicit_cutoff_request
+    )
+    if (
+        specific_fields
+        and not specific_fields <= {"programs", "faculties"}
+        and not contextual_cutoff_noise
+    ):
         return None
     active = _latest_active_result_set(recent_dialogue)
     if not active:
@@ -1159,9 +1204,6 @@ def _apply_referenced_result_set(
     field = str(active.get("field") or "")
     if field not in {"programs", "faculties"}:
         return None
-    operation = _result_set_operation(
-        question, str(semantic.get("operation") or "list")
-    )
     filters = dict(active.get("filters") or {})
     changed_constraints = []
     explicit_filter_updates = {
@@ -1192,6 +1234,10 @@ def _apply_referenced_result_set(
     state_projection = {
         "context_mode": "followup",
         "operation": operation,
+        "expected_answer_type": (
+            "boolean" if operation == "exhaustiveness"
+            else "number" if operation == "count" else "list"
+        ),
         "requested_fields": [field],
         "domains": [_DOMAIN_BY_FIELD.get(field, field)],
     }
@@ -1224,7 +1270,10 @@ def _apply_referenced_result_set(
         "surface_text": question,
         "canonical_field": field,
         "entity": entity,
-        "answer_type": "count" if operation == "count" else "list",
+        "answer_type": (
+            "boolean" if operation == "exhaustiveness"
+            else "count" if operation == "count" else "list"
+        ),
         "refined_query": query,
         "confidence": 1.0,
     }]

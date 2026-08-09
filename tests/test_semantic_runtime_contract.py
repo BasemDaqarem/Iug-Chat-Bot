@@ -4,7 +4,11 @@ import pytest
 
 from app.admissions import AdmissionFact
 from app import config
-from app.chatbot import IUGChatbot, _merge_admission_evidence
+from app.chatbot import (
+    IUGChatbot,
+    _merge_admission_evidence,
+    _verified_result_set_exhaustiveness_instruction,
+)
 from app.conversation_frame import build_query_plan
 from app.semantic_runtime_contract import (
     _access_scope_fingerprint,
@@ -229,6 +233,29 @@ def test_verified_eligibility_members_are_persisted_and_scope_safe_for_reuse():
     ]
     assert _filtered_eligible_program_set(
         reuse_bot, followup_plan, {"private_admissions"}
+    ) is None
+
+
+def test_verified_exhaustiveness_followup_instructs_answer_llm_not_to_relist():
+    plan = SimpleNamespace(referenced_result_set={
+        "field": "programs",
+        "kind": "eligible_programs",
+        "operation": "exhaustiveness",
+    })
+    exact = (
+        "[مجموعة قبول مهيكلة كاملة|eligible_programs]\n"
+        "اكتمال المجموعة: مكتملة ومتحقق منها؛ لا توجد نتائج مطابقة للقيود خارجها."
+    )
+
+    instruction = _verified_result_set_exhaustiveness_instruction(
+        plan, [exact]
+    )
+
+    assert instruction is not None
+    assert "لا توجد تخصصات أخرى مطابقة خارجها" in instruction
+    assert "لا تعِد سرد القائمة" in instruction
+    assert _verified_result_set_exhaustiveness_instruction(
+        plan, ["مقطع سردي غير مكتمل"]
     ) is None
 
 

@@ -725,11 +725,77 @@ def test_filtered_active_result_set_survives_program_followup_without_fake_entit
         assert result["claims"][0]["entity"] is None
         assert "لمعدل 91%" in result["standalone_query"]
         assert "للفرع علمي" in result["standalone_query"]
+        if "غيرهم" in followup_question:
+            assert result["operation"] == "exhaustiveness"
+            assert result["expected_answer_type"] == "boolean"
+            assert referenced["operation"] == "exhaustiveness"
+            assert result["claims"][0]["answer_type"] == "boolean"
+        else:
+            assert result["operation"] == "count"
         assert _active_result_set_from_summary({
             "active_result_set": referenced,
         })["collection_semantics"] == "filtered_complete_set"
     finally:
         name_vocabulary.install(previous)
+
+
+def test_has_more_followup_overrides_contextual_cutoff_field_noise():
+    recent_dialogue = [{
+        "role": "user",
+        "text": "معدلي 75 وفرعي علمي، ما التخصصات المناسبة؟",
+        "planning_summary": {
+            "active_result_set": {
+                "field": "programs",
+                "filters": {
+                    "rate": 75.0,
+                    "branch": "علمي",
+                    "degree_level": "bachelor",
+                },
+                "collection_semantics": "filtered_complete_set",
+                "kind": "eligible_programs",
+                "members": [{
+                    "faculty": "كلية التمريض",
+                    "program": "التمريض (عام)",
+                }],
+                "unique_count": 1,
+                "completeness_verified": True,
+                "strategy": "structured_admission_filtered_enumeration",
+                "index_version": "index-v1",
+                "access_scope_hash": "scope-v1",
+            }
+        },
+    }]
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "context_mode": "independent",
+        "operation": "list",
+        "domains": ["programs", "admissions"],
+        "requested_fields": ["programs", "admission_cutoff"],
+        "entities": {},
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": None,
+            "answer_type": "list",
+            "confidence": 0.95,
+        }],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="في غيرهم؟",
+        recent_dialogue=recent_dialogue,
+    )
+
+    referenced = result["semantic_slot_contract"]["referenced_result_set"]
+    assert result["context_mode"] == "followup"
+    assert result["operation"] == "exhaustiveness"
+    assert result["expected_answer_type"] == "boolean"
+    assert result["requested_fields"] == ["programs"]
+    assert result["claims"][0]["answer_type"] == "boolean"
+    assert referenced["unique_count"] == 1
+    assert referenced["operation"] == "exhaustiveness"
+    assert referenced["members"][0]["program"] == "التمريض (عام)"
 
 
 def test_typed_official_names_keep_shared_faculty_program_surface_distinct():

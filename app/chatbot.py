@@ -225,6 +225,26 @@ _VERIFIED_COMPLETE_SET_PREFIXES = (
 )
 
 
+def _verified_result_set_exhaustiveness_instruction(
+    plan, evidence_chunks: list[str],
+) -> str | None:
+    """Tell the Answer LLM how to phrase a verified has-more follow-up."""
+    active = getattr(plan, "referenced_result_set", None)
+    if not isinstance(active, dict) or active.get("operation") != "exhaustiveness":
+        return None
+    if not any(
+        str(chunk).startswith("[مجموعة قبول مهيكلة كاملة|eligible_programs]")
+        for chunk in evidence_chunks
+    ):
+        return None
+    return (
+        "السائل يسأل هل توجد تخصصات أخرى خارج مجموعة الأهلية السابقة. "
+        "الدليل المهيكل في هذا الدور مجموعة كاملة ومتحقق منها تحت القيود "
+        "نفسها؛ أجب مباشرة بأنه لا توجد تخصصات أخرى مطابقة خارجها. لا تعِد "
+        "سرد القائمة، ولا تضف أسماء من مقاطع سردية، ولا تغيّر القيود."
+    )
+
+
 def _merge_admission_evidence(
     previous_chunks: list[str],
     digest_chunk: str,
@@ -4102,6 +4122,13 @@ class IUGChatbot:
             dynamic_instructions.append(
                 eligibility_evaluation.generation_instruction()
             )
+        exhaustiveness_instruction = (
+            _verified_result_set_exhaustiveness_instruction(
+                plan, validation_chunks
+            )
+        )
+        if exhaustiveness_instruction:
+            dynamic_instructions.append(exhaustiveness_instruction)
         scholarship_name_only = bool(
             any(
                 claim.canonical_field == "scholarships"
