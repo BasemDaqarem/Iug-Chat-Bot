@@ -64,6 +64,22 @@ def test_eligible_rows_are_complete_structured_filter_not_top_k():
     assert len(programs) == 2
 
 
+def test_literary_branch_excludes_medicine_even_above_cutoff():
+    rows = _eligible_fact_rows(
+        _admission_facts(),
+        rate=100,
+        branch="أدبي",
+        degree="bachelor",
+        allowed_collections=None,
+    )
+
+    programs = [row["program"] for row in rows]
+    assert "الطب البشري" not in programs
+    assert "الهندسة المدنية" not in programs
+    assert "التمريض" in programs
+    assert "اللغة العربية" in programs
+
+
 def test_eligibility_uses_latest_policy_before_branch_filtering():
     facts = [
         _fact(
