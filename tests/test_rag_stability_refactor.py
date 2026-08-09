@@ -1,5 +1,6 @@
 import json
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -79,6 +80,39 @@ def test_scholarship_context_is_never_a_hard_entity_filter():
     assert metadata_filter["record_types"] == [
         "scholarship", "scholarship_policy"
     ]
+
+
+def test_link_semantics_do_not_become_exclusionary_metadata_filters():
+    claim = SimpleNamespace(
+        canonical_field="link",
+        entity="اللغة العربية",
+        scope={"degree_level": "bachelor"},
+    )
+    plan = SimpleNamespace(entities={"degree_level": "bachelor"})
+
+    metadata_filter = IUGChatbot._metadata_filter_for_claim(plan, claim)
+
+    # The semantic relationship remains available to the query/evidence
+    # layers; only the pre-ranking hard filters are relaxed.
+    assert claim.entity == "اللغة العربية"
+    assert claim.scope == {"degree_level": "bachelor"}
+    assert metadata_filter["entity"] is None
+    assert metadata_filter["degree_level"] is None
+    assert metadata_filter["record_types"] == []
+
+    requirements_claim = SimpleNamespace(
+        canonical_field="requirements",
+        entity="اللغة العربية",
+        scope={"degree_level": "bachelor"},
+    )
+    requirements_filter = IUGChatbot._metadata_filter_for_claim(
+        plan, requirements_claim
+    )
+    assert requirements_filter["entity"] == normalize_arabic(
+        "اللغة العربية"
+    )
+    assert requirements_filter["degree_level"] == "bachelor"
+    assert requirements_filter["strict_entity"] is True
 
 
 def test_semantic_planner_cannot_invent_entity_or_poison_semantic_query():

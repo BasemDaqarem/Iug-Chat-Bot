@@ -1174,7 +1174,7 @@ class IUGChatbot:
         # two authoritative scholarship rows even though lexical/vector
         # retrieval had them.  Category matching remains a ranking concern.
         non_exclusionary_entity_fields = {
-            "fee", "people", "contact", "scholarships",
+            "fee", "people", "contact", "link", "scholarships",
             "scholarship_rate", "scholarship_retention",
         }
         filter_entity = (
@@ -1183,6 +1183,19 @@ class IUGChatbot:
             else cleaned_entity or raw_entity
         )
         deterministic_record_types = record_types_by_field.get(field_name, [])
+        # A link can belong to the named programme (for example a study
+        # plan), or to the institution-wide action the user asked for (for
+        # example the new-student application portal).  Keep entity/degree in
+        # the semantic claim and retrieval query, but do not turn either into
+        # a pre-ranking exclusion: doing so hid the authoritative admissions
+        # portal from compound programme questions.
+        filter_degree_level = None if field_name == "link" else (
+            entities.get("degree_level")
+            or (
+                scope.get("degree_level")
+                if isinstance(scope, dict) else None
+            )
+        )
         # Only code-owned field mappings are exclusionary.  The semantic
         # planner is intentionally advisory: its preferred record types and
         # metadata are applied as soft ordering hints in
@@ -1190,13 +1203,7 @@ class IUGChatbot:
         # return a non-empty but wrong slice, so the ordinary empty-result
         # fallback never gets a chance to recover the authoritative record.
         result = {
-            "degree_level": (
-                entities.get("degree_level")
-                or (
-                    scope.get("degree_level")
-                    if isinstance(scope, dict) else None
-                )
-            ),
+            "degree_level": filter_degree_level,
             "record_types": deterministic_record_types,
             # Reuse HEAD's cleanup for non-fee claims; fee claims deliberately
             # defer entity binding to HEAD's anti-starvation path above.
