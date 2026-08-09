@@ -52,7 +52,10 @@ The failing turn took `3544 ms`: retrieval `2656 ms`, answer pipeline `888 ms`, 
 - Baseline focused suite before the fix: `82 passed`.
 - Post-fix focused Semantic/context suite: `86 passed`.
 - Post-fix full repository suite, including existing untracked authority/topic-switch regressions: `236 passed`.
-- Live post-deploy replay: pending commit/push and Render auto-deploy; this report must be updated with the fresh trace before the production fix is claimed complete.
+- Code commit `1d69971d5a1a0a4e2ca1146cb8df55291a29061a` auto-deployed successfully as Render deploy `dep-d9se59u417fc73b04aq0`.
+- Fresh live replay passed on follow-up trace `64f3b50344994f54a6a60cc0f2becad7` (anchor trace `b880b1bccb0f45a0a45dda754ab3d675`). Semantic classified the turn as `followup` at confidence `0.92`; deterministic classification remained `independent`; the effective result stayed `followup` with `deterministic_won=false`.
+- The effective and model standalone-query hashes matched, the QueryPlan was `is_followup=true`, one prior history turn was used, the inherited academic entity remained in the claim/plan, and the effective Semantic decision was closed with no clarification.
+- The live turn retained the existing single-pass call shape: one Semantic planner call, one answer-generation call, zero verifier/repair/reranker calls, and zero recorded errors.
 
 ## Evidence files
 
@@ -62,3 +65,4 @@ The failing turn took `3544 ms`: retrieval `2656 ms`, answer pipeline `888 ms`, 
 - `findings.jsonl`: canonical confirmed finding.
 - `regression_cases.jsonl`: architecture-level regression requirements.
 - `raw_trace_manifest.json`: source provenance and hashes.
+- `live_validation.json`: post-deploy replay identifiers and structural assertions.

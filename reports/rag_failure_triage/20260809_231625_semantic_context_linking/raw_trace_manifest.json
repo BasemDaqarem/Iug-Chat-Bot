@@ -21,6 +21,17 @@
       "path": "reports/rag_failure_triage/20260809_231625_semantic_context_linking/normalized_trace.jsonl",
       "sha256": "d1ef070cc9a20c1358e248fc6969cf93bb5ddb960b899ce4db9610844f3284d0",
       "privacy": "Question and answer text redacted; structural/timing evidence retained."
+    },
+    {
+      "kind": "render_live_post_deploy_replay",
+      "service": "Final-Iug-Chat-Bot",
+      "service_id": "srv-d9r21g710e5c73ah1irg",
+      "deploy_id": "dep-d9se59u417fc73b04aq0",
+      "code_commit": "1d69971d5a1a0a4e2ca1146cb8df55291a29061a",
+      "anchor_trace_id": "b880b1bccb0f45a0a45dda754ab3d675",
+      "followup_trace_id": "64f3b50344994f54a6a60cc0f2becad7",
+      "raw_copy_committed": false,
+      "structural_assertions": "reports/rag_failure_triage/20260809_231625_semantic_context_linking/live_validation.json"
     }
   ]
 }
