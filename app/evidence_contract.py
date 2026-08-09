@@ -213,15 +213,37 @@ _ENTITY_STOPWORDS = {
 
 
 def _entity_terms(plan: QueryPlan) -> list[str]:
-    terms = []
-    for token in tokenize(_strip_discourse_prefix(plan.standalone_query)):
-        normalized = normalize_arabic(token)
-        if (len(normalized) < 3 and normalized != "طب") or normalized in _ENTITY_STOPWORDS:
-            continue
-        if normalized.isdigit() or normalized in terms:
-            continue
-        terms.append(normalized)
-    return terms[:8]
+    def collect(values: list[str]) -> list[str]:
+        terms: list[str] = []
+        for value in values:
+            for token in tokenize(_strip_discourse_prefix(value)):
+                normalized = normalize_arabic(token)
+                if (
+                    (len(normalized) < 3 and normalized != "طب")
+                    or normalized in _ENTITY_STOPWORDS
+                    or normalized in {"program", "faculty", "department"}
+                ):
+                    continue
+                if normalized.isdigit() or normalized in terms:
+                    continue
+                terms.append(normalized)
+        return terms[:8]
+
+    explicit_entities = [
+        str(claim.entity)
+        for claim in (plan.claims or [])
+        if getattr(claim, "entity", None)
+    ]
+    explicit_entities.extend(
+        str(value)
+        for key, value in (plan.entities or {}).items()
+        if key in {"faculty", "program", "department", "person_role"}
+        and value
+    )
+    entity_terms = collect(explicit_entities)
+    if entity_terms:
+        return entity_terms
+    return collect([plan.standalone_query])
 
 
 _DISCOURSE_MEDICINE_RE = re.compile(
@@ -389,12 +411,36 @@ def _structured_fee_matches_entity(
             found_indexed_fee = True
     if not found_indexed_fee:
         return None
-    for fields in records.values():
-        if not any(leaf in _STRUCTURED_FEE_LEAVES for leaf, _ in fields):
-            continue
-        record_text = normalize_arabic("\n".join(value for _, value in fields))
+    fee_records = [
+        fields for fields in records.values()
+        if any(leaf in _STRUCTURED_FEE_LEAVES for leaf, _ in fields)
+    ]
+    for fields in fee_records:
+        record_text = normalize_arabic(
+            "\n".join(value for _, value in fields)
+        ).lower()
         if not entity_terms or all(term in record_text for term in entity_terms):
             return True
+    if len(fee_records) == 1 and entity_terms:
+        # kb_v2 omits an identity leaf already present in the chunk title/body.
+        # In that single-record shape only, an identity-free fee leaf belongs
+        # to the surrounding record.  A local but different identity, or more
+        # than one fee record, must never inherit the parent context.
+        has_local_identity = any(
+            leaf.endswith("_name")
+            or leaf in {
+                "name", "title", "entity", "program", "faculty",
+                "department", "canonical_name",
+            }
+            for leaf, value in fee_records[0]
+            if str(value).strip()
+        )
+        if not has_local_identity:
+            parent_text = normalize_arabic(
+                _STRUCTURED_LINE_RE.sub("", text)
+            ).lower()
+            if all(term in parent_text for term in entity_terms):
+                return True
     return False
 
 

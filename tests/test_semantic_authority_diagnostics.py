@@ -1,6 +1,10 @@
+import json
 from types import SimpleNamespace
 
-from app.semantic_diagnostics import install_semantic_planner_diagnostics
+from app.semantic_diagnostics import (
+    _effective_reading,
+    install_semantic_planner_diagnostics,
+)
 
 
 def test_diagnostics_preserve_raw_model_vs_deterministic_authority():
@@ -152,3 +156,58 @@ def test_install_is_idempotent():
         completion=lambda *args, **kwargs: '{"context_mode":"independent"}',
     )
     assert calls["planner"] == 1
+
+
+def test_override_and_scalar_provenance_are_visible_but_values_are_redacted():
+    effective = _effective_reading({
+        "status": "applied",
+        "context_mode": "followup",
+        "semantic_overrides": [
+            {
+                "field": "context_mode",
+                "from": "followup",
+                "to": "correction",
+                "source": "legacy_deterministic_guess",
+                "reason": "blocked_query_plan_context_reinterpretation",
+                "allowed": False,
+                "applied": False,
+            },
+            {
+                "field": "standalone_query",
+                "from": "استعلام دلالي حساس",
+                "to": "استعلام قديم حساس",
+                "source": "old_standalone_query",
+                "reason": "blocked_query_plan_reinterpretation",
+                "allowed": False,
+                "applied": False,
+            },
+        ],
+        "semantic_slot_contract": {
+            "scalar_provenance": {
+                "rate": {
+                    "value": 91.0,
+                    "source": "current_explicit",
+                    "source_turn": "current",
+                },
+                "branch": {
+                    "value": "علمي",
+                    "source": "current_explicit",
+                    "source_turn": "current",
+                },
+            },
+        },
+    })
+
+    assert effective["semantic_overrides"][0]["from"] == "followup"
+    assert effective["semantic_overrides"][0]["allowed"] is False
+    assert effective["semantic_overrides"][1]["from"]["fingerprint_scheme"] == (
+        "hmac-sha256-v1"
+    )
+    assert effective["scalar_provenance"]["rate"]["source"] == (
+        "current_explicit"
+    )
+    serialized = json.dumps(effective, ensure_ascii=False)
+    assert "استعلام دلالي حساس" not in serialized
+    assert "استعلام قديم حساس" not in serialized
+    assert "علمي" not in serialized
+    assert "91.0" not in serialized

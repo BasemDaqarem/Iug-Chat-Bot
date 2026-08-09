@@ -23,6 +23,7 @@ from typing import Any
 
 from app import name_vocabulary, retrieval
 from app.semantic_rag import question_claims_this_university
+from app.semantic_slot_contract import _record_semantic_override
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -176,8 +177,26 @@ def _stabilize_scope(semantic: dict[str, Any], question: str) -> None:
     old_mode = str(semantic.get("answer_mode") or "")
     if old_scope == "university" and old_mode != "direct":
         return
+    _record_semantic_override(
+        semantic,
+        field="scope",
+        before=old_scope or None,
+        after="university",
+        source="corpus_validation",
+        reason="current_question_names_host_university",
+        applied=True,
+    )
     semantic["scope"] = "university"
     if old_mode == "direct":
+        _record_semantic_override(
+            semantic,
+            field="answer_mode",
+            before=old_mode,
+            after="rag",
+            source="corpus_validation",
+            reason="host_university_facts_require_indexed_route",
+            applied=True,
+        )
         semantic["answer_mode"] = "rag"
         semantic["direct_answer"] = None
         semantic["direct_answer_available"] = False
@@ -221,14 +240,29 @@ def _apply_general_reference(
     if not active:
         return
 
-    semantic["scope"] = "university"
-    semantic["answer_mode"] = "rag"
-    semantic["context_mode"] = "followup"
-    semantic["operation"] = "list"
-    semantic["decision"] = "planned"
-    semantic["needs_clarification"] = False
-    semantic["domains"] = ["general"]
-    semantic["requested_fields"] = ["general"]
+    reference_projection = {
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "followup",
+        "operation": "list",
+        "decision": "planned",
+        "needs_clarification": False,
+        "domains": ["general"],
+        "requested_fields": ["general"],
+    }
+    for key, value in reference_projection.items():
+        old_value = semantic.get(key)
+        if old_value != value:
+            _record_semantic_override(
+                semantic,
+                field=key,
+                before=old_value,
+                after=value,
+                source="validated_active_reference",
+                reason="resolved_general_concept_reference",
+                applied=True,
+            )
+        semantic[key] = value
     semantic["entities"] = {}
     semantic["metadata_filters"] = {}
     query = "مميزات إضافية للجامعة الإسلامية بغزة غير المذكورة سابقًا"
@@ -246,11 +280,13 @@ def _apply_general_reference(
         "kind": "concept",
         "concept": "advantages",
         "subject": active.get("subject") or "الجامعة الإسلامية بغزة",
-        "source": "history_active_concept",
+        "source": "validated_active_reference",
+        "origin": "history_active_concept",
     }
     runtime["active_concept"] = {
         **active,
-        "source": "history_active_concept",
+        "source": "validated_active_reference",
+        "origin": "history_active_concept",
     }
 
 
@@ -410,19 +446,34 @@ def _apply_cross_scope_ambiguity(
         if cross_scope_disagreement
         else "deterministic_domain_claim_disagreement"
     )
-    semantic["decision"] = "clarify"
-    semantic["scope"] = "ambiguous"
-    semantic["answer_mode"] = "clarify"
+    ambiguity_projection = {
+        "decision": "clarify",
+        "scope": "ambiguous",
+        "answer_mode": "clarify",
+        "context_mode": "ambiguous",
+        "operation": "clarify",
+        "domains": ["general"],
+        "requested_fields": [],
+        "needs_clarification": True,
+    }
+    for key, value in ambiguity_projection.items():
+        old_value = semantic.get(key)
+        if old_value != value:
+            _record_semantic_override(
+                semantic,
+                field=key,
+                before=old_value,
+                after=value,
+                source="corpus_validation",
+                reason="cross_scope_sense_disagreement",
+                applied=True,
+            )
+        semantic[key] = value
     semantic["direct_answer"] = None
     semantic["direct_answer_available"] = False
-    semantic["context_mode"] = "ambiguous"
-    semantic["operation"] = "clarify"
-    semantic["domains"] = ["general"]
-    semantic["requested_fields"] = []
     semantic["entities"] = {}
     semantic["metadata_filters"] = {}
     semantic["claims"] = []
-    semantic["needs_clarification"] = True
     semantic["standalone_query"] = question
     semantic["unresolved_clauses"] = list(dict.fromkeys([
         *(semantic.get("unresolved_clauses") or []),
@@ -854,41 +905,26 @@ def _prepare_set_completeness(prepared: Any) -> dict[str, Any] | None:
 
 def _propagate_clarification(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
     runtime = _runtime(semantic)
-    if runtime.get("reference_resolution"):
-        return
     if not (
         str(semantic.get("decision") or "") == "clarify"
         or bool(semantic.get("needs_clarification"))
     ):
         return
-    semantic_claims = [
-        item for item in (semantic.get("claims") or [])
-        if isinstance(item, dict)
-        and str(item.get("canonical_field") or "").strip()
-    ]
-    explicit_ambiguity = isinstance(
-        runtime.get("ambiguity_resolution"), dict
+    slot_contract = semantic.get("semantic_slot_contract")
+    proof = (
+        slot_contract.get("clarification_resolution_proof")
+        if isinstance(slot_contract, dict) else None
     )
-    unresolved = [
-        str(value).strip()
-        for value in (semantic.get("unresolved_clauses") or [])
-        if str(value).strip()
-    ]
-    genuine_ambiguity = bool(
-        explicit_ambiguity
-        or (
-            not semantic_claims
-            and (
-                unresolved
-                or semantic.get("clarification_question")
-                or semantic.get("scope") == "ambiguous"
-            )
-        )
-    )
-    if not genuine_ambiguity:
+    reference_resolution = runtime.get("reference_resolution")
+    if not isinstance(proof, dict) and isinstance(reference_resolution, dict):
+        proof = {
+            "kind": reference_resolution.get("kind") or "resolved_reference",
+            "source": "validated_active_reference",
+        }
+    if isinstance(proof, dict):
         runtime["clarification_not_propagated"] = {
-            "reason": "resolved_claims_after_reconciliation",
-            "claim_count": len(semantic_claims),
+            "reason": "explicit_resolution_proof",
+            "proof": dict(proof),
         }
         return
     if hasattr(plan, "requires_clarification"):
@@ -896,9 +932,9 @@ def _propagate_clarification(plan: Any, frame: Any, semantic: dict[str, Any]) ->
     if hasattr(plan, "is_ambiguous"):
         plan.is_ambiguous = True
     if hasattr(plan, "claims"):
-        # Only a confirmed unresolved sense disagreement invalidates the
-        # deterministic interpretation. Resolved semantic claims never reach
-        # this branch and therefore are never erased by a raw model flag.
+        # A claim describes what could be retrieved; it is not proof that the
+        # sense/reference ambiguity was resolved.  Only the proof branch above
+        # may preserve claims after a semantic clarification decision.
         plan.claims = []
     entities = dict(getattr(plan, "entities", {}) or {})
     for key in ("faculty", "program", "department", "person_role"):

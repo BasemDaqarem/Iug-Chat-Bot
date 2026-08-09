@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app.admissions import AdmissionFact
 from app import config
 from app.chatbot import IUGChatbot, _merge_admission_evidence
@@ -167,7 +169,7 @@ def test_semantic_clarification_is_hard_query_plan_state():
     assert semantic["semantic_runtime_contract"]["clarification_propagated"] is True
 
 
-def test_resolved_claim_is_not_wiped_by_unreconciled_clarification_flag():
+def test_claim_without_resolution_proof_does_not_cancel_clarification():
     claim = SimpleNamespace(canonical_field="fee", entity="الطب البشري")
     plan = SimpleNamespace(
         requires_clarification=False,
@@ -187,13 +189,14 @@ def test_resolved_claim_is_not_wiped_by_unreconciled_clarification_flag():
 
     _propagate_clarification(plan, frame, semantic)
 
-    assert plan.requires_clarification is False
-    assert plan.claims == [claim]
-    assert plan.entities == {"program": "الطب البشري"}
-    assert frame.reference == "الطب البشري"
+    assert plan.requires_clarification is True
+    assert plan.is_ambiguous is True
+    assert plan.claims == []
+    assert plan.entities == {}
+    assert frame.reference is None
     assert semantic["semantic_runtime_contract"][
-        "clarification_not_propagated"
-    ]["reason"] == "resolved_claims_after_reconciliation"
+        "clarification_propagated"
+    ] is True
 
 
 def test_advantage_followup_resolves_concept_not_fake_entity():
@@ -720,7 +723,10 @@ def test_clarification_state_reaches_answer_llm_instead_of_canned_answer():
     assert bot.calls == 1
 
 
-def test_short_unanchored_cross_scope_disagreement_becomes_semantic_ambiguity():
+@pytest.mark.parametrize("question", ["كم الساعة؟", "كم السعر؟"])
+def test_short_unanchored_cross_scope_disagreement_becomes_semantic_ambiguity(
+    question,
+):
     semantic = {
         "status": "applied",
         "decision": "planned",
@@ -740,14 +746,14 @@ def test_short_unanchored_cross_scope_disagreement_becomes_semantic_ambiguity():
             "context": 0.92,
         },
     }
-    _frame, deterministic_plan = build_query_plan("كم الساعة؟", [])
+    _frame, deterministic_plan = build_query_plan(question, [])
     deterministic = deterministic_plan.as_metadata()
     assert deterministic["domains"] == ["fees"]
-    assert deterministic["claims"][0]["canonical_field"] == "general"
+    assert deterministic["claims"]
 
     result = reconcile_runtime_semantics(
         semantic,
-        question="كم الساعة؟",
+        question=question,
         deterministic_plan=deterministic,
         recent_dialogue=[],
     )

@@ -78,6 +78,57 @@ def _claim_summary(values: Any) -> list[dict[str, Any]]:
     return result
 
 
+_SAFE_OVERRIDE_VALUE_FIELDS = {
+    "decision", "scope", "answer_mode", "context_mode", "operation",
+    "requested_fields", "domains", "expected_answer_type",
+    "needs_clarification",
+}
+
+
+def _safe_override_value(field: str, value: Any) -> Any:
+    if field in _SAFE_OVERRIDE_VALUE_FIELDS:
+        if isinstance(value, (list, tuple)):
+            return [str(item)[:80] for item in value[:24]]
+        return str(value)[:80] if value is not None else None
+    return _fingerprint(value)
+
+
+def _override_summary(values: Any) -> list[dict[str, Any]]:
+    if not isinstance(values, list):
+        return []
+    result = []
+    for item in values[:48]:
+        if not isinstance(item, dict):
+            continue
+        field = str(item.get("field") or "")[:120]
+        result.append({
+            "field": field,
+            "from": _safe_override_value(field, item.get("from")),
+            "to": _safe_override_value(field, item.get("to")),
+            "source": str(item.get("source") or "")[:80],
+            "reason": str(item.get("reason") or "")[:160],
+            "allowed": bool(item.get("allowed")),
+            "applied": bool(item.get("applied")),
+        })
+    return result
+
+
+def _scalar_provenance_summary(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for slot in ("rate", "branch", "degree_level", "transfer_scope"):
+        item = value.get(slot)
+        if not isinstance(item, dict):
+            continue
+        result[slot] = {
+            "value": _fingerprint(item.get("value")),
+            "source": str(item.get("source") or "")[:80],
+            "source_turn": str(item.get("source_turn") or "")[:80] or None,
+        }
+    return result
+
+
 def _extract_json(text: str) -> dict[str, Any]:
     value = str(text or "").strip()
     if value.startswith("```"):
@@ -152,6 +203,22 @@ def _deterministic_reading(plan: Any) -> dict[str, Any]:
 def _effective_reading(result: Any) -> dict[str, Any]:
     if not isinstance(result, dict):
         return {}
+    slot_contract = result.get("semantic_slot_contract")
+    scalar_provenance = (
+        slot_contract.get("scalar_provenance")
+        if isinstance(slot_contract, dict) else None
+    )
+    decision = result.get("effective_semantic_decision")
+    safe_decision = {}
+    if isinstance(decision, dict):
+        safe_decision = {
+            key: decision.get(key)
+            for key in (
+                "version", "closed", "source", "scope", "answer_mode",
+                "context_mode", "operation", "requested_fields", "domains",
+                "entity_roles", "expected_answer_type", "needs_clarification",
+            )
+        }
     return {
         "status": result.get("status"),
         "decision": result.get("decision"),
@@ -167,6 +234,11 @@ def _effective_reading(result: Any) -> dict[str, Any]:
         "standalone_query": _fingerprint(result.get("standalone_query")),
         "claims": _claim_summary(result.get("claims")),
         "unresolved_clause_count": len(result.get("unresolved_clauses") or []),
+        "effective_semantic_decision": safe_decision,
+        "semantic_overrides": _override_summary(
+            result.get("semantic_overrides")
+        ),
+        "scalar_provenance": _scalar_provenance_summary(scalar_provenance),
     }
 
 
