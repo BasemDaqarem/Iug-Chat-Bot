@@ -765,6 +765,81 @@ def test_short_unanchored_cross_scope_disagreement_becomes_semantic_ambiguity():
     assert ambiguity["history_dependency"] is False
 
 
+def test_short_unanchored_domain_claim_disagreement_is_ambiguity_even_when_scope_is_university():
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["general"],
+        "requested_fields": [],
+        "entities": {},
+        "claims": [{"canonical_field": "general", "entity": None}],
+        "needs_clarification": False,
+        "confidence": 0.94,
+        "confidence_by_dimension": {
+            "scope": 0.96,
+            "domain": 0.94,
+            "context": 0.92,
+        },
+    }
+    _frame, deterministic_plan = build_query_plan("كم الساعة؟", [])
+
+    result = reconcile_runtime_semantics(
+        semantic,
+        question="كم الساعة؟",
+        deterministic_plan=deterministic_plan.as_metadata(),
+        recent_dialogue=[],
+    )
+
+    assert result["decision"] == "clarify"
+    assert result["scope"] == "ambiguous"
+    ambiguity = result["semantic_runtime_contract"]["ambiguity_resolution"]
+    assert ambiguity["reason"] == (
+        "deterministic_domain_claim_disagreement"
+    )
+    assert ambiguity["deterministic_claim_fields"] == ["general"]
+    assert ambiguity["deterministic_domain_fields"] == ["fee"]
+
+
+def test_explicit_high_confidence_semantic_fact_keeps_authority_over_parser_mismatch():
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["fees"],
+        "requested_fields": ["fee"],
+        "entities": {},
+        "claims": [{"canonical_field": "fee", "entity": None}],
+        "needs_clarification": False,
+        "confidence": 0.96,
+        "confidence_by_dimension": {
+            "scope": 0.96,
+            "domain": 0.97,
+            "request": 0.96,
+        },
+    }
+    _frame, deterministic_plan = build_query_plan("كم الساعة؟", [])
+
+    result = reconcile_runtime_semantics(
+        semantic,
+        question="كم الساعة؟",
+        deterministic_plan=deterministic_plan.as_metadata(),
+        recent_dialogue=[],
+    )
+
+    assert result["decision"] == "planned"
+    assert result["requested_fields"] == ["fee"]
+    assert "ambiguity_resolution" not in result[
+        "semantic_runtime_contract"
+    ]
+
+
 def test_explicit_nursing_fee_correction_is_not_reclassified_as_ambiguity():
     semantic = {
         "status": "applied",

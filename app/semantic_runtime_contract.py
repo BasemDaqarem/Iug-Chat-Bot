@@ -32,6 +32,9 @@ _FACT_SENSITIVE_FIELDS = {
     "admission_cutoff", "branch", "requirements", "documents", "fee",
     "procedures", "date", "link", "contact",
 }
+_ACADEMIC_FACT_FIELDS = _FACT_SENSITIVE_FIELDS | {
+    "programs", "faculties", "scholarships", "people", "privacy",
+}
 _UNIVERSITY_FACTUAL_DOMAINS = {
     "fees", "admissions", "programs", "scholarships", "procedures",
     "documents", "contacts", "people", "deadlines", "account_access",
@@ -266,20 +269,20 @@ def _confidence_at_least(
         return False
 
 
-def _deterministic_fact_fields(plan: Any) -> set[str]:
+def _plan_claim_fields(plan: Any) -> set[str]:
     if not isinstance(plan, dict):
         return set()
-    fields = {
+    return {
         str(item.get("canonical_field") or "")
         for item in (plan.get("claims") or [])
         if isinstance(item, dict)
+        and str(item.get("canonical_field") or "")
     }
-    factual = fields & (
-        _FACT_SENSITIVE_FIELDS
-        | {"programs", "faculties", "scholarships", "people", "privacy"}
-    )
-    if factual:
-        return factual
+
+
+def _deterministic_domain_fact_fields(plan: Any) -> set[str]:
+    if not isinstance(plan, dict):
+        return set()
     domains = {
         str(value) for value in (plan.get("domains") or []) if str(value)
     }
@@ -288,6 +291,14 @@ def _deterministic_fact_fields(plan: Any) -> set[str]:
         for domain in domains & _UNIVERSITY_FACTUAL_DOMAINS
         if domain in _FACT_FIELD_BY_DOMAIN
     }
+
+
+def _deterministic_fact_fields(plan: Any) -> set[str]:
+    fields = _plan_claim_fields(plan)
+    factual = fields & _ACADEMIC_FACT_FIELDS
+    if factual:
+        return factual
+    return _deterministic_domain_fact_fields(plan)
 
 
 def _history_dependency(
@@ -344,25 +355,61 @@ def _apply_cross_scope_ambiguity(
         for value in (semantic.get("requested_fields") or [])
         if str(value) and str(value) != "general"
     }
+    semantic_fields.update(
+        str(item.get("canonical_field") or "")
+        for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+        and str(item.get("canonical_field") or "")
+        and str(item.get("canonical_field") or "") != "general"
+    )
+    semantic_general_reading = bool(
+        not semantic_fields
+        and (
+            not semantic_domains
+            or semantic_domains <= _GENERAL_ONLY_DOMAINS
+        )
+    )
+    deterministic_claim_fields = _plan_claim_fields(deterministic_plan)
+    deterministic_domain_fields = _deterministic_domain_fact_fields(
+        deterministic_plan
+    )
     deterministic_fields = _deterministic_fact_fields(deterministic_plan)
     tokens = [token for token in tokenize(question) if _norm(token)]
     current_anchor = _has_current_academic_anchor(semantic, question)
     history_dependency = _history_dependency(semantic, deterministic_plan)
-    disagreement = bool(
+    cross_scope_disagreement = bool(
         semantic.get("scope") == "outside_university"
-        and (not semantic_domains or semantic_domains <= _GENERAL_ONLY_DOMAINS)
-        and not semantic_fields
-        and deterministic_fields
+        and semantic_general_reading
         and _confidence_at_least(semantic, "scope")
         and _confidence_at_least(semantic, "domain")
+    )
+    deterministic_domain_claim_disagreement = bool(
+        semantic_general_reading
+        and deterministic_domain_fields
+        and not (
+            deterministic_claim_fields & _ACADEMIC_FACT_FIELDS
+        )
+    )
+    disagreement = bool(
+        deterministic_fields
         and 0 < len(tokens) <= _SHORT_AMBIGUOUS_MAX_TOKENS
         and not current_anchor
         and not history_dependency
+        and (
+            cross_scope_disagreement
+            or deterministic_domain_claim_disagreement
+        )
     )
     if not disagreement:
         return False
 
     semantic_domains_before = sorted(semantic_domains)
+    semantic_scope_before = str(semantic.get("scope") or "")
+    ambiguity_reason = (
+        "cross_scope_sense_disagreement"
+        if cross_scope_disagreement
+        else "deterministic_domain_claim_disagreement"
+    )
     semantic["decision"] = "clarify"
     semantic["scope"] = "ambiguous"
     semantic["answer_mode"] = "clarify"
@@ -389,9 +436,11 @@ def _apply_cross_scope_ambiguity(
     if isinstance(set_contract, dict):
         set_contract.pop("active_set", None)
     _runtime(semantic)["ambiguity_resolution"] = {
-        "reason": "cross_scope_sense_disagreement",
+        "reason": ambiguity_reason,
         "deterministic_fact_fields": sorted(deterministic_fields),
-        "semantic_scope": "outside_university",
+        "deterministic_claim_fields": sorted(deterministic_claim_fields),
+        "deterministic_domain_fields": sorted(deterministic_domain_fields),
+        "semantic_scope": semantic_scope_before,
         "semantic_domains": semantic_domains_before,
         "short_surface": True,
         "current_academic_anchor": current_anchor,
