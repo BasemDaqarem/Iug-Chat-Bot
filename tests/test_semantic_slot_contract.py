@@ -77,6 +77,32 @@ def test_current_wording_soft_types_it_as_program_despite_name_collision():
     assert not any(contract["history_dependency"].values())
 
 
+def test_singular_it_definition_overrides_list_operation_collision():
+    _install_it_collision_vocabulary()
+    semantic = _semantic_it_lookup()
+    semantic["operation"] = "list"
+    raw_model = {
+        **semantic,
+        "confidence": 0.99,
+        "needs_clarification": False,
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="طيب شو تخصص ال IT؟ سمعت فيه بس مش فاهم شو هو",
+        raw_model=raw_model,
+    )
+
+    assert result["entities"] == {"program": "تكنولوجيا المعلومات"}
+    assert result["operation"] == "lookup"
+    assert result["standalone_query"] == "معلومات عن برنامج تكنولوجيا المعلومات"
+    assert result["semantic_slot_contract"]["operation_correction"] == {
+        "from": "list",
+        "to": "lookup",
+        "source": "current_singular_program_wording",
+    }
+
+
 def test_plural_programs_in_faculty_soft_types_same_surface_as_faculty():
     _install_it_collision_vocabulary()
     assert _role_hint("شو تخصصات كلية تكنولوجيا المعلومات؟")[0] == "faculty"
@@ -337,6 +363,215 @@ def test_high_confidence_model_fields_and_operation_beat_weak_procedures_guess()
     authority = result["semantic_slot_contract"]["field_authority"]
     assert authority["source"] == "semantic_model"
     assert authority["applied"] is True
+
+
+def test_raw_field_authority_cannot_restore_rejected_conversational_entity():
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "context_mode": "independent",
+        "operation": "list",
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entities": {},
+        "claims": [{
+            "surface_text": "بصراحة عندي سؤال",
+            "canonical_field": "programs",
+            "entity": None,
+            "answer_type": "list",
+            "refined_query": None,
+            "confidence": 0.96,
+        }],
+        "semantic_contract": {"action": "none"},
+    }
+    raw_model = {
+        "decision": "planned",
+        "confidence": 0.98,
+        "operation": "list",
+        "domains": ["programs", "invented_domain"],
+        "requested_fields": ["programs"],
+        "needs_clarification": False,
+        "claims": [{
+            "surface_text": "بصراحة عندي سؤال",
+            "canonical_field": "programs",
+            "entity": "بصراحة عندي سؤال",
+            "answer_type": "list",
+            "refined_query": "تخصصات بصراحة عندي سؤال",
+            "confidence": 0.96,
+        }],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="بصراحة عندي سؤال",
+        raw_model=raw_model,
+    )
+
+    assert "program" not in result["entities"]
+    assert "faculty" not in result["entities"]
+    assert result["claims"][0]["entity"] is None
+    assert "invented_domain" not in result["domains"]
+
+
+def test_explicit_current_rate_replaces_referenced_result_set_rate():
+    dialogue = [{
+        "role": "user",
+        "text": "معدلي 91 وفرعي علمي، شو التخصصات المناسبة؟",
+        "planning_summary": {
+            "active_result_set": {
+                "field": "programs",
+                "entity": None,
+                "entity_kind": None,
+                "filters": {
+                    "rate": 91.0,
+                    "branch": "علمي",
+                    "degree_level": "bachelor",
+                },
+                "collection_semantics": "filtered_complete_set",
+            }
+        },
+    }]
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "context_mode": "followup",
+        "operation": "list",
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entities": {},
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": None,
+            "answer_type": "list",
+        }],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="في غيرهم لو معدلي 75؟",
+        recent_dialogue=dialogue,
+    )
+
+    contract = result["semantic_slot_contract"]
+    assert result["entities"]["rate"] == 75.0
+    assert contract["referenced_result_set"]["filters"]["rate"] == 75.0
+    assert contract["active_result_set"]["filters"]["rate"] == 75.0
+    assert "75%" in result["standalone_query"]
+    assert "91%" not in result["standalone_query"]
+
+
+def test_explicit_requirements_field_is_not_overwritten_by_result_set_reference():
+    dialogue = [{
+        "role": "user",
+        "text": "شو تخصصات كلية الهندسة؟",
+        "planning_summary": {
+            "active_result_set": {
+                "field": "programs",
+                "entity": "كلية الهندسة",
+                "entity_kind": "faculty",
+                "filters": {"degree_level": "bachelor"},
+                "collection_semantics": "complete_set",
+            }
+        },
+    }]
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "context_mode": "followup",
+        "operation": "lookup",
+        "domains": ["admissions"],
+        "requested_fields": ["requirements"],
+        "entities": {},
+        "claims": [{
+            "canonical_field": "requirements",
+            "entity": None,
+            "answer_type": "text",
+        }],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="في شروط غيرها؟",
+        recent_dialogue=dialogue,
+    )
+
+    assert result["requested_fields"] == ["requirements"]
+    assert result["operation"] == "lookup"
+    assert "referenced_result_set" not in result["semantic_slot_contract"]
+
+
+def test_comparison_claim_entities_are_not_collapsed_to_one_subject():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([
+        {
+            "scope": {"faculty": "كلية الطب", "program": "الطب البشري"},
+            "data": {"program_name": "الطب البشري"},
+            "retrieval": {"aliases": ["medical-program-alias"]},
+        },
+        {
+            "scope": {"faculty": "كلية التمريض", "program": "التمريض"},
+            "data": {"program_name": "التمريض"},
+            "retrieval": {"aliases": ["nursing-program-alias"]},
+        },
+    ]))
+    try:
+        semantic = {
+            "status": "applied",
+            "decision": "planned",
+            "context_mode": "independent",
+            "operation": "compare",
+            "domains": ["fees"],
+            "requested_fields": ["fee"],
+            "entities": {},
+            "claims": [
+                {
+                    "canonical_field": "fee",
+                    "entity": "الطب البشري",
+                    "answer_type": "money",
+                    "refined_query": "رسوم الطب البشري",
+                },
+                {
+                    "canonical_field": "fee",
+                    "entity": "التمريض",
+                    "answer_type": "money",
+                    "refined_query": "رسوم التمريض",
+                },
+            ],
+        }
+
+        result = reconcile_semantic_slots(
+            semantic,
+            question="قارن رسوم الطب البشري والتمريض",
+            raw_model={
+                "decision": "planned",
+                "confidence": 0.99,
+                "operation": "compare",
+                "domains": ["fees"],
+                "requested_fields": ["fee"],
+                "needs_clarification": False,
+                "claims": [
+                    {
+                        "canonical_field": "fee",
+                        "entity": "medical-program-alias",
+                        "answer_type": "money",
+                        "confidence": 0.99,
+                    },
+                    {
+                        "canonical_field": "fee",
+                        "entity": "nursing-program-alias",
+                        "answer_type": "money",
+                        "confidence": 0.99,
+                    },
+                ],
+            },
+        )
+
+        assert [claim["entity"] for claim in result["claims"]] == [
+            "الطب البشري", "التمريض",
+        ]
+        assert result["context_mode"] == "independent"
+    finally:
+        name_vocabulary.install(previous)
 
 
 def test_filtered_active_result_set_survives_program_followup_without_fake_entity():

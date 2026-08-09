@@ -96,6 +96,9 @@ class NameVocabulary:
     """A resolver over one loaded corpus.  Empty means «behave as before»."""
 
     canonical_by_surface: dict[str, str] = field(default_factory=dict)
+    canonical_by_kind_surface: dict[str, dict[str, str]] = field(
+        default_factory=dict
+    )
     kind_by_canonical: dict[str, str] = field(default_factory=dict)
     spellings_by_canonical: dict[str, list[str]] = field(default_factory=dict)
     host_institution: str | None = None
@@ -213,6 +216,47 @@ class NameVocabulary:
     def kind_of(self, canonical: object) -> str | None:
         """``faculty`` or ``program`` for a canonical name."""
         return self.kind_by_canonical.get(_key(canonical))
+
+    def resolve_as(self, surface: object, kind: str) -> str | None:
+        """Resolve a surface only within one academic entity kind.
+
+        A spelling such as ``IT`` may name both a faculty and a programme in
+        the corpus.  The untyped resolver keeps its compatibility behaviour,
+        while callers with an explicit wording cue can avoid whichever kind
+        happened to be declared first during ingestion.
+        """
+        mapping = self.canonical_by_kind_surface.get(str(kind), {})
+        key = _key(surface)
+        if not key or not mapping:
+            return None
+        found = mapping.get(key)
+        if found:
+            return found
+        bare = _FACULTY_PREFIX_RE.sub("", key).strip()
+        if bare and bare != key:
+            return mapping.get(bare)
+        return mapping.get(f"كليه {key}")
+
+    def longest_name_in_as(self, text: object, kind: str) -> str | None:
+        """Return the longest corpus name in ``text`` for one entity kind."""
+        mapping = self.canonical_by_kind_surface.get(str(kind), {})
+        tokens = _key(text).split()
+        if not tokens or not mapping:
+            return None
+        best: str | None = None
+        best_length = 0
+        span = max(1, self._max_tokens)
+        for start, head in enumerate(tokens):
+            heads = _declitic_forms(head)
+            stop = min(len(tokens), start + span)
+            for end in range(stop, start, -1):
+                tail = tokens[start + 1 : end]
+                for candidate_head in heads:
+                    phrase = " ".join([candidate_head, *tail])
+                    canonical = mapping.get(phrase)
+                    if canonical and len(phrase) > best_length:
+                        best, best_length = canonical, len(phrase)
+        return best
 
     def longest_name_in(self, text: object) -> str | None:
         """The longest official name contained in a span of user words.
@@ -452,6 +496,10 @@ def build(
     for renaming sentences; when omitted the records' own strings are used.
     """
     canonical_by_surface: dict[str, str] = {}
+    canonical_by_kind_surface: dict[str, dict[str, str]] = {
+        "faculty": {},
+        "program": {},
+    }
     kind_by_canonical: dict[str, str] = {}
     spellings_by_canonical: dict[str, list[str]] = {}
     official: set[str] = set()
@@ -469,21 +517,28 @@ def build(
         kind_by_canonical.setdefault(canonical, kind)
         canonical_by_surface.setdefault(canonical, canonical)
         canonical_by_surface.setdefault(key, canonical)
+        typed = canonical_by_kind_surface.setdefault(kind, {})
+        typed.setdefault(canonical, canonical)
+        typed.setdefault(key, canonical)
         # «هندسة النظم الذكية (عام)» is the general track of a family the user
         # names without the marker.  The bare family name resolves to it.
         trimmed = _without_trailing_category(canonical)
         if trimmed and trimmed != canonical and _usable(trimmed):
             canonical_by_surface.setdefault(trimmed, canonical)
+            typed.setdefault(trimmed, canonical)
         seen = spellings_by_canonical.setdefault(canonical, [])
         raw = str(name or "").strip()
         if raw and raw not in seen:
             seen.append(raw)
         return canonical
 
-    def alias(surface: object, canonical: str) -> None:
+    def alias(surface: object, canonical: str, kind: str) -> None:
         key = _key(surface)
         if key and key != canonical and _usable(key) and key not in official:
             canonical_by_surface.setdefault(key, canonical)
+            canonical_by_kind_surface.setdefault(kind, {}).setdefault(
+                key, canonical
+            )
 
     for record in (records or []):
         if not isinstance(record, dict):
@@ -497,6 +552,7 @@ def build(
             scope.get("program") or data.get("program_name"), "program"
         )
         target = program or faculty
+        target_kind = "program" if program else "faculty"
         if not target:
             continue
         retrieval = (
@@ -505,7 +561,7 @@ def build(
             else {}
         )
         for value in retrieval.get("aliases") or []:
-            alias(value, target)
+            alias(value, target, target_kind)
 
     prose = list(texts) if texts is not None else [
         value for record in (records or []) for value in _walk(record)
@@ -528,9 +584,15 @@ def build(
             if not resolved or not _usable(old) or old in official:
                 continue
             canonical_by_surface.setdefault(old, resolved)
+            for typed in canonical_by_kind_surface.values():
+                if resolved in typed:
+                    typed.setdefault(old, resolved)
             bare_old = _FACULTY_PREFIX_RE.sub("", old).strip()
             if bare_old and bare_old != old and _usable(bare_old):
                 canonical_by_surface.setdefault(bare_old, resolved)
+                for typed in canonical_by_kind_surface.values():
+                    if resolved in typed:
+                        typed.setdefault(bare_old, resolved)
 
 
     for surface, target in _SURFACE_SYNONYMS.items():
@@ -538,6 +600,9 @@ def build(
         resolved = canonical if canonical in official else canonical_by_surface.get(canonical)
         if resolved and key not in official:
             canonical_by_surface.setdefault(key, resolved)
+            for typed in canonical_by_kind_surface.values():
+                if resolved in typed:
+                    typed.setdefault(key, resolved)
 
     by_length = sorted(
         (
@@ -548,6 +613,7 @@ def build(
     )
     return NameVocabulary(
         canonical_by_surface=canonical_by_surface,
+        canonical_by_kind_surface=canonical_by_kind_surface,
         kind_by_canonical=kind_by_canonical,
         spellings_by_canonical=spellings_by_canonical,
         host_institution=_host_institution(prose),

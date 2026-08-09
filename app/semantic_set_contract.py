@@ -586,7 +586,11 @@ def _complete_program_set(
         return None
     claim = claims[0]
     expected_type = str(getattr(plan, "expected_answer_type", "") or "")
-    if expected_type not in {"number", "list"}:
+    claim_answer_type = str(getattr(claim, "answer_type", "") or "")
+    if (
+        expected_type not in {"number", "list"}
+        and claim_answer_type not in {"number", "count", "list"}
+    ):
         return None
     entities = getattr(plan, "entities", {}) or {}
     faculty = ""
@@ -771,6 +775,15 @@ def _repair_complete_set_answer(
     if not complete:
         return answer, False
     plan = (prepared.get("retrieval_metadata") or {}).get("query_plan") or {}
+    claim_fields = {
+        str(claim.get("canonical_field") or "")
+        for claim in (plan.get("claims") or [])
+        if isinstance(claim, dict) and str(claim.get("canonical_field") or "")
+    }
+    if claim_fields - {"programs"}:
+        # A deterministic programme-set repair must not erase separately
+        # generated fields such as fees, requirements, or links.
+        return answer, False
     expected_type = str(plan.get("expected_answer_type") or "")
     if expected_type not in {"number", "list"}:
         return answer, False
@@ -905,7 +918,19 @@ def install_semantic_set_contract(chatbot_module: Any) -> None:
             alias_chunks = _name_resolution_chunks(plan)
             complete = _complete_program_set(self, plan, allowed_collections)
             if complete:
-                return [*alias_chunks, complete]
+                fields = {
+                    str(getattr(claim, "canonical_field", "") or "")
+                    for claim in (getattr(plan, "claims", []) or [])
+                    if str(getattr(claim, "canonical_field", "") or "")
+                }
+                if fields == {"programs"}:
+                    return list(dict.fromkeys([*alias_chunks, complete]))
+                values = original_search(
+                    self, plan, top_k, allowed_collections
+                )
+                return list(dict.fromkeys([
+                    *alias_chunks, complete, *values,
+                ]))
             values = original_search(self, plan, top_k, allowed_collections)
             return list(dict.fromkeys([*alias_chunks, *values]))
         chatbot_class._search_claims_for_plan = search_wrapped

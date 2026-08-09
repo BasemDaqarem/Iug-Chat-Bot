@@ -24,8 +24,8 @@ import json
 import re
 from typing import Any
 
-from app import name_vocabulary
-from app.conversation_frame import ClaimRequirement
+from app import name_vocabulary, query_rewrite
+from app.conversation_frame import CANONICAL_DOMAINS, ClaimRequirement
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -56,10 +56,23 @@ _ALLOWED_OPERATIONS = {
 _PROGRAM_WORD_RE = re.compile(r"(?:^|\s)(?:تخصص|برنامج)(?:\s|$)")
 _PROGRAMS_WORD_RE = re.compile(r"(?:^|\s)(?:تخصصات|برامج)(?:\s|$)")
 _FACULTY_WORD_RE = re.compile(r"(?:^|\s)(?:كلية|كليه)(?:\s|$)")
+_PROGRAM_DEFINITION_RE = re.compile(
+    r"(?:^|\s)(?:شو|ما|ايش)\s+(?:هو\s+)?(?:تخصص|برنامج)(?:\s|$)"
+)
 _NUMBER_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%?")
 _RESULT_SET_REFERENCE_RE = re.compile(
     r"(?:غيرهم|غيرها|غيره|غيرهن|هذول|هدول|هؤلاء|فقط\s+(?:هذه|هذي|هدول|هذول)|"
     r"بس\s+(?:هذه|هذي|هدول|هذول)|عددهم|عددها|كم\s+عددهم|كم\s+عددها)",
+    re.IGNORECASE,
+)
+_DEGREE_REFERENCE_RE = re.compile(
+    r"(?:نفس\s+(?:المرحلة|المرحله|الدرجة|الدرجه)|"
+    r"(?:المرحلة|المرحله|الدرجة|الدرجه)\s+نفسها)",
+    re.IGNORECASE,
+)
+_RATE_REFERENCE_RE = re.compile(
+    r"(?:نفس\s+(?:المعدل|المعدّل|النسبة|النسبه)|"
+    r"(?:المعدل|المعدّل|النسبة|النسبه)\s+نفسه)",
     re.IGNORECASE,
 )
 _BRANCH_ALIASES = (
@@ -155,8 +168,11 @@ def _semantic_entities(semantic: dict[str, Any]) -> dict[str, Any]:
     return dict(entities) if isinstance(entities, dict) else {}
 
 
-def _current_subject(question: str) -> str | None:
+def _current_subject(question: str, *, role: str | None = None) -> str | None:
     vocabulary = name_vocabulary.installed()
+    if role in {"faculty", "program"}:
+        canonical = vocabulary.longest_name_in_as(question, role)
+        return str(canonical).strip() if canonical else None
     canonical = vocabulary.longest_name_in(question)
     return str(canonical).strip() if canonical else None
 
@@ -178,6 +194,11 @@ def _role_hint(question: str) -> tuple[str | None, str]:
 
 
 def _has_reference_expression(question: str) -> bool:
+    try:
+        if query_rewrite.needs_history_context(question):
+            return True
+    except Exception:
+        pass
     tokens = {_norm(token) for token in tokenize(question)}
     return bool(tokens & _REFERENCE_WORDS) or bool(
         _RESULT_SET_REFERENCE_RE.search(_norm(question))
@@ -225,8 +246,37 @@ def _current_explicit_slots(question: str) -> dict[str, Any]:
     return result
 
 
-def _valid_model_claims(parsed: dict[str, Any]) -> list[dict[str, Any]]:
+def _same_academic_entity(left: Any, right: Any) -> bool:
+    if _norm(left) == _norm(right):
+        return True
+    vocabulary = name_vocabulary.installed()
+    left_canonical = vocabulary.resolve(left)
+    right_canonical = vocabulary.resolve(right)
+    return bool(
+        left_canonical and right_canonical
+        and left_canonical == right_canonical
+    )
+
+
+def _valid_model_claims(
+    parsed: dict[str, Any], effective: dict[str, Any],
+) -> list[dict[str, Any]]:
+    effective_claims = [
+        item for item in (effective.get("claims") or [])
+        if isinstance(item, dict)
+    ]
+    safe_entities = {
+        _norm(value)
+        for key, value in _semantic_entities(effective).items()
+        if key in {"faculty", "program", "department", "person_role"}
+        and str(value or "").strip()
+    }
+    safe_entities.update(
+        _norm(item.get("entity"))
+        for item in effective_claims if item.get("entity")
+    )
     result = []
+    unused_effective = set(range(len(effective_claims)))
     for item in parsed.get("claims") or []:
         if not isinstance(item, dict):
             continue
@@ -237,12 +287,48 @@ def _valid_model_claims(parsed: dict[str, Any]) -> list[dict[str, Any]]:
             confidence = float(item.get("confidence") or 0.0)
         except (TypeError, ValueError):
             confidence = 0.0
+        if confidence < 0.82:
+            continue
+        raw_entity = _bounded(item.get("entity"), 240) or None
+        candidates = [
+            (index, claim) for index, claim in enumerate(effective_claims)
+            if index in unused_effective
+            and str(claim.get("canonical_field") or "") == field
+        ]
+        matched_pair = next((
+            (index, claim) for index, claim in candidates
+            if raw_entity and claim.get("entity")
+            and _same_academic_entity(claim.get("entity"), raw_entity)
+        ), None)
+        if matched_pair is None and not raw_entity and candidates:
+            matched_pair = candidates[0]
+        if matched_pair is not None:
+            unused_effective.discard(matched_pair[0])
+            matched = matched_pair[1]
+        else:
+            matched = None
+        safe_entity = (
+            _bounded(matched.get("entity"), 240) or None
+            if isinstance(matched, dict) else None
+        )
+        if raw_entity and _norm(raw_entity) in safe_entities:
+            safe_entity = raw_entity
+        safe_query = (
+            _bounded(matched.get("refined_query"), 800) or None
+            if isinstance(matched, dict) else None
+        )
+        if not safe_query:
+            safe_query = (
+                _bounded(effective.get("standalone_query"), 800)
+                or _bounded(item.get("surface_text"), 500)
+                or None
+            )
         result.append({
             "surface_text": _bounded(item.get("surface_text"), 500),
             "canonical_field": field,
-            "entity": _bounded(item.get("entity"), 240) or None,
+            "entity": safe_entity,
             "answer_type": _bounded(item.get("answer_type"), 80) or "text",
-            "refined_query": _bounded(item.get("refined_query"), 800) or None,
+            "refined_query": safe_query,
             "confidence": confidence,
         })
     return result
@@ -268,10 +354,11 @@ def _apply_field_authority(
         for value in (raw_model.get("requested_fields") or [])
         if str(value) in _ALLOWED_FIELDS
     ]
-    raw_claims = _valid_model_claims(raw_model)
+    raw_claims = _valid_model_claims(raw_model, semantic)
     raw_operation = str(raw_model.get("operation") or "")
     raw_domains = [
-        str(value) for value in (raw_model.get("domains") or []) if str(value)
+        str(value) for value in (raw_model.get("domains") or [])
+        if str(value) in CANONICAL_DOMAINS
     ]
     if not raw_fields and not raw_claims:
         return {
@@ -303,11 +390,38 @@ def _apply_field_authority(
     }
 
 
-def _academic_history_anchor_is_valid(semantic: dict[str, Any]) -> bool:
+def _history_subject_is_model_grounded(semantic: dict[str, Any]) -> bool:
     contract = semantic.get("semantic_contract")
-    if not isinstance(contract, dict) or contract.get("action") != "history":
-        return True
+    return bool(
+        isinstance(contract, dict)
+        and (
+            contract.get("action") == "history"
+            or (
+                contract.get("action") == "model"
+                and contract.get("model_grounding_source") == "history"
+            )
+        )
+    )
+
+
+def _canonical_history_academic_value(value: Any) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
     vocabulary = name_vocabulary.installed()
+    exact = vocabulary.resolve(text)
+    if exact:
+        return vocabulary.official_name(text) or exact
+    contained = vocabulary.longest_name_in(text)
+    if not contained:
+        return None
+    spellings = vocabulary.spellings_of(contained)
+    return spellings[0] if spellings else contained
+
+
+def _academic_history_anchor_is_valid(semantic: dict[str, Any]) -> bool:
+    if not _history_subject_is_model_grounded(semantic):
+        return True
     entities = _semantic_entities(semantic)
     values = [
         str(entities.get(key) or "").strip()
@@ -321,40 +435,60 @@ def _academic_history_anchor_is_valid(semantic: dict[str, Any]) -> bool:
     )
     if not values:
         return True
-    return any(
-        vocabulary.resolve(value) or vocabulary.longest_name_in(value)
-        for value in values
-    )
+    return all(_canonical_history_academic_value(value) for value in values)
 
 
 def _strip_invalid_history_academic_anchor(semantic: dict[str, Any]) -> bool:
-    if _academic_history_anchor_is_valid(semantic):
+    if not _history_subject_is_model_grounded(semantic):
         return False
     entities = _semantic_entities(semantic)
     rejected = []
+    accepted = []
     for key in ("faculty", "program"):
         value = str(entities.get(key) or "").strip()
-        if value:
+        if not value:
+            continue
+        canonical = _canonical_history_academic_value(value)
+        if canonical:
+            entities[key] = canonical
+            accepted.append(canonical)
+        else:
             rejected.append(value)
             entities.pop(key, None)
     semantic["entities"] = entities
     for item in semantic.get("claims") or []:
         if isinstance(item, dict) and item.get("entity"):
-            rejected.append(str(item["entity"]))
-            item["entity"] = None
+            value = str(item["entity"])
+            canonical = _canonical_history_academic_value(value)
+            if canonical:
+                item["entity"] = canonical
+                accepted.append(canonical)
+            else:
+                rejected.append(value)
+                item["entity"] = None
     filters = dict(semantic.get("metadata_filters") or {})
-    filters.pop("faculty", None)
-    filters.pop("program", None)
+    for key in ("faculty", "program"):
+        value = str(filters.get(key) or "").strip()
+        if not value:
+            continue
+        canonical = _canonical_history_academic_value(value)
+        if canonical:
+            filters[key] = canonical
+            accepted.append(canonical)
+        else:
+            rejected.append(value)
+            filters.pop(key, None)
     semantic["metadata_filters"] = filters
     contract = semantic.get("semantic_contract")
-    if isinstance(contract, dict):
+    if isinstance(contract, dict) and not accepted:
         contract["action"] = "none"
         contract["model_subject_valid"] = False
         contract["subject_kind"] = None
-    semantic.setdefault("semantic_slot_contract", {})[
-        "rejected_history_academic_anchor"
-    ] = list(dict.fromkeys(rejected))
-    return True
+    if rejected:
+        semantic.setdefault("semantic_slot_contract", {})[
+            "rejected_history_academic_anchor"
+        ] = list(dict.fromkeys(rejected))
+    return bool(rejected)
 
 
 def _is_result_set_reference(question: str) -> bool:
@@ -437,8 +571,13 @@ def _result_set_query(active: dict[str, Any], operation: str) -> str:
 
 def _apply_referenced_result_set(
     semantic: dict[str, Any], *, question: str, recent_dialogue: Any,
+    explicit_slots: dict[str, Any],
 ) -> dict[str, Any] | None:
     if not _is_result_set_reference(question):
+        return None
+    current_fields = _requested_fields(semantic, include_general=True)
+    specific_fields = current_fields - {"general"}
+    if specific_fields and not specific_fields <= {"programs", "faculties"}:
         return None
     active = _latest_active_result_set(recent_dialogue)
     if not active:
@@ -450,6 +589,12 @@ def _apply_referenced_result_set(
         question, str(semantic.get("operation") or "list")
     )
     filters = dict(active.get("filters") or {})
+    filters.update({
+        key: value for key, value in explicit_slots.items()
+        if key in {"rate", "branch", "degree_level"}
+        and value not in (None, "")
+    })
+    active = {**active, "filters": filters}
     entity = str(active.get("entity") or "").strip() or None
     entity_kind = str(active.get("entity_kind") or "").strip() or None
     semantic["context_mode"] = "followup"
@@ -544,6 +689,8 @@ def _history_dependencies(
     semantic_followup = str(semantic.get("context_mode") or "") in {
         "followup", "correction", "assistant_reference",
     }
+    degree_reference = bool(_DEGREE_REFERENCE_RE.search(_norm(question)))
+    rate_reference = bool(_RATE_REFERENCE_RE.search(_norm(question)))
     if referenced_result_set:
         filters = dict(referenced_result_set.get("filters") or {})
         return {
@@ -556,12 +703,14 @@ def _history_dependencies(
     return {
         "entity": not explicit_subject and reference,
         "rate": operation == "eligibility"
-        and _explicit_rate(question) is None and semantic_followup,
+        and _explicit_rate(question) is None and semantic_followup
+        and (rate_reference or (reference and not explicit_subject)),
         "branch": bool(fields & _ADMISSION_FIELDS)
         and _explicit_branch(question) is None and semantic_followup
-        and (reference or operation == "eligibility"),
+        and reference and not explicit_subject,
         "degree_level": _explicit_degree(question) is None and semantic_followup
-        and reference and bool(fields & {"programs", "fee", "admission_cutoff"}),
+        and (degree_reference or (reference and not explicit_subject))
+        and bool(fields & {"programs", "fee", "admission_cutoff"}),
         "referenced_set": False,
     }
 
@@ -630,26 +779,46 @@ def reconcile_semantic_slots(
     semantic["entities"] = entities
     referenced_result_set = _apply_referenced_result_set(
         semantic, question=question, recent_dialogue=recent_dialogue or [],
+        explicit_slots=explicit_slots,
     )
-    subject = _current_subject(question)
     role, role_source = _role_hint(question)
+    observed_subject = _current_subject(question, role=role)
+    comparison_mode = str(semantic.get("operation") or "") == "compare"
+    subject = None if comparison_mode else observed_subject
+    operation_correction = None
+    if (
+        subject
+        and role == "program"
+        and _requested_fields(semantic) == {"programs"}
+        and str(semantic.get("operation") or "") in {"list", "count"}
+        and _PROGRAM_DEFINITION_RE.search(_norm(question))
+    ):
+        operation_correction = {
+            "from": str(semantic.get("operation") or ""),
+            "to": "lookup",
+            "source": "current_singular_program_wording",
+        }
+        semantic["operation"] = "lookup"
     if subject:
         _set_subject_role(semantic, subject=subject, role=role)
     dependencies = _history_dependencies(
         semantic,
         question=question,
-        explicit_subject=subject,
+        explicit_subject=observed_subject,
         referenced_result_set=referenced_result_set,
     )
     self_contained = not any(dependencies.values())
-    if subject and self_contained:
+    if observed_subject and self_contained:
         semantic["context_mode"] = "independent"
-        semantic["standalone_query"] = _safe_current_query(
-            question, subject=subject, role=role, semantic=semantic,
-        )
-        for claim in semantic.get("claims") or []:
-            if isinstance(claim, dict):
-                claim["refined_query"] = semantic["standalone_query"]
+        if subject:
+            semantic["standalone_query"] = _safe_current_query(
+                question, subject=subject, role=role, semantic=semantic,
+            )
+            for claim in semantic.get("claims") or []:
+                if isinstance(claim, dict):
+                    claim["refined_query"] = semantic["standalone_query"]
+        elif comparison_mode:
+            semantic["standalone_query"] = _bounded(question, 1200)
     active_result_set = referenced_result_set or _annotate_active_result_set(
         semantic, explicit_slots=explicit_slots, subject=subject, role=role,
     )
@@ -662,7 +831,8 @@ def reconcile_semantic_slots(
     contract = dict(existing_contract) if isinstance(existing_contract, dict) else {}
     contract.update({
         "version": "semantic-slot-contract-v2",
-        "explicit_current_subject": bool(subject),
+        "explicit_current_subject": bool(observed_subject),
+        "observed_current_subject": observed_subject,
         "subject": subject,
         "role_hint": role,
         "role_source": role_source,
@@ -671,12 +841,19 @@ def reconcile_semantic_slots(
         "history_dependency": dependencies,
         "self_contained": self_contained,
         "field_authority": field_authority,
+        "operation_correction": operation_correction,
     })
     if active_result_set:
         contract["active_result_set"] = active_result_set
     if referenced_result_set:
         contract["referenced_result_set"] = referenced_result_set
     semantic["semantic_slot_contract"] = contract
+    set_contract = semantic.get("semantic_set_contract")
+    if (
+        isinstance(set_contract, dict)
+        and not (_requested_fields(semantic, include_general=True) & {"programs", "faculties"})
+    ):
+        set_contract.pop("active_set", None)
     return semantic
 
 
@@ -940,6 +1117,12 @@ def install_semantic_slot_contract(chatbot_module: Any) -> None:
             active = contract.get("active_result_set")
             if isinstance(active, dict):
                 summary["active_result_set"] = dict(active)
+            elif not (
+                _requested_fields(semantic, include_general=True)
+                & {"programs", "faculties"}
+            ):
+                summary.pop("active_result_set", None)
+                summary.pop("active_set", None)
             return summary
         chatbot_module.semantic_planning_summary = summary_wrapped
     original_merge = getattr(chatbot_module, "merge_planning_summary", None)

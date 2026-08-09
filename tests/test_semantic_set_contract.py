@@ -6,6 +6,7 @@ from app.semantic_set_contract import (
     _complete_program_set,
     _reconcile_plan,
     _repair_complete_set_answer,
+    install_semantic_set_contract,
 )
 
 
@@ -211,3 +212,60 @@ def test_complete_set_answer_keeps_consistent_count():
 
     assert changed is False
     assert repaired == answer
+
+
+def test_complete_set_repair_does_not_replace_compound_answer():
+    complete_chunk = """[مجموعة مهيكلة كاملة|programs]
+الكلية: الهندسة
+المرحلة: بكالوريوس
+عدد البرامج الفريدة: 3
+البرامج:
+- أ
+- ب
+- ج"""
+    prepared = {
+        "chunks": [complete_chunk],
+        "retrieval_metadata": {
+            "query_plan": {
+                "expected_answer_type": "number",
+                "claims": [
+                    {"canonical_field": "programs"},
+                    {"canonical_field": "fee"},
+                ],
+            }
+        },
+    }
+    answer = "عددها 13، ورسوم الساعة 20 دينارًا."
+
+    repaired, changed = _repair_complete_set_answer(answer, prepared=prepared)
+
+    assert changed is False
+    assert repaired == answer
+
+
+def test_complete_set_search_keeps_other_compound_claim_evidence():
+    class FakeBot:
+        def __init__(self):
+            self._uploaded = _FakeStore()
+            self.original_calls = 0
+
+        def _search_claims_for_plan(self, plan, top_k, allowed_collections=None):
+            self.original_calls += 1
+            return ["رسوم هندسة الحاسوب: 25 دينارًا"]
+
+    module = SimpleNamespace(IUGChatbot=FakeBot)
+    install_semantic_set_contract(module)
+    bot = module.IUGChatbot()
+    plan = _plan(
+        _claim(field="programs", entity="الهندسة", answer_type="count"),
+        _claim(field="fee", entity="هندسة الحاسوب", answer_type="money"),
+    )
+    plan.entities["degree_level"] = "bachelor"
+    for claim in plan.claims:
+        claim.scope["degree_level"] = "bachelor"
+
+    chunks = bot._search_claims_for_plan(plan, 8, None)
+
+    assert any(chunk.startswith("[مجموعة مهيكلة كاملة|programs]") for chunk in chunks)
+    assert "رسوم هندسة الحاسوب: 25 دينارًا" in chunks
+    assert bot.original_calls == 1

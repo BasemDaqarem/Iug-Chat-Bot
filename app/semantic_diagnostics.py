@@ -7,15 +7,18 @@ This module never changes planner/retrieval/answer decisions. It captures:
 - a redacted summary of the conversation context actually supplied to the
   semantic planner.
 
-Free text is represented only by length + SHA-256 fingerprints.
+Free text is represented only by length + keyed HMAC-SHA256 fingerprints.
 """
 
 from __future__ import annotations
 
 from functools import wraps
 import hashlib
+import hmac
 import json
 from typing import Any
+
+from app import config
 
 
 _TEXT_LIMIT = 4000
@@ -35,7 +38,14 @@ def _fingerprint(value: Any) -> dict[str, Any] | None:
     bounded = text[:_TEXT_LIMIT]
     return {
         "chars": len(text),
-        "sha256": hashlib.sha256(bounded.encode("utf-8")).hexdigest(),
+        # Keep the compatibility key name while making low-entropy values
+        # (rate/branch/entity names) resistant to offline dictionary reversal.
+        "sha256": hmac.new(
+            config.JWT_SECRET.encode("utf-8"),
+            b"semantic-diagnostic-v1\x00" + bounded.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest(),
+        "fingerprint_scheme": "hmac-sha256-v1",
         "truncated_for_hash": len(text) > len(bounded),
     }
 

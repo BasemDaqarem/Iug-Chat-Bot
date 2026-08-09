@@ -6,6 +6,7 @@ this class only orchestrates.
 """
 
 import hashlib
+import hmac
 import json
 import re
 import time
@@ -216,6 +217,95 @@ def _allow_unbounded_admission_textual_support(
     unfiltered admission-table questions still need their narrative evidence.
     """
     return targeted_digest or rate is None
+
+
+_VERIFIED_COMPLETE_SET_PREFIXES = (
+    "[مجموعة قبول مهيكلة كاملة|eligible_programs]",
+    "[مجموعة مهيكلة كاملة|programs]",
+)
+
+
+def _merge_admission_evidence(
+    previous_chunks: list[str],
+    digest_chunk: str,
+    textual_support: list[str],
+    fee_evidence: list[str],
+    other_evidence: list[str],
+) -> list[str]:
+    """Replace legacy admission evidence without erasing exact set results.
+
+    Exact structured enumeration runs before this legacy digest block.  Its
+    sentinel must stay ahead of lower-priority narrative evidence so count and
+    list generation continue to use the same verified result set.
+    """
+    complete_sets = [
+        chunk for chunk in previous_chunks
+        if str(chunk).startswith(_VERIFIED_COMPLETE_SET_PREFIXES)
+    ]
+    return list(dict.fromkeys([
+        *complete_sets,
+        digest_chunk,
+        *textual_support,
+        *fee_evidence,
+        *other_evidence,
+    ]))
+
+
+_TRACE_FREE_TEXT_KEYS = {
+    "question", "original_question", "standalone_query",
+    "retrieval_question", "retrieval_query", "refined_query",
+    "surface_text", "entity", "reference", "active_topic", "subject",
+    "observed_current_subject", "resolved_entity", "clarification_question",
+    "context_used", "direct_answer",
+}
+_TRACE_FREE_TEXT_COLLECTION_KEYS = {
+    "comparison_entities", "entity_candidates", "unresolved_clauses",
+    "rejected_history_academic_anchor", "entity_terms",
+}
+_TRACE_SENSITIVE_MAPPING_KEYS = {
+    "entities", "metadata_filters", "filters", "current_explicit_slots",
+    "active_academic_constraints", "semantic_metadata_filters",
+    "context_only_entities",
+}
+
+
+def _trace_pseudonym(value: object, *, purpose: str, length: int = 64) -> str:
+    digest = hmac.new(
+        config.JWT_SECRET.encode("utf-8"),
+        f"rag-trace:{purpose}\x00{value}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return digest[:length]
+
+
+def _redact_trace_payload(value, replacement: str):
+    """Recursively redact free text while retaining diagnostic structure."""
+    if isinstance(value, dict):
+        result = {}
+        for raw_key, item in value.items():
+            key = str(raw_key)
+            if key in _TRACE_FREE_TEXT_KEYS:
+                result[raw_key] = (
+                    replacement if item not in (None, "", [], {}) else item
+                )
+            elif key in _TRACE_FREE_TEXT_COLLECTION_KEYS:
+                result[raw_key] = (
+                    [replacement] if item else item
+                )
+            elif key in _TRACE_SENSITIVE_MAPPING_KEYS and isinstance(item, dict):
+                result[raw_key] = {
+                    child_key: replacement
+                    for child_key, child_value in item.items()
+                    if child_value not in (None, "")
+                }
+            else:
+                result[raw_key] = _redact_trace_payload(item, replacement)
+        return result
+    if isinstance(value, list):
+        return [_redact_trace_payload(item, replacement) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_trace_payload(item, replacement) for item in value)
+    return value
 
 
 class IUGChatbot:
@@ -2204,7 +2294,7 @@ class IUGChatbot:
         privacy_trace = query_plan.get("intent") == "privacy"
         standalone_query = query_plan.get("standalone_query")
         standalone_query_hash = (
-            hashlib.sha256(str(standalone_query).encode("utf-8")).hexdigest()
+            _trace_pseudonym(standalone_query, purpose="standalone-query")
             if standalone_query else None
         )
         if standalone_query and (
@@ -2220,6 +2310,11 @@ class IUGChatbot:
                     query_plan[key] = standalone_query
             if privacy_trace:
                 query_plan["entities"] = {}
+        if privacy_trace or not config.TRACE_INCLUDE_QUERY_TEXT:
+            query_plan = _redact_trace_payload(
+                query_plan,
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            )
         scope_value = (
             "*" if allowed_collections is None
             else "\x00".join(sorted(allowed_collections))
@@ -2235,15 +2330,15 @@ class IUGChatbot:
             "index_version": prepared_metadata.get(
                 "index_version", self.index_version
             ),
-            "session_id_hash": hashlib.sha256(
-                str(session_id).encode("utf-8")
-            ).hexdigest()[:16],
-            "question_hash": hashlib.sha256(
-                question.encode("utf-8")
-            ).hexdigest(),
-            "access_scope_hash": hashlib.sha256(
-                scope_value.encode("utf-8")
-            ).hexdigest()[:16],
+            "session_id_hash": _trace_pseudonym(
+                session_id, purpose="session", length=16
+            ),
+            "question_hash": _trace_pseudonym(
+                question, purpose="question"
+            ),
+            "access_scope_hash": _trace_pseudonym(
+                scope_value, purpose="access-scope", length=16
+            ),
             "context_mode": query_plan.get("context_mode"),
             "standalone_query": standalone_query,
             "standalone_query_hash": standalone_query_hash,
@@ -2253,7 +2348,12 @@ class IUGChatbot:
             "candidate_ids_after_rerank": after_rerank,
             "selected_evidence_ids": evidence_ids,
             "structured_fields": contract.get("resolved_fields", []),
-            "claim_coverage": contract.get("claim_coverage", {}),
+            "claim_coverage": _redact_trace_payload(
+                contract.get("claim_coverage", {}),
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            ) if (privacy_trace or not config.TRACE_INCLUDE_QUERY_TEXT) else contract.get(
+                "claim_coverage", {}
+            ),
             "evidence_coverage_complete": contract.get(
                 "coverage_complete", contract.get("sufficient", False)
             ),
@@ -2279,10 +2379,16 @@ class IUGChatbot:
             "semantic_planner_mode": prepared_metadata.get(
                 "semantic_planner_mode"
             ),
-            "semantic_planner_comparison": prepared_metadata.get(
+            "semantic_planner_comparison": _redact_trace_payload(
+                prepared_metadata.get("semantic_planner_comparison", {}),
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            ) if (privacy_trace or not config.TRACE_INCLUDE_QUERY_TEXT) else prepared_metadata.get(
                 "semantic_planner_comparison", {}
             ),
-            "direct_answer_route": prepared_metadata.get(
+            "direct_answer_route": _redact_trace_payload(
+                prepared_metadata.get("direct_answer", {}),
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            ) if (privacy_trace or not config.TRACE_INCLUDE_QUERY_TEXT) else prepared_metadata.get(
                 "direct_answer", {}
             ),
             "answer_validation": {
@@ -2462,7 +2568,7 @@ class IUGChatbot:
                 prepared_metadata = (
                     (prepared or {}).get("retrieval_metadata", {})
                 )
-                details.setdefault("retrieval_metadata", {
+                safe_retrieval_metadata = {
                     key: prepared_metadata.get(key)
                     for key in (
                         "registration_stage",
@@ -2479,7 +2585,20 @@ class IUGChatbot:
                         "rerank_status",
                     )
                     if key in prepared_metadata
-                })
+                }
+                if (
+                    plan_intent := (
+                        (prepared_metadata.get("query_plan") or {}).get("intent")
+                        if isinstance(prepared_metadata.get("query_plan"), dict)
+                        else None
+                    )
+                ) == "privacy" or not config.TRACE_INCLUDE_QUERY_TEXT:
+                    safe_retrieval_metadata = _redact_trace_payload(
+                        safe_retrieval_metadata,
+                        "[redacted:privacy]"
+                        if plan_intent == "privacy" else "[redacted:config]",
+                    )
+                details.setdefault("retrieval_metadata", safe_retrieval_metadata)
             raise
 
         events = retrieval.end_trace(trace_token)
@@ -3396,11 +3515,12 @@ class IUGChatbot:
                                     for marker in _fee_markers
                                 )
                             ]
-                    relevant_chunks = (
-                        [digest_chunk]
-                        + list(dict.fromkeys(textual_support))
-                        + list(dict.fromkeys(focused_fee_evidence))
-                        + other_evidence
+                    relevant_chunks = _merge_admission_evidence(
+                        relevant_chunks,
+                        digest_chunk,
+                        textual_support,
+                        focused_fee_evidence,
+                        other_evidence,
                     )
                 elif focused:
                     # When a large admission collection is bounded to a

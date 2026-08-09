@@ -47,9 +47,14 @@ _CONVERSATIONAL_TOKENS = _REFERENCE_TOKENS | _CATEGORY_TOKENS | {
     normalize_arabic(value)
     for value in {
         "وضح", "وضحلي", "وضحها", "اشرح", "اشرحلي", "كمل", "اكمل",
-        "غلط", "صح", "طيب", "تمام", "ليش", "كيف", "شو", "ايش", "ما",
+        "غلط", "صح", "طيب", "تمام", "ليش", "كيف", "شو", "ايش", "ما", "كم",
         "قصدي", "يعني", "زيادة", "بزيادة",
+        "بصراحة", "صراحة", "عندي", "عنا", "سؤال", "استفسار",
+        "حاب", "حابة", "بدي", "اسأل", "اسالك", "سؤالي",
     }
+}
+_STRICT_ACADEMIC_CLAIM_FIELDS = {
+    "programs", "faculties", "fee", "admission_cutoff", "branch",
 }
 _PROMPT_ADDENDUM = """
 عقد Semantic إلزامي:
@@ -134,14 +139,18 @@ def _grounded_subject(
         return None
     canonical = _vocabulary_subject(text)
     if canonical:
-        return canonical
-    normalized = normalize_arabic(text)
-    if any(
-        normalized in normalize_arabic(reference)
-        for reference in reference_texts
-        if str(reference or "").strip()
-    ):
-        return text, None
+        vocabulary = name_vocabulary.installed()
+        candidate_key = vocabulary.resolve(text)
+        for reference in reference_texts:
+            if not str(reference or "").strip():
+                continue
+            if normalize_arabic(text) in normalize_arabic(reference):
+                return canonical
+            if candidate_key and vocabulary.longest_name_in(reference) == candidate_key:
+                return canonical
+    # Literal occurrence in a question/history is not academic grounding: a
+    # provider can copy any conversational span and call it an entity.  Only a
+    # corpus-backed vocabulary subject may enter faculty/program authority.
     return None
 
 
@@ -218,7 +227,11 @@ def _valid_history_anchors(
         # subject; skip it so it cannot hide the last real subject.  A
         # substantive independent turn with no resolved subject is a barrier:
         # never resurrect an older topic through it.
-        if user_text and not _question_needs_reference(user_text):
+        if (
+            user_text
+            and not _question_needs_reference(user_text)
+            and not _invalid_reference_surface(user_text)
+        ):
             break
     return result
 
@@ -238,18 +251,20 @@ def _model_subject(
     *,
     question: str,
     history_texts: list[str],
-) -> tuple[str, str | None] | None:
+) -> tuple[str, str | None, str] | None:
     """A model subject must be current-grounded, or history-grounded on a reference."""
     allow_history = _question_needs_reference(question) or str(
         parsed.get("context_mode") or ""
     ) in {"followup", "correction", "assistant_reference"}
 
-    def validate(value: Any) -> tuple[str, str | None] | None:
+    def validate(value: Any) -> tuple[str, str | None, str] | None:
         current = _grounded_subject(value, reference_texts=[question])
         if current:
-            return current
+            return current[0], current[1], "current"
         if allow_history:
-            return _grounded_subject(value, reference_texts=history_texts)
+            history = _grounded_subject(value, reference_texts=history_texts)
+            if history:
+                return history[0], history[1], "history"
         return None
 
     resolution = parsed.get("reference_resolution")
@@ -263,8 +278,12 @@ def _model_subject(
         for key in _TEXTUAL_ENTITY_KEYS:
             candidate = validate(entities.get(key))
             if candidate:
-                value, kind = candidate
-                return value, kind or (key if key in {"faculty", "program"} else None)
+                value, kind, grounding_source = candidate
+                return (
+                    value,
+                    kind or (key if key in {"faculty", "program"} else None),
+                    grounding_source,
+                )
 
     for item in parsed.get("claims") or []:
         if not isinstance(item, dict):
@@ -387,7 +406,11 @@ def _strip_invalid_entities(result: dict[str, Any]) -> None:
     entities = dict(result.get("entities") or {})
     for key in _TEXTUAL_ENTITY_KEYS:
         value = entities.get(key)
-        if value and _invalid_reference_surface(value):
+        strict_academic = key in {"faculty", "program"}
+        if value and (
+            _invalid_reference_surface(value)
+            or (strict_academic and not _vocabulary_subject(value))
+        ):
             entities.pop(key, None)
     result["entities"] = entities
 
@@ -395,7 +418,14 @@ def _strip_invalid_entities(result: dict[str, Any]) -> None:
         if not isinstance(item, dict):
             continue
         value = item.get("entity")
-        if value and _invalid_reference_surface(value):
+        field = str(item.get("canonical_field") or "")
+        if value and (
+            _invalid_reference_surface(value)
+            or (
+                field in _STRICT_ACADEMIC_CLAIM_FIELDS
+                and not _vocabulary_subject(value)
+            )
+        ):
             item["entity"] = None
             # Do not keep the rejected pseudo-entity hidden in the query.
             item["refined_query"] = None
@@ -403,7 +433,10 @@ def _strip_invalid_entities(result: dict[str, Any]) -> None:
     filters = dict(result.get("metadata_filters") or {})
     for key in ("faculty", "program"):
         value = filters.get(key)
-        if value and _invalid_reference_surface(value):
+        if value and (
+            _invalid_reference_surface(value)
+            or not _vocabulary_subject(value)
+        ):
             filters.pop(key, None)
     if filters or "metadata_filters" in result:
         result["metadata_filters"] = filters
@@ -493,10 +526,11 @@ def _reconcile(
 
     subject: tuple[str, str | None] | None = None
     source = "none"
+    model_grounding_source = model[2] if model else None
     if current:
         subject, source = current, "current_canonical"
     elif model:
-        subject, source = model, "model"
+        subject, source = (model[0], model[1]), "model"
     elif history:
         subject, source = history, "history"
 
@@ -516,6 +550,7 @@ def _reconcile(
         "reference_required": _question_needs_reference(question),
         "current_canonical_subject": bool(current),
         "model_subject_valid": bool(model),
+        "model_grounding_source": model_grounding_source,
         "valid_history_anchor_count": len(anchors),
         "subject_kind": subject[1] if subject else None,
     }

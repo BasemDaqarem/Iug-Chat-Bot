@@ -107,6 +107,10 @@ def _concept_from_question(question: str) -> str | None:
 def _is_advantage_reference(question: str) -> bool:
     text = _norm(question)
     tokens = set(tokenize(text))
+    tokens.update(
+        token[1:] for token in tuple(tokens)
+        if token.startswith("و") and len(token) > 3
+    )
     if tokens & {_norm(value) for value in _PROGRAM_MARKERS}:
         return False
     if "مميزات" in text or "مزايا" in text or "مميزاتها" in text:
@@ -133,7 +137,9 @@ def _latest_active_concept(recent_dialogue: Any) -> dict[str, Any] | None:
         if found:
             return found
         text = _norm(item.get("text"))
-        if text and any(_norm(value) in text for value in _PROGRAM_MARKERS):
+        if text:
+            # An active concept is turn-local state, not a global session tag.
+            # Any intervening substantive user turn is a topic barrier.
             break
     return None
 
@@ -171,6 +177,20 @@ def _apply_general_reference(
         return
 
     if not _is_advantage_reference(question):
+        return
+    current_fields = {
+        str(value)
+        for value in (semantic.get("requested_fields") or [])
+        if str(value)
+    }
+    current_fields.update(
+        str(item.get("canonical_field") or "")
+        for item in (semantic.get("claims") or [])
+        if isinstance(item, dict) and str(item.get("canonical_field") or "")
+    )
+    if current_fields - {"general", "institution_type"}:
+        # «في رسوم زيادة؟» has a current explicit field; «زيادة» must not
+        # resurrect the older advantages concept and overwrite that field.
         return
     active = _latest_active_concept(recent_dialogue)
     if not active:
@@ -255,20 +275,18 @@ def _eligible_fact_rows(
     degree: str | None,
     allowed_collections: set[str] | None,
 ) -> list[dict[str, Any]]:
-    eligible = []
+    candidates = []
     for fact in facts or ():
         if allowed_collections is not None and fact.source not in allowed_collections:
             continue
         if not _degree_matches(degree, fact.degree):
             continue
-        if not _branch_matches(branch, fact.branches):
-            continue
         if _norm(fact.program) in {"عام", "general"}:
             continue
-        eligible.append(fact)
+        candidates.append(fact)
 
     grouped: dict[tuple[str, str, str], list[Any]] = {}
-    for fact in eligible:
+    for fact in candidates:
         key = (_norm(fact.faculty), _norm(fact.program), _norm(fact.degree))
         grouped.setdefault(key, []).append(fact)
 
@@ -282,6 +300,15 @@ def _eligible_fact_rows(
                 fact for fact in explicit_years
                 if _year_key(fact.effective_year) == latest
             ]
+        # Branch policy belongs to the selected effective version. Filtering
+        # first would resurrect an older row merely because that historical
+        # version allowed the requested branch.
+        selected = [
+            fact for fact in selected
+            if _branch_matches(branch, fact.branches)
+        ]
+        if not selected:
+            continue
         threshold = max(float(fact.min_percentage) for fact in selected)
         if float(rate) < threshold:
             continue
@@ -338,13 +365,27 @@ def _filtered_eligible_program_set(
 
     store = getattr(bot, "_uploaded", None)
     catalog = getattr(store, "_admissions", None)
-    facts = getattr(catalog, "facts", ())
+    if catalog is None:
+        return None
+    facts = tuple(getattr(catalog, "facts", ()) or ())
+    if not facts:
+        # An unavailable/unbuilt catalogue is not a verified empty result set.
+        return None
+    authorized_facts = tuple(
+        fact for fact in facts
+        if allowed_collections is None
+        or str(getattr(fact, "source", "")) in allowed_collections
+    )
+    if not authorized_facts:
+        # Likewise, RBAC may leave this principal with no enumerable source.
+        # Do not turn that absence of evidence into a categorical zero result.
+        return None
     rows = _eligible_fact_rows(
-        facts,
+        authorized_facts,
         rate=rate_value,
         branch=str(branch) if branch else None,
         degree=str(degree) if degree else None,
-        allowed_collections=allowed_collections,
+        allowed_collections=None,
     )
 
     lines = [
@@ -512,10 +553,66 @@ def _filtered_set_answer(exact: dict[str, Any], question: str) -> str:
 
 
 def _coverage_complete(prepared: Any) -> bool:
-    if _verified_set(prepared):
-        return True
     contract = _evidence_contract(prepared)
-    return bool(contract.get("coverage_complete", contract.get("sufficient", False)))
+    plan = _query_plan(prepared)
+    hard_fields = _hard_fields(plan)
+    if not hard_fields:
+        return False
+    exact = _verified_set(prepared)
+    covered_by_set = (
+        {"programs"}
+        if exact and exact.get("kind") in {"programs", "eligible_programs"}
+        else set()
+    )
+    required_set_fields = hard_fields & {"programs", "faculties"}
+    if required_set_fields - covered_by_set:
+        # A Top-K evidence map may cover every returned chunk, but it cannot
+        # prove that a requested list/count is exhaustive.
+        return False
+    remaining = hard_fields - covered_by_set
+    if not remaining:
+        return bool(hard_fields & covered_by_set)
+    if contract.get("contradictions") or contract.get("unresolved_clauses"):
+        return False
+
+    claim_coverage = contract.get("claim_coverage")
+    if isinstance(claim_coverage, dict) and claim_coverage:
+        by_field: dict[str, list[bool]] = {}
+        for value in claim_coverage.values():
+            if not isinstance(value, dict):
+                continue
+            field = str(value.get("canonical_field") or "")
+            if field in remaining:
+                by_field.setdefault(field, []).append(bool(value.get("resolved")))
+        if any(not all(values) for values in by_field.values()):
+            return False
+        if remaining <= set(by_field):
+            return all(all(by_field[field]) for field in remaining)
+    resolved = {
+        str(value) for value in (contract.get("resolved_fields") or [])
+    }
+    if remaining <= resolved:
+        return True
+    return bool(contract.get(
+        "coverage_complete", contract.get("sufficient", False)
+    ))
+
+
+def _object_claim_fields(plan: Any) -> set[str]:
+    return {
+        str(getattr(claim, "canonical_field", "") or "")
+        for claim in (getattr(plan, "claims", []) or [])
+        if str(getattr(claim, "canonical_field", "") or "")
+    }
+
+
+def _programs_only_plan(plan: dict[str, Any]) -> bool:
+    fields = {
+        str(claim.get("canonical_field") or "")
+        for claim in (plan.get("claims") or [])
+        if isinstance(claim, dict) and str(claim.get("canonical_field") or "")
+    }
+    return fields == {"programs"}
 
 
 def _hard_fields(plan: dict[str, Any]) -> set[str]:
@@ -707,6 +804,18 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
             question = str(kwargs.get("question") or "")
             if (
                 isinstance(semantic, dict)
+                and (
+                    str(semantic.get("decision") or "") == "clarify"
+                    or bool(semantic.get("needs_clarification"))
+                )
+            ):
+                kwargs = dict(kwargs)
+                kwargs["enabled"] = False
+                _runtime(semantic)[
+                    "direct_route_blocked_by_clarification"
+                ] = True
+            if (
+                isinstance(semantic, dict)
                 and semantic.get("scope") == "outside_university"
                 and semantic.get("context_mode") == "independent"
                 and not question_claims_this_university(question)
@@ -742,7 +851,12 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                     self, plan, allowed_collections
                 )
                 if exact is not None:
-                    return [exact]
+                    if _object_claim_fields(plan) == {"programs"}:
+                        return [exact]
+                    values = original_search(
+                        self, plan, top_k, allowed_collections
+                    )
+                    return list(dict.fromkeys([exact, *values]))
                 return original_search(
                     self, plan, top_k, allowed_collections
                 )
@@ -761,7 +875,7 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                     (prepared or {}).get("chunks", [])
                     if isinstance(prepared, dict) else []
                 )
-                if exact:
+                if exact and _programs_only_plan(plan):
                     return (
                         _filtered_set_answer(exact, question),
                         None,
@@ -811,8 +925,6 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                 completeness = _prepare_set_completeness(prepared)
                 if completeness:
                     summary["set_completeness"] = completeness
-                    summary["evidence_coverage_complete"] = True
-                    summary["evidence_sufficient"] = True
                 metadata = (
                     (prepared or {}).get("retrieval_metadata", {})
                     if isinstance(prepared, dict) else {}
@@ -827,6 +939,7 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                                 "version", "scope_stabilization",
                                 "reference_resolution",
                                 "clarification_propagated",
+                                "direct_route_blocked_by_clarification",
                                 "ignored_history_university_context_for_direct_route",
                             }
                         }

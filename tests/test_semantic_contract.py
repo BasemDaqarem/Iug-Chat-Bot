@@ -1,11 +1,38 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app import name_vocabulary
 from app.semantic_contract import (
     _invalid_reference_surface,
     _valid_history_anchors,
     install_semantic_contract,
 )
+
+
+@pytest.fixture(autouse=True)
+def _install_contract_vocabulary():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "هندسة الحاسوب",
+            },
+            "data": {
+                "faculty_name": "كلية الهندسة",
+                "program_name": "هندسة الحاسوب",
+            },
+        },
+        {
+            "scope": {"program": "التحويل الداخلي"},
+            "data": {"program_name": "التحويل الداخلي"},
+        },
+    ]))
+    try:
+        yield
+    finally:
+        name_vocabulary.install(previous)
 
 
 def _fake_planner_returning(result):
@@ -40,11 +67,97 @@ def test_reference_surfaces_are_not_entities():
         "كم عددهم",
         "جوابك",
         "وضح",
+        "بصراحة عندي سؤال",
     ):
         assert _invalid_reference_surface(value) is True
 
     assert _invalid_reference_surface("كلية الهندسة") is False
     assert _invalid_reference_surface("التحويل الداخلي") is False
+
+
+def test_conversational_current_surface_is_rejected_through_full_contract():
+    poisoned = {
+        "context_mode": "independent",
+        "operation": "list",
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entities": {"program": "بصراحة عندي سؤال"},
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": "بصراحة عندي سؤال",
+            "answer_type": "list",
+            "confidence": 0.98,
+            "refined_query": "تخصصات بصراحة عندي سؤال",
+        }],
+        "metadata_filters": {"program": "بصراحة عندي سؤال"},
+    }
+    module = SimpleNamespace(
+        run_semantic_planner=_fake_planner_returning(poisoned)
+    )
+    install_semantic_contract(module)
+    raw = """{
+      "decision":"planned","confidence":0.99,"context_mode":"independent",
+      "operation":"list","domains":["programs"],
+      "requested_fields":["programs"],
+      "entities":{"program":"بصراحة عندي سؤال"},
+      "claims":[{"canonical_field":"programs","entity":"بصراحة عندي سؤال",
+      "answer_type":"list","confidence":0.98}]
+    }"""
+
+    result = module.run_semantic_planner(
+        question="بصراحة عندي سؤال",
+        deterministic_plan={"context_mode": "independent"},
+        recent_user_turns=[],
+        recent_dialogue=[],
+        completion=lambda *args, **kwargs: raw,
+    )
+
+    assert "program" not in result["entities"]
+    assert result["claims"][0]["entity"] is None
+    assert "program" not in result["metadata_filters"]
+    assert result["semantic_contract"]["model_subject_valid"] is False
+
+
+def test_unlisted_conversational_surface_cannot_gain_academic_authority():
+    poisoned = {
+        "context_mode": "independent",
+        "operation": "list",
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entities": {"program": "ممكن اسأل شغلة"},
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": "ممكن اسأل شغلة",
+            "answer_type": "list",
+            "confidence": 0.99,
+        }],
+        "metadata_filters": {"program": "ممكن اسأل شغلة"},
+    }
+    module = SimpleNamespace(
+        run_semantic_planner=_fake_planner_returning(poisoned)
+    )
+    install_semantic_contract(module)
+    raw = """{
+      "decision":"planned","confidence":0.99,"context_mode":"independent",
+      "operation":"list","domains":["programs"],
+      "requested_fields":["programs"],
+      "entities":{"program":"ممكن اسأل شغلة"},
+      "claims":[{"canonical_field":"programs","entity":"ممكن اسأل شغلة",
+      "answer_type":"list","confidence":0.99}]
+    }"""
+
+    result = module.run_semantic_planner(
+        question="ممكن اسأل شغلة",
+        deterministic_plan={"context_mode": "independent"},
+        recent_user_turns=[],
+        recent_dialogue=[],
+        completion=lambda *args, **kwargs: raw,
+    )
+
+    assert result["entities"] == {}
+    assert result["claims"][0]["entity"] is None
+    assert result["metadata_filters"] == {}
+    assert result["semantic_contract"]["action"] == "none"
 
 
 def test_history_anchor_skips_poisoned_reference_turns():
@@ -180,6 +293,7 @@ def test_valid_raw_semantic_subject_is_not_overwritten_by_bad_anchor():
     assert result["claims"][0]["entity"] == "التحويل الداخلي"
     assert result["context_mode"] == "followup"
     assert result["semantic_contract"]["action"] == "model"
+    assert result["semantic_contract"]["model_grounding_source"] == "history"
 
 
 def test_reference_only_model_entity_falls_back_to_last_valid_anchor():
