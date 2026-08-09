@@ -11,6 +11,7 @@ from app.semantic_runtime_contract import (
     _propagate_clarification,
     install_semantic_runtime_contract,
 )
+from app.semantic_rag import run_semantic_planner
 from app.semantic_slot_contract import (
     install_semantic_slot_contract,
     reconcile_semantic_slots,
@@ -78,7 +79,9 @@ def _plan(
     )
 
 
-def _run_pipeline(*, question, raw_model, effective, plan):
+def _run_pipeline(
+    *, question, raw_model, effective, plan, recent_dialogue=None,
+):
     def run_semantic_planner(*, completion, **_kwargs):
         completion("system", "payload", max_tokens=800)
         return copy.deepcopy(effective)
@@ -101,7 +104,7 @@ def _run_pipeline(*, question, raw_model, effective, plan):
     semantic = module.run_semantic_planner(
         question=question,
         deterministic_plan=plan.as_metadata(),
-        recent_dialogue=[],
+        recent_dialogue=recent_dialogue or [],
         completion=lambda *_args, **_kwargs: json.dumps(
             raw_model, ensure_ascii=False
         ),
@@ -118,6 +121,40 @@ def _run_pipeline(*, question, raw_model, effective, plan):
     applied = module.IUGChatbot._apply_semantic_plan(plan, frame, semantic)
     assert applied is True
     return semantic, plan, frame
+
+
+def _install_reference_vocabulary():
+    name_vocabulary.install(name_vocabulary.build([
+        {
+            "scope": {"faculty": "Faculty Alpha", "program": "Program Alpha"},
+            "data": {"program_name": "Program Alpha"},
+            "retrieval": {"aliases": ["Alpha Program"]},
+        },
+        {
+            "scope": {"faculty": "Faculty Beta", "program": "Program Beta"},
+            "data": {"program_name": "Program Beta"},
+            "retrieval": {"aliases": ["Beta Program"]},
+        },
+    ]))
+
+
+def _reference_dialogue(*entities):
+    text = "Compare " + " and ".join(entities)
+    return [{
+        "role": "user",
+        "text": text,
+        "planning_summary": {
+            "context_mode": "independent",
+            "domains": ["programs"],
+            "requested_fields": ["programs"],
+            "entity_candidates": list(entities),
+            "claims": [
+                {"canonical_field": "programs", "entity": entity}
+                for entity in entities
+            ],
+            "source": "semantic",
+        },
+    }]
 
 
 @pytest.mark.parametrize(
@@ -269,6 +306,302 @@ def test_high_confidence_followup_beats_legacy_correction_without_explicit_proof
     ]
     assert blocked[-1]["source"] == "legacy_deterministic_guess"
     assert blocked[-1]["allowed"] is False
+
+
+def test_strong_semantic_followup_closes_from_normalized_result_when_raw_omits_optional_key():
+    _install_reference_vocabulary()
+    question = "eligibility now"
+    raw = {
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "followup",
+        "operation": "eligibility",
+        "domains": ["admissions", "programs"],
+        "requested_fields": ["admission_cutoff"],
+        "entities": {"program": "Program Alpha"},
+        "standalone_query": "admission eligibility for Program Alpha",
+        "needs_clarification": False,
+        "confidence": 0.94,
+        "confidence_by_dimension": {
+            "scope": 0.98,
+            "context": 0.96,
+            "domain": 0.95,
+            "entity": 0.95,
+            "request": 0.93,
+        },
+        "claims": [{
+            "surface_text": question,
+            "canonical_field": "admission_cutoff",
+            "entity": "Program Alpha",
+            "answer_type": "eligibility",
+            "refined_query": "admission cutoff for Program Alpha",
+            "confidence": 0.94,
+        }],
+        # unresolved_clauses is intentionally omitted. The regular parser
+        # normalizes this optional property to an empty list.
+    }
+    dialogue = _reference_dialogue("Program Alpha")
+    effective = run_semantic_planner(
+        question=question,
+        deterministic_plan={
+            "context_mode": "independent",
+            "standalone_query": "legacy deterministic query",
+            "claims": [{"canonical_field": "general"}],
+            "unresolved_clauses": [],
+        },
+        recent_user_turns=[dialogue[0]["text"]],
+        recent_dialogue=dialogue,
+        completion=lambda *_args, **_kwargs: json.dumps(raw),
+    )
+    assert effective["context_mode"] == "followup"
+    assert effective["entities"]["program"] == "Program Alpha"
+    assert effective["claims"][0]["entity"] == "Program Alpha"
+    assert effective["standalone_query"] == raw["standalone_query"]
+
+    semantic, projected, frame = _run_pipeline(
+        question=question,
+        raw_model=raw,
+        effective=effective,
+        recent_dialogue=dialogue,
+        plan=_plan(
+            question,
+            context_mode="independent",
+            standalone_query="legacy deterministic query",
+            claims=[_claim(
+                "general", entity=None, answer_type="text",
+                query="legacy deterministic query",
+            )],
+            entities={"topic": "legacy"},
+        ),
+    )
+
+    authority = semantic["semantic_slot_contract"]["field_authority"]
+    assert authority["closure_applied"] is True
+    assert authority["closure_reason"] == "normalized_validated_semantic_result"
+    assert projected.context_mode == "followup"
+    assert projected.is_followup is True
+    assert projected.standalone_query == raw["standalone_query"]
+    assert projected.entities["program"] == "Program Alpha"
+    assert projected.claims[0].entity == "Program Alpha"
+    assert projected.claims[0].canonical_field == "admission_cutoff"
+    assert frame.context_mode == "followup"
+
+
+def test_current_explicit_entity_beats_an_older_semantic_anchor():
+    _install_reference_vocabulary()
+    question = "What about Program Beta eligibility?"
+    raw = {
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "followup",
+        "operation": "eligibility",
+        "domains": ["admissions", "programs"],
+        "requested_fields": ["admission_cutoff"],
+        "entities": {"program": "Program Beta"},
+        "standalone_query": "admission eligibility for Program Beta",
+        "needs_clarification": False,
+        "confidence": 0.96,
+        "confidence_by_dimension": {
+            "scope": 0.97,
+            "context": 0.95,
+            "domain": 0.95,
+            "entity": 0.98,
+            "request": 0.95,
+        },
+        "claims": [{
+            "surface_text": question,
+            "canonical_field": "admission_cutoff",
+            "entity": "Program Beta",
+            "answer_type": "eligibility",
+            "refined_query": "admission cutoff for Program Beta",
+            "confidence": 0.96,
+        }],
+        "unresolved_clauses": [],
+    }
+
+    result = run_semantic_planner(
+        question=question,
+        deterministic_plan={
+            "context_mode": "followup",
+            "claims": [],
+            "unresolved_clauses": [],
+        },
+        recent_user_turns=["Tell me about Program Alpha"],
+        recent_dialogue=_reference_dialogue("Program Alpha"),
+        completion=lambda *_args, **_kwargs: json.dumps(raw),
+    )
+
+    assert result["entities"]["program"] == "Program Beta"
+    assert result["claims"][0]["entity"] == "Program Beta"
+    assert "Program Beta" in result["standalone_query"]
+    assert "Program Alpha" not in result["standalone_query"]
+
+
+def test_genuinely_ambiguous_recent_reference_still_clarifies():
+    _install_reference_vocabulary()
+    question = "eligibility now"
+    raw = {
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "followup",
+        "operation": "eligibility",
+        "domains": ["admissions"],
+        "requested_fields": ["admission_cutoff"],
+        "entities": {"program": "Program Alpha"},
+        "standalone_query": "admission eligibility for Program Alpha",
+        "needs_clarification": False,
+        "confidence": 0.95,
+        "confidence_by_dimension": {
+            "scope": 0.96,
+            "context": 0.96,
+            "domain": 0.94,
+            "entity": 0.95,
+            "request": 0.94,
+        },
+        "claims": [{
+            "surface_text": question,
+            "canonical_field": "admission_cutoff",
+            "entity": "Program Alpha",
+            "answer_type": "eligibility",
+            "refined_query": "admission cutoff for Program Alpha",
+            "confidence": 0.95,
+        }],
+        "unresolved_clauses": [],
+    }
+
+    result = run_semantic_planner(
+        question=question,
+        deterministic_plan={
+            "context_mode": "independent",
+            "claims": [],
+            "unresolved_clauses": [],
+        },
+        recent_user_turns=["Compare Program Alpha and Program Beta"],
+        recent_dialogue=_reference_dialogue("Program Alpha", "Program Beta"),
+        completion=lambda *_args, **_kwargs: json.dumps(raw),
+    )
+
+    assert result["decision"] == "clarify"
+    assert result["context_mode"] == "ambiguous"
+    assert result["needs_clarification"] is True
+    assert result["entities"].get("program") is None
+    assert result["claims"][0]["entity"] is None
+
+
+def test_rejected_entity_does_not_erase_an_unrelated_semantic_query():
+    question = "What are the undergraduate admission requirements?"
+    raw = {
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["admissions"],
+        "requested_fields": ["requirements"],
+        "entities": {"program": "Invented Program"},
+        "standalone_query": "general undergraduate admission requirements",
+        "needs_clarification": False,
+        "confidence": 0.95,
+        "confidence_by_dimension": {
+            "scope": 0.96,
+            "context": 0.95,
+            "domain": 0.95,
+            "entity": 0.90,
+            "request": 0.95,
+        },
+        "claims": [{
+            "surface_text": question,
+            "canonical_field": "requirements",
+            "entity": "Invented Program",
+            "answer_type": "text",
+            "refined_query": "general undergraduate admission requirements",
+            "confidence": 0.95,
+        }],
+        "unresolved_clauses": [],
+    }
+
+    result = run_semantic_planner(
+        question=question,
+        deterministic_plan={
+            "context_mode": "independent",
+            "standalone_query": "legacy keyword query",
+            "claims": [],
+            "unresolved_clauses": [],
+        },
+        recent_user_turns=[],
+        recent_dialogue=[],
+        completion=lambda *_args, **_kwargs: json.dumps(raw),
+    )
+
+    assert result["entities"].get("program") is None
+    assert result["claims"][0]["entity"] is None
+    assert result["context_mode"] == "independent"
+    assert result["standalone_query"] == raw["standalone_query"]
+    assert result["claims"][0]["refined_query"] == raw["claims"][0]["refined_query"]
+
+    semantic, projected, _frame = _run_pipeline(
+        question=question,
+        raw_model=raw,
+        effective=result,
+        plan=_plan(
+            question,
+            standalone_query="legacy keyword query",
+            claims=[_claim(
+                "general", entity=None, answer_type="text",
+                query="legacy keyword query",
+            )],
+        ),
+    )
+    assert semantic["semantic_slot_contract"]["field_authority"][
+        "closure_applied"
+    ] is True
+    assert projected.standalone_query == raw["standalone_query"]
+    assert projected.claims[0].entity is None
+
+
+def test_unresolvable_entity_rejects_only_a_query_that_depends_on_it():
+    question = "requirements for Invented Program"
+    raw = {
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["admissions"],
+        "requested_fields": ["requirements"],
+        "entities": {"program": "Invented Program"},
+        "standalone_query": question,
+        "needs_clarification": False,
+        "confidence": 0.96,
+        "claims": [{
+            "surface_text": question,
+            "canonical_field": "requirements",
+            "entity": "Invented Program",
+            "answer_type": "text",
+            "refined_query": question,
+            "confidence": 0.96,
+        }],
+        "unresolved_clauses": [],
+    }
+    effective = {
+        **raw,
+        "status": "applied",
+        "entities": {},
+        "claims": [{**raw["claims"][0], "entity": None}],
+        "semantic_contract": {"action": "none"},
+    }
+
+    result = reconcile_semantic_slots(
+        effective, question=question, raw_model=raw,
+    )
+
+    authority = result["semantic_slot_contract"]["field_authority"]
+    assert authority["closure_applied"] is False
+    assert authority["closure_reason"] == "unresolvable_academic_entity"
+    assert result["entities"].get("program") is None
 
 
 def test_compound_projection_keeps_validated_program_on_every_claim():

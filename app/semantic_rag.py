@@ -16,12 +16,13 @@ import hashlib
 import re
 from typing import Any, Callable
 
-from app import name_vocabulary, query_rewrite
+from app import config, name_vocabulary, query_rewrite
 from app.conversation_frame import (
     CANONICAL_DOMAINS,
     CANONICAL_FIELDS,
     CONTEXT_MODES,
 )
+from app.semantic_contract import _valid_history_anchors
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -58,6 +59,9 @@ _BRANCH_CANONICAL = {
     "تجاري": "تجاري",
 }
 _PLANNER_DECISIONS = {"planned", "clarify"}
+_REFERENCE_CONTEXT_MODES = {
+    "followup", "correction", "assistant_reference",
+}
 
 
 def _confidence(value: Any) -> float:
@@ -66,6 +70,153 @@ def _confidence(value: Any) -> float:
     except (TypeError, ValueError):
         parsed = 0.0
     return max(0.0, min(1.0, parsed))
+
+
+def _semantic_reference_threshold() -> float:
+    try:
+        return float(config.SEMANTIC_PLANNER_MIN_CONFIDENCE)
+    except (AttributeError, TypeError, ValueError):
+        return 0.82
+
+
+def _same_reference_entity(left: Any, right: Any) -> bool:
+    left_text = str(left or "").strip()
+    right_text = str(right or "").strip()
+    if not left_text or not right_text:
+        return False
+    vocabulary = name_vocabulary.installed()
+    left_canonical = vocabulary.resolve(left_text)
+    right_canonical = vocabulary.resolve(right_text)
+    if left_canonical and right_canonical:
+        return left_canonical == right_canonical
+    return normalize_arabic(left_text) == normalize_arabic(right_text)
+
+
+def _summary_anchor_values(summary: Any) -> list[str]:
+    if not isinstance(summary, dict):
+        return []
+    values = [
+        str(value).strip()
+        for value in (summary.get("entity_candidates") or [])
+        if str(value or "").strip()
+    ]
+    values.extend(
+        str(item.get("entity") or "").strip()
+        for item in (summary.get("claims") or [])
+        if isinstance(item, dict) and str(item.get("entity") or "").strip()
+    )
+    return list(dict.fromkeys(values))
+
+
+def _grounded_summary_anchor_values(
+    summary: Any, *, user_text: str,
+) -> list[str]:
+    """Corpus-backed subjects explicitly supplied by one prior user turn."""
+    vocabulary = name_vocabulary.installed()
+    normalized_user = normalize_arabic(user_text)
+    result = []
+    for value in _summary_anchor_values(summary):
+        canonical = vocabulary.resolve(value)
+        if not canonical:
+            continue
+        spellings = vocabulary.spellings_of(canonical) or [value]
+        if not any(
+            normalize_arabic(spelling) in normalized_user
+            for spelling in spellings
+            if str(spelling or "").strip()
+        ):
+            continue
+        official = vocabulary.official_name(value) or value
+        if official not in result:
+            result.append(official)
+    return result
+
+
+def _user_authored_summary_values(summary: Any, *, user_text: str) -> list[str]:
+    """Structured summary values that occur in that same user turn."""
+    normalized_user = normalize_arabic(user_text)
+    result = []
+    for value in _summary_anchor_values(summary):
+        if normalize_arabic(value) not in normalized_user:
+            continue
+        if not any(_same_reference_entity(value, prior) for prior in result):
+            result.append(value)
+    return result
+
+
+def _latest_reference_state(
+    recent_dialogue: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Latest safe user/semantic anchor and its structured provenance.
+
+    Assistant prose is deliberately ignored.  The academic identity is
+    validated by the corpus-backed contract when possible.  Legacy summaries
+    may contribute a value only when the same prior user turn contains it;
+    the planning summary contributes field/domain state, never assistant text.
+    """
+    validated = _valid_history_anchors(recent_dialogue, max_items=1)
+    anchor = validated[0] if validated else None
+    value = str((anchor or {}).get("value") or "").strip() or None
+    kind = str((anchor or {}).get("kind") or "").strip() or None
+    field = None
+    domains: set[str] = set()
+    ambiguous = False
+    source = "validated_user_semantic_state" if value else None
+
+    for item in reversed(recent_dialogue or []):
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        summary = item.get("planning_summary") or {}
+        user_text = str(item.get("text") or "").strip()
+        grounded = _grounded_summary_anchor_values(
+            summary, user_text=user_text,
+        )
+        if not value:
+            authored = _user_authored_summary_values(
+                summary, user_text=user_text,
+            )
+            if len(authored) > 1:
+                ambiguous = True
+                break
+            candidates = grounded or authored
+            if len(candidates) > 1:
+                ambiguous = True
+                break
+            if len(candidates) == 1:
+                value = candidates[0]
+                vocabulary = name_vocabulary.installed()
+                resolved = vocabulary.resolve(value)
+                kind = vocabulary.kind_of(resolved) if resolved else None
+                source = (
+                    "validated_user_semantic_state"
+                    if grounded else "user_authored_structured_state"
+                )
+            else:
+                break
+        summary_values = _summary_anchor_values(summary)
+        if not any(_same_reference_entity(candidate, value) for candidate in summary_values):
+            continue
+        matching_claim = next((
+            claim for claim in (summary.get("claims") or [])
+            if isinstance(claim, dict)
+            and _same_reference_entity(claim.get("entity"), value)
+        ), None)
+        if matching_claim:
+            field = matching_claim.get("canonical_field")
+        domains = {
+            str(domain) for domain in (summary.get("domains") or [])
+            if str(domain or "").strip()
+        }
+        break
+
+    return {
+        "value": value,
+        "kind": kind,
+        "field": field,
+        "domains": domains,
+        "ambiguous": ambiguous,
+        "source": source,
+    }
 
 
 def _bounded_text(value: Any, max_chars: int) -> str:
@@ -997,6 +1148,23 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
         deterministic_context_mode = str(
             deterministic_plan.get("context_mode") or "independent"
         )
+        reference_state = _latest_reference_state(recent_dialogue)
+        recent_anchor = reference_state.get("value")
+        recent_anchor_kind = reference_state.get("kind")
+        recent_anchor_field = reference_state.get("field")
+        recent_anchor_domains = set(reference_state.get("domains") or set())
+        recent_anchor_ambiguous = bool(reference_state.get("ambiguous"))
+        strong_semantic_context = bool(
+            context_mode in _REFERENCE_CONTEXT_MODES
+            and min(
+                overall_confidence,
+                confidence_by_dimension["context"],
+                confidence_by_dimension["entity"],
+            ) >= _semantic_reference_threshold()
+        )
+        strong_semantic_reference = bool(
+            recent_anchor and strong_semantic_context
+        )
         inherited_scope = inherited_outside_scope(
             question=question,
             previous_user_turns=recent_user_turns,
@@ -1071,6 +1239,11 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             "followup", "correction", "assistant_reference",
         }:
             grounding_texts.extend(recent_user_turns[-4:])
+        elif strong_semantic_reference and recent_anchor:
+            # The anchor is validated state derived from a prior user turn,
+            # not assistant prose.  It is sufficient grounding even when the
+            # lexical deterministic parser labels the current turn independent.
+            grounding_texts.append(str(recent_anchor))
         entities = ground_semantic_entities(
             parsed.get("entities") or {},
             reference_texts=grounding_texts,
@@ -1163,9 +1336,16 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 granularity=program_granularity,
                 max_chars=600,
             )
-            if raw_claim_entity and not grounded_claim_entity:
-                # Do not let the same invented entity survive through the
-                # free-text query channel after being rejected as metadata.
+            if (
+                raw_claim_entity
+                and not grounded_claim_entity
+                and normalize_arabic(raw_claim_entity) in normalize_arabic(
+                    refined_query
+                )
+            ):
+                # Reject only the contaminated query dimension.  An unrelated
+                # semantic refinement remains valid when one entity slot fails
+                # corpus/history validation.
                 refined_query = question
             claims.append({
                 "surface_text": _bounded_text(item.get("surface_text"), 500),
@@ -1275,40 +1455,6 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 entities[switch_key] = switch_entity
                 topic_switch = True
 
-        recent_anchor = None
-        recent_anchor_field = None
-        recent_anchor_domains: set[str] = set()
-        for dialogue_item in reversed(recent_dialogue or []):
-            if not isinstance(dialogue_item, dict):
-                continue
-            if dialogue_item.get("role") != "user":
-                continue
-            summary = dialogue_item.get("planning_summary") or {}
-            anchors = list(dict.fromkeys(
-                str(value).strip()
-                for value in (summary.get("entity_candidates") or [])
-                if str(value).strip()
-            ))
-            if not anchors:
-                continue
-            if len(anchors) > 1:
-                # Newest resolved turn wins, and an ambiguous one ends the
-                # scan.  Skipping past it to reach an older, unambiguous turn
-                # is how a follow-up came back answered about a topic the user
-                # had already left two turns ago.
-                break
-            recent_anchor = anchors[0]
-            matching_claim = next((
-                item for item in (summary.get("claims") or [])
-                if str(item.get("entity") or "").strip() == recent_anchor
-            ), None)
-            if matching_claim:
-                recent_anchor_field = matching_claim.get("canonical_field")
-            recent_anchor_domains = {
-                str(value) for value in (summary.get("domains") or [])
-            }
-            break
-
         if topic_switch:
             # The subject came out of this turn's own words, so the planner's
             # «I could not read this turn» is refuted by evidence rather than
@@ -1383,19 +1529,47 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             # supplies the replacement academic entity explicitly.
             context_mode = "correction"
 
-        reference_dependency = bool(
+        vocabulary = name_vocabulary.installed()
+        current_subject = vocabulary.official_name_in(question)
+        if not current_subject:
+            current_subject = next((
+                str(entities.get(key) or "").strip()
+                for key in ("faculty", "program", "department", "person_role")
+                if str(entities.get(key) or "").strip()
+                and semantic_entity_is_grounded(entities.get(key), [question])
+            ), None)
+        explicit_new_topic = bool(
             recent_anchor
-            # A turn that named its own new subject is not a reference to the
-            # old one, whatever grammatical hook it also carries.
-            and not topic_switch
+            and current_subject
+            and not _same_reference_entity(current_subject, recent_anchor)
+        )
+        blocked_old_anchor = bool(
+            topic_switch
+            or explicit_new_topic
+            or (explicit_correction and explicit_replacement_entity)
+        )
+        semantic_reference_dependency = bool(
+            recent_anchor
+            and strong_semantic_context
+            and not blocked_old_anchor
+        )
+        deterministic_reference_dependency = bool(
+            recent_anchor
+            and not blocked_old_anchor
             and deterministic_context_mode in {
                 "followup", "correction", "assistant_reference",
             }
             and query_rewrite.needs_history_context(question)
-            # A correction that names its replacement entity must not be
-            # overwritten by the old anchor. An elliptical correction such
-            # as «مش المسارات؛ بدي الرئيسية فقط» still needs that anchor.
-            and not (explicit_correction and explicit_replacement_entity)
+        )
+        reference_dependency = bool(
+            semantic_reference_dependency
+            or deterministic_reference_dependency
+        )
+        ambiguous_reference = bool(
+            recent_anchor_ambiguous
+            and not recent_anchor
+            and strong_semantic_context
+            and not current_subject
         )
         if reference_dependency:
             # This is a structural repair, not an inferred university fact:
@@ -1424,8 +1598,10 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 confidence_by_dimension["entity"], 0.98
             )
             anchor_norm = normalize_arabic(recent_anchor)
-            if recent_anchor_field == "people":
+            if recent_anchor_kind == "person_role" or recent_anchor_field == "people":
                 anchor_key = "person_role"
+            elif recent_anchor_kind in {"faculty", "program", "department"}:
+                anchor_key = recent_anchor_kind
             elif (
                 "كليه" in anchor_norm
                 or "كليه" in normalize_arabic(question)
@@ -1455,10 +1631,13 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 for key in ("faculty", "program", "department")
             )
             and context_mode in {"followup", "correction"}
+            and not blocked_old_anchor
         ):
             anchor_norm = normalize_arabic(recent_anchor)
-            if recent_anchor_field == "people":
+            if recent_anchor_kind == "person_role" or recent_anchor_field == "people":
                 entities["person_role"] = recent_anchor
+            elif recent_anchor_kind in {"faculty", "program", "department"}:
+                entities[recent_anchor_kind] = recent_anchor
             elif (
                 "كليه" in anchor_norm
                 or "كليه" in normalize_arabic(question)
@@ -1503,8 +1682,17 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             and direct_safety == "benign_general"
         ):
             direct_answer = ""
+        if ambiguous_reference:
+            decision = "clarify"
+            context_mode = "ambiguous"
+            for key in _TEXTUAL_ENTITY_KEYS:
+                entities.pop(key, None)
+            for item in claims:
+                item["entity"] = None
         needs_clarification = bool(
-            parsed.get("needs_clarification") or decision == "clarify"
+            parsed.get("needs_clarification")
+            or decision == "clarify"
+            or ambiguous_reference
         )
         if reference_dependency or topic_switch:
             needs_clarification = False
@@ -1513,6 +1701,8 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             for value in (parsed.get("unresolved_clauses") or [])
             if _bounded_text(value, 500)
         ]
+        if ambiguous_reference and question not in unresolved_clauses:
+            unresolved_clauses.append(_bounded_text(question, 500))
         if topic_switch:
             # Live, this list held the whole question verbatim while the
             # subject was sitting in plain sight inside it.  One open clause is
@@ -1527,22 +1717,35 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
         raw_entities = canonicalize_semantic_entities(
             parsed.get("entities") or {}
         )
-        rejected_academic_entity = any(
-            raw_entities.get(key)
-            and normalize_arabic(str(raw_entities[key]))
-            != normalize_arabic(str(entities.get(key) or ""))
+        rejected_academic_entities = {
+            key: raw_entities[key]
             for key in _TEXTUAL_ENTITY_KEYS
-        )
+            if raw_entities.get(key)
+            and not _same_reference_entity(
+                raw_entities[key], entities.get(key)
+            )
+        }
         if (
-            rejected_academic_entity
-            and not query_rewrite.needs_history_context(question)
+            rejected_academic_entities
+            and context_mode in _REFERENCE_CONTEXT_MODES
+            and not recent_anchor
+            and not current_subject
         ):
+            # Here the rejected identity was the only alleged dependency.
+            # With no validated user/state anchor, retaining follow-up would
+            # keep a reference to nowhere.  A valid anchor never reaches this
+            # branch, so entity failure cannot veto a real semantic link.
             context_mode = "independent"
         # The winning semantic reading owns retrieval meaning.  Corpus/entity
-        # validation may reject an invented identity, in which case the safe
-        # fallback is this turn's own text—not a losing deterministic intent.
+        # validation rejects only a contaminated dimension; it must not erase
+        # an unrelated semantic query, context reading, operation, or field.
         semantic_query = parsed.get("standalone_query")
-        if rejected_academic_entity or scholarship_request:
+        query_has_rejected_entity = any(
+            normalize_arabic(str(value))
+            in normalize_arabic(str(semantic_query or ""))
+            for value in rejected_academic_entities.values()
+        )
+        if query_has_rejected_entity or scholarship_request or ambiguous_reference:
             semantic_query = question
         standalone_query = _preserve_program_granularity(
             semantic_query or question,
