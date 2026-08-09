@@ -137,6 +137,13 @@ class EligibilityEvaluation:
             "اكتمال قواعد الهدف: "
             + ("متحقق" if self.completeness_verified else "غير مكتمل"),
         ]
+        if not self.completeness_verified:
+            lines.append(
+                "قاعدة الصياغة الإلزامية: لا تحكم على الكلية/الهدف كله "
+                "بالقبول أو الرفض. اذكر نتيجة البرامج التي قُيّمت فقط، "
+                f"وصرّح بأن {self.missing_program_rule_count} برنامجاً "
+                "مرتبطاً بالهدف لا يملك قاعدة مهيكلة مكتملة في الكتالوج."
+            )
         for item in self.evaluations:
             rate = item.constraints["rate"]
             branch = item.constraints["branch"]
@@ -498,7 +505,11 @@ def _constraint_source(
     provenance: Dict[str, Any] | None, key: str, fallback: str
 ) -> str:
     value = (provenance or {}).get(key)
-    if isinstance(value, dict) and value.get("source"):
+    if (
+        isinstance(value, dict)
+        and value.get("source")
+        and str(value["source"]) != "none"
+    ):
         return str(value["source"])
     if isinstance(value, str) and value:
         return value

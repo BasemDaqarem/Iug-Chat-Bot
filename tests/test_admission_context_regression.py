@@ -535,6 +535,9 @@ def test_faculty_wide_rejection_requires_complete_program_rule_coverage():
         assert evaluation.missing_program_rule_count == 1
         assert evaluation.aggregate_status == "insufficient"
         assert evaluation.final_eligible is None
+        prompt = evaluation.prompt_block()
+        assert "لا تحكم على الكلية/الهدف كله" in prompt
+        assert "برنامجاً" in prompt
     finally:
         name_vocabulary.install(previous)
 
