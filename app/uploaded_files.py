@@ -14,7 +14,12 @@ from typing import List, Optional
 import numpy as np
 
 from app import config, index_store, kb_v2, name_vocabulary
-from app.admissions import AdmissionCatalog, AdmissionResolution
+from app.admissions import (
+    AdmissionCatalog,
+    AdmissionResolution,
+    EligibilityEvaluation,
+    evaluate_eligibility,
+)
 from app.chunking import (
     ChunkRecord,
     build_contextual_uploaded_chunk_records,
@@ -977,6 +982,44 @@ class UploadedFilesStore:
         except Exception as exc:
             log.warning("⚠️  Structured admission lookup failed: %s", exc)
             return None
+
+    def evaluate_admission_eligibility(
+        self,
+        *,
+        target: str,
+        target_kind: str,
+        rate: float | None,
+        branch: str | None,
+        degree: str | None,
+        question: str,
+        allowed_collections: Optional[set[str]] = None,
+        provenance: dict | None = None,
+    ) -> Optional[EligibilityEvaluation]:
+        """Evaluate a named target over the authorized structured catalog."""
+        with self._state_lock:
+            facts = tuple(self._admissions.facts)
+        return evaluate_eligibility(
+            facts,
+            target=target,
+            target_kind=target_kind,
+            rate=rate,
+            branch=branch,
+            degree=degree,
+            question=question,
+            allowed_collections=allowed_collections,
+            provenance=provenance,
+        )
+
+    def admission_eligibility_textual_support(
+        self,
+        evaluation: EligibilityEvaluation,
+        *,
+        max_chunks: int = 2,
+    ) -> List[str]:
+        return self.admission_textual_support(
+            AdmissionResolution("", evaluation.facts),
+            max_chunks=max_chunks,
+        )
 
     def admission_textual_support(
         self,

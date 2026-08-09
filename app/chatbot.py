@@ -2361,6 +2361,10 @@ class IUGChatbot:
             "candidate_ids_after_rerank": after_rerank,
             "selected_evidence_ids": evidence_ids,
             "structured_fields": contract.get("resolved_fields", []),
+            "eligibility_evaluation": _redact_trace_payload(
+                prepared_metadata.get("eligibility_evaluation"),
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            ) if prepared_metadata.get("eligibility_evaluation") else None,
             "claim_coverage": _redact_trace_payload(
                 contract.get("claim_coverage", {}),
                 "[redacted:privacy]" if privacy_trace else "[redacted:config]",
@@ -3070,6 +3074,7 @@ class IUGChatbot:
         structured_chunks: list[str] = []
         structured_source: str | None = None
         admission_textual_support_count = 0
+        eligibility_evaluation = None
 
         trusted_answer = self._trusted_direct_answer(question)
         if trusted_answer:
@@ -3100,34 +3105,49 @@ class IUGChatbot:
             and not list_scope_followup
             and not plan.requires_clarification
         ):
-            structured_query = " ".join(
-                claim.retrieval_query
-                for claim in plan.claims
-                if claim.canonical_field in {
-                    "admission_cutoff", "branch", "programs"
-                }
-            ).strip() or plan.standalone_query
-            admission = self._uploaded.resolve_admission(
-                structured_query, allowed_collections
-            )
-            if admission is not None:
-                authoritative.append(
-                    "[نتيجة قبول منظمة محسوبة من حقائق الجامعة؛ لا تعِد حسابها من نص مجاور]\n"
-                    + admission.answer
+            plan_entities = plan.entities if isinstance(plan.entities, dict) else {}
+            target_kind = next((
+                kind for kind in ("program", "faculty")
+                if str(plan_entities.get(kind) or "").strip()
+            ), None)
+            scalar_provenance = semantic_planner.get("scalar_provenance")
+            if not isinstance(scalar_provenance, dict):
+                scalar_provenance = (
+                    semantic_planner.get("semantic_slot_contract") or {}
+                ).get("scalar_provenance")
+            if (
+                str(semantic_planner.get("operation") or "") == "eligibility"
+                and target_kind is not None
+            ):
+                eligibility_evaluation = (
+                    self._uploaded.evaluate_admission_eligibility(
+                        target=str(plan_entities[target_kind]),
+                        target_kind=target_kind,
+                        rate=frame.rate,
+                        branch=frame.branch,
+                        degree=frame.degree_level,
+                        question=conversation_question,
+                        allowed_collections=(
+                            None if allowed_collections is None
+                            else set(allowed_collections)
+                        ),
+                        provenance=(
+                            scalar_provenance
+                            if isinstance(scalar_provenance, dict) else None
+                        ),
+                    )
                 )
-                structured_chunks.extend(admission.top_chunks)
-                # A structured percentage can be only a preliminary gate for
-                # a competitive programme.  Keep the exact resolved record's
-                # bounded narrative (aptitude test, competition, etc.) even
-                # when the agent correctly skips a redundant broad search.
+            if eligibility_evaluation is not None:
+                authoritative.append(eligibility_evaluation.prompt_block())
+                structured_chunks.extend(eligibility_evaluation.top_chunks)
                 structured_support = (
-                    self._uploaded.admission_textual_support(admission)
+                    self._uploaded.admission_eligibility_textual_support(
+                        eligibility_evaluation
+                    )
                 )
                 structured_chunks.extend(structured_support)
                 admission_textual_support_count = len(structured_support)
-                structured_source = "structured_admission_llm"
-                # Exact structured evidence may let the bounded agent skip a
-                # redundant general search for a single-field question.
+                structured_source = "structured_eligibility_llm"
                 agent_plan = plan_rag_actions(
                     plan,
                     frame,
@@ -3135,6 +3155,42 @@ class IUGChatbot:
                     has_authoritative_evidence=True,
                     safety_directive=False,
                 )
+            else:
+                structured_query = " ".join(
+                    claim.retrieval_query
+                    for claim in plan.claims
+                    if claim.canonical_field in {
+                        "admission_cutoff", "branch", "programs"
+                    }
+                ).strip() or plan.standalone_query
+                admission = self._uploaded.resolve_admission(
+                    structured_query, allowed_collections
+                )
+                if admission is not None:
+                    authoritative.append(
+                        "[نتيجة قبول منظمة محسوبة من حقائق الجامعة؛ لا تعِد حسابها من نص مجاور]\n"
+                        + admission.answer
+                    )
+                    structured_chunks.extend(admission.top_chunks)
+                    # A structured percentage can be only a preliminary gate for
+                    # a competitive programme.  Keep the exact resolved record's
+                    # bounded narrative (aptitude test, competition, etc.) even
+                    # when the agent correctly skips a redundant broad search.
+                    structured_support = (
+                        self._uploaded.admission_textual_support(admission)
+                    )
+                    structured_chunks.extend(structured_support)
+                    admission_textual_support_count = len(structured_support)
+                    structured_source = "structured_admission_llm"
+                    # Exact structured evidence may let the bounded agent skip a
+                    # redundant general search for a single-field question.
+                    agent_plan = plan_rag_actions(
+                        plan,
+                        frame,
+                        domain_route,
+                        has_authoritative_evidence=True,
+                        safety_directive=False,
+                    )
 
         # Final-answer caching is a product-level prohibition.  Only safe
         # embedding/index caches remain; retrieval itself is executed anew.
@@ -4497,6 +4553,10 @@ class IUGChatbot:
             "admission_faculties": list(admission_faculties),
             "admission_textual_support_count": (
                 admission_textual_support_count
+            ),
+            "eligibility_evaluation": (
+                eligibility_evaluation.as_trace_metadata()
+                if eligibility_evaluation is not None else None
             ),
             "coverage_requested": coverage_requested,
             "target_k": target_k,

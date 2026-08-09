@@ -7,12 +7,13 @@ This module keeps those fields atomic and answers matching questions without
 combining unrelated chunks.
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import re
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from app import name_vocabulary
 from app.embeddings import embed_query
 from app.text_norm import normalize_arabic, tokenize
 
@@ -64,6 +65,125 @@ class AdmissionResolution:
     @property
     def top_chunks(self) -> List[str]:
         return [fact.context_line() for fact in self.facts]
+
+
+@dataclass(frozen=True)
+class ProgramEligibilityEvaluation:
+    faculty: str
+    program: str
+    degree: str
+    effective_year: str
+    constraints: Dict[str, Dict[str, Any]]
+    final_eligible: Optional[bool]
+    evidence_state: str
+    sources: Tuple[str, ...]
+
+    def as_metadata(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class EligibilityEvaluation:
+    target: str
+    target_kind: str
+    aggregate_status: str
+    final_eligible: Optional[bool]
+    evaluations: Tuple[ProgramEligibilityEvaluation, ...]
+    facts: Tuple[AdmissionFact, ...]
+    completeness_verified: bool
+    missing_program_rule_count: int
+    strategy: str = "structured_admission_constraint_evaluation"
+
+    def as_trace_metadata(self) -> Dict[str, Any]:
+        return {
+            "strategy": self.strategy,
+            "target_kind": self.target_kind,
+            "subject": self.target,
+            "aggregate_status": self.aggregate_status,
+            "final_eligible": self.final_eligible,
+            "evaluation_count": len(self.evaluations),
+            "completeness_verified": self.completeness_verified,
+            "missing_program_rule_count": self.missing_program_rule_count,
+            "evaluations": [
+                {
+                    "subject": item.program,
+                    "final_eligible": item.final_eligible,
+                    "evidence_state": item.evidence_state,
+                    "constraints": item.constraints,
+                }
+                for item in self.evaluations
+            ],
+        }
+
+    @property
+    def top_chunks(self) -> List[str]:
+        return list(dict.fromkeys(fact.context_line() for fact in self.facts))
+
+    def prompt_block(self) -> str:
+        aggregate_ar = {
+            "eligible": "مؤهل وفق كل القيود المهيكلة المنطبقة",
+            "ineligible": "غير مؤهل لأن قيداً مهيكلاً واحداً على الأقل فشل",
+            "eligible_for_all": "مؤهل لكل البرامج ذات القواعد المكتملة",
+            "eligible_for_some": "مؤهل لبعض البرامج فقط",
+            "eligible_for_none": "غير مؤهل لأي برنامج ذي قاعدة مكتملة",
+            "insufficient": "المعلومات المهيكلة غير كافية لحكم نهائي",
+            "conflicting": "توجد قواعد مهيكلة متعارضة تمنع حكماً نهائياً",
+        }
+        lines = [
+            "[تقييم أهلية مهيكل|admission_eligibility]",
+            f"الهدف: {self.target_kind} | {self.target}",
+            "النتيجة التجميعية: "
+            + aggregate_ar.get(self.aggregate_status, self.aggregate_status),
+            "اكتمال قواعد الهدف: "
+            + ("متحقق" if self.completeness_verified else "غير مكتمل"),
+        ]
+        for item in self.evaluations:
+            rate = item.constraints["rate"]
+            branch = item.constraints["branch"]
+            degree = item.constraints["degree_level"]
+            final = (
+                "نعم" if item.final_eligible is True
+                else "لا" if item.final_eligible is False
+                else "غير محسوم"
+            )
+            rate_ok = (
+                "نعم" if rate["satisfied"] is True
+                else "لا" if rate["satisfied"] is False
+                else "غير محسوم"
+            )
+            branch_ok = (
+                "نعم" if branch["satisfied"] is True
+                else "لا" if branch["satisfied"] is False
+                else "غير منطبق/غير محسوم"
+            )
+            accepted = "، ".join(branch["accepted_values"]) or "غير محدد في السجل"
+            student_rate = (
+                f"{rate['student_value']}%"
+                if rate["student_value"] is not None else "غير مقدم"
+            )
+            lines.extend([
+                f"- {item.faculty} | {item.program} | {item.degree}",
+                "  قيد المعدل: "
+                f"قيمة الطالب={student_rate}؛ "
+                f"المطلوب={rate['required_value']}%؛ مستوفى={rate_ok}؛ "
+                f"المصدر={rate['source']}",
+                "  قيد الفرع: "
+                f"فرع الطالب={branch['student_value'] or 'غير مقدم'}؛ "
+                f"الفروع المقبولة={accepted}؛ مستوفى={branch_ok}؛ "
+                f"المصدر={branch['source']}",
+                "  قيد المرحلة: "
+                f"المطلوب={degree['student_value']}؛ "
+                f"المسجل={degree['required_value']}؛ "
+                f"مستوفى={'نعم' if degree['satisfied'] else 'لا'}",
+                f"  النتيجة النهائية للبرنامج: {final}",
+            ])
+            if item.effective_year:
+                lines.append(f"  نسخة قاعدة القبول المختارة: {item.effective_year}")
+        lines.append(
+            "هذه النتيجة حُسبت من جميع القيود المهيكلة المنطبقة؛ "
+            "اشرحها للمستخدم ولا تعِد حساب الأهلية من النصوص المجاورة."
+        )
+        return "\n".join(lines)
 
 
 def _scalar(value) -> Optional[str]:
@@ -312,6 +432,312 @@ def _entity_tokens(value: str) -> set:
     return {token for token in tokenize(value) if token not in _GENERIC_ENTITY_TOKENS}
 
 
+_DEGREE_ALIASES = {
+    "bachelor": ("bachelor", "بكالوريوس"),
+    "masters": ("masters", "master", "ماجستير"),
+    "phd": ("phd", "دكتوراه"),
+    "diploma": ("diploma", "دبلوم"),
+}
+
+
+def _same_entity(requested: str, actual: str, kind: str) -> bool:
+    if normalize_arabic(requested) == normalize_arabic(actual):
+        return True
+    if kind == "program":
+        audience_suffix = re.compile(r"\s*\(لل[^)]+\)\s*$")
+        if normalize_arabic(requested) == normalize_arabic(
+            audience_suffix.sub("", actual)
+        ):
+            return True
+    vocabulary = name_vocabulary.installed()
+    left = vocabulary.resolve_as(requested, kind)
+    right = vocabulary.resolve_as(actual, kind)
+    if left and right:
+        return left == right
+    if kind == "faculty":
+        prefix = re.compile(r"^(?:كليه|كلية)\s+")
+        return prefix.sub("", normalize_arabic(requested)).strip() == prefix.sub(
+            "", normalize_arabic(actual)
+        ).strip()
+    return False
+
+
+def _degree_matches(requested: str, actual: str) -> bool:
+    requested_norm = normalize_arabic(str(requested)).lower()
+    actual_norm = normalize_arabic(str(actual)).lower()
+    aliases = _DEGREE_ALIASES.get(requested_norm, (requested_norm,))
+    return any(normalize_arabic(alias).lower() in actual_norm for alias in aliases)
+
+
+def _year_key(value: str) -> Tuple[int, int]:
+    years = re.findall(r"20\d{2}", str(value or ""))
+    if not years:
+        return (0, 0)
+    parsed = [int(year) for year in years[:2]]
+    return (parsed[0], parsed[-1])
+
+
+def _latest_rule_facts(
+    facts: Sequence[AdmissionFact], requested_years: Sequence[str]
+) -> List[AdmissionFact]:
+    values = list(facts)
+    if requested_years:
+        matched = [
+            fact for fact in values
+            if all(year in fact.effective_year for year in requested_years)
+        ]
+        return matched
+    explicit = [fact for fact in values if _year_key(fact.effective_year) != (0, 0)]
+    if not explicit:
+        return values
+    latest = max(_year_key(fact.effective_year) for fact in explicit)
+    return [fact for fact in explicit if _year_key(fact.effective_year) == latest]
+
+
+def _constraint_source(
+    provenance: Dict[str, Any] | None, key: str, fallback: str
+) -> str:
+    value = (provenance or {}).get(key)
+    if isinstance(value, dict) and value.get("source"):
+        return str(value["source"])
+    if isinstance(value, str) and value:
+        return value
+    return fallback
+
+
+def _program_evaluation(
+    facts: Sequence[AdmissionFact], *, rate: Optional[float], branch: Optional[str],
+    degree: str, provenance: Dict[str, Any] | None,
+    requested_years: Sequence[str],
+) -> Optional[ProgramEligibilityEvaluation]:
+    selected = _latest_rule_facts(facts, requested_years)
+    if not selected:
+        return None
+    representative = sorted(
+        selected,
+        key=lambda fact: (
+            -float(fact.min_percentage), str(fact.source), str(fact.path)
+        ),
+    )[0]
+    accepted = sorted({
+        _branch_name(value)
+        for fact in selected
+        for value in (fact.branches or ())
+        if _branch_name(value)
+    })
+    wanted_branch = _branch_name(branch) if branch else None
+    branch_applicable = bool(accepted)
+    branch_satisfied: Optional[bool]
+    if not branch_applicable:
+        branch_satisfied = None
+    elif not wanted_branch:
+        branch_satisfied = None
+    else:
+        branch_satisfied = wanted_branch in accepted
+
+    matching_branch_facts = [
+        fact for fact in selected
+        if not fact.branches
+        or (
+            wanted_branch is not None
+            and wanted_branch in {_branch_name(value) for value in fact.branches}
+        )
+    ]
+    rate_facts = matching_branch_facts or list(selected)
+    rate_values = sorted({float(fact.min_percentage) for fact in rate_facts})
+    threshold = max(rate_values)
+    # Multiple values for the same requested branch in the same effective
+    # version are conflicting rules.  Values for different branches are not.
+    rate_conflict = bool(matching_branch_facts and len(rate_values) > 1)
+    if rate is None or rate_conflict:
+        rate_satisfied: Optional[bool] = None
+    else:
+        rate_satisfied = float(rate) >= threshold
+
+    degree_satisfied = _degree_matches(degree, representative.degree)
+    required_outcomes: List[Optional[bool]] = [
+        rate_satisfied,
+        degree_satisfied,
+    ]
+    if branch_applicable:
+        required_outcomes.append(branch_satisfied)
+    if any(value is False for value in required_outcomes):
+        final_eligible: Optional[bool] = False
+    elif all(value is True for value in required_outcomes):
+        final_eligible = True
+    else:
+        final_eligible = None
+    evidence_state = (
+        "CONFLICTING_EVIDENCE"
+        if rate_conflict
+        else "SUPPORTED" if final_eligible is not None else "INCOMPLETE_EVIDENCE"
+    )
+    return ProgramEligibilityEvaluation(
+        faculty=representative.faculty,
+        program=representative.program,
+        degree=representative.degree,
+        effective_year=representative.effective_year,
+        constraints={
+            "rate": {
+                "student_value": rate,
+                "required_value": threshold,
+                "applicable": True,
+                "satisfied": rate_satisfied,
+                "conflict": rate_conflict,
+                "source": _constraint_source(
+                    provenance, "rate", "current_or_validated_state"
+                ),
+            },
+            "branch": {
+                "student_value": wanted_branch,
+                "accepted_values": accepted,
+                "applicable": branch_applicable,
+                "satisfied": branch_satisfied,
+                "source": _constraint_source(
+                    provenance, "branch", "current_or_validated_state"
+                ),
+            },
+            "degree_level": {
+                "student_value": degree,
+                "required_value": representative.degree,
+                "applicable": True,
+                "satisfied": degree_satisfied,
+                "source": _constraint_source(
+                    provenance, "degree_level", "admission_default_bachelor"
+                ),
+            },
+        },
+        final_eligible=final_eligible,
+        evidence_state=evidence_state,
+        sources=tuple(sorted({fact.source for fact in selected})),
+    )
+
+
+def evaluate_eligibility(
+    facts: Sequence[AdmissionFact], *, target: str, target_kind: str,
+    rate: Optional[float], branch: Optional[str], degree: Optional[str],
+    question: str = "", allowed_collections: Optional[set[str]] = None,
+    provenance: Dict[str, Any] | None = None,
+) -> Optional[EligibilityEvaluation]:
+    """Evaluate every corpus-backed admission constraint for one target.
+
+    This is deliberately exhaustive over the authorized structured catalog.
+    It never infers a restriction absent from ``AdmissionFact`` and never
+    turns an unavailable catalog or unresolved target into a verified empty
+    result.
+    """
+    if target_kind not in {"program", "faculty"} or not str(target).strip():
+        return None
+    authorized = [
+        fact for fact in facts
+        if allowed_collections is None or fact.source in allowed_collections
+    ]
+    if not authorized:
+        return None
+    requested_degree = degree or "bachelor"
+    scoped = [
+        fact for fact in authorized
+        if _same_entity(
+            target,
+            fact.program if target_kind == "program" else fact.faculty,
+            target_kind,
+        )
+        and _degree_matches(requested_degree, fact.degree)
+    ]
+    if not scoped:
+        return None
+    requested_years = list(dict.fromkeys(re.findall(r"20\d{2}", question)))
+    generic_programs = {normalize_arabic("عام"), "general"}
+    if target_kind == "faculty":
+        explicit = [
+            fact for fact in scoped
+            if normalize_arabic(fact.program).lower() not in generic_programs
+        ]
+        rule_facts = explicit or scoped
+    else:
+        rule_facts = scoped
+
+    grouped: Dict[Tuple[str, str, str], List[AdmissionFact]] = {}
+    for fact in rule_facts:
+        key = (
+            normalize_arabic(fact.faculty),
+            normalize_arabic(fact.program),
+            normalize_arabic(fact.degree),
+        )
+        grouped.setdefault(key, []).append(fact)
+    evaluations = tuple(
+        item
+        for group in grouped.values()
+        if (item := _program_evaluation(
+            group,
+            rate=rate,
+            branch=branch,
+            degree=requested_degree,
+            provenance=provenance,
+            requested_years=requested_years,
+        )) is not None
+    )
+    if not evaluations:
+        return None
+
+    missing_program_rule_count = 0
+    completeness_verified = True
+    if target_kind == "faculty":
+        known = name_vocabulary.installed().programs_of_faculty(
+            target, requested_degree
+        )
+        evaluated_names = [item.program for item in evaluations]
+        missing_program_rule_count = sum(
+            1 for program in known
+            if not any(_same_entity(program, value, "program") for value in evaluated_names)
+        )
+        completeness_verified = missing_program_rule_count == 0 and bool(explicit)
+
+    outcomes = [item.final_eligible for item in evaluations]
+    conflicting = any(item.evidence_state == "CONFLICTING_EVIDENCE" for item in evaluations)
+    if conflicting:
+        aggregate_status = "conflicting"
+        final_eligible = None
+    elif target_kind == "program":
+        final_eligible = (
+            outcomes[0] if all(value == outcomes[0] for value in outcomes)
+            else None
+        )
+        aggregate_status = (
+            "eligible" if final_eligible is True
+            else "ineligible" if final_eligible is False
+            else "insufficient"
+        )
+    elif any(value is True for value in outcomes):
+        if all(value is True for value in outcomes) and completeness_verified:
+            aggregate_status = "eligible_for_all"
+            final_eligible = True
+        else:
+            aggregate_status = "eligible_for_some"
+            final_eligible = None
+    elif all(value is False for value in outcomes) and completeness_verified:
+        aggregate_status = "eligible_for_none"
+        final_eligible = False
+    else:
+        aggregate_status = "insufficient"
+        final_eligible = None
+
+    selected_facts = tuple(dict.fromkeys(
+        fact for group in grouped.values()
+        for fact in _latest_rule_facts(group, requested_years)
+    ))
+    return EligibilityEvaluation(
+        target=target,
+        target_kind=target_kind,
+        aggregate_status=aggregate_status,
+        final_eligible=final_eligible,
+        evaluations=evaluations,
+        facts=selected_facts,
+        completeness_verified=completeness_verified,
+        missing_program_rule_count=missing_program_rule_count,
+    )
+
+
 def _format_resolution(facts: Sequence[AdmissionFact]) -> str:
     by_program: Dict[Tuple[str, str, str], List[AdmissionFact]] = {}
     for fact in facts:
@@ -551,8 +977,10 @@ class AdmissionCatalog:
             ]
         if (requested_degree or requested_branches or requested_years) and not filtered:
             return AdmissionResolution(
-                "لا توجد في ملفات القبول المنظمة معلومة مطابقة للمرحلة أو الفرع أو السنة المحددة.",
-                tuple(),
+                "توجد للكيان قواعد قبول منظمة، لكن المرحلة أو الفرع أو السنة "
+                "المذكورة لا تطابق نطاق تلك القواعد. هذا عدم تطابق قيود، "
+                "وليس دليلاً على أن المعلومة غير موجودة.",
+                tuple(dict.fromkeys(selected)),
             )
 
         selected = filtered

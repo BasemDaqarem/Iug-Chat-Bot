@@ -2,7 +2,7 @@ import time
 
 import pytest
 
-from app import query_rewrite
+from app import name_vocabulary, query_rewrite
 from app.chatbot import (
     IUGChatbot,
     _allow_unbounded_admission_textual_support,
@@ -15,6 +15,7 @@ from app.conversation_frame import (
 from app.admissions import (
     AdmissionFact,
     AdmissionResolution,
+    evaluate_eligibility,
     extract_admission_facts,
 )
 from app.chunking import ChunkRecord
@@ -355,6 +356,214 @@ def test_named_eligibility_question_does_not_put_verbs_in_program_entity():
     assert frame.rate == 89
     assert claim.canonical_field == "admission_cutoff"
     assert claim.entity == "الطب"
+
+
+@pytest.mark.parametrize(
+    (
+        "rate", "branch", "expected", "rate_satisfied",
+        "branch_satisfied",
+    ),
+    [
+        (87, "أدبي", False, True, False),
+        (75, "علمي", False, False, True),
+        (87, "علمي", True, True, True),
+        (75, "أدبي", False, False, False),
+    ],
+)
+def test_structured_eligibility_enforces_all_applicable_constraints(
+    rate, branch, expected, rate_satisfied, branch_satisfied
+):
+    fact = AdmissionFact(
+        faculty="كلية الهندسة",
+        program="هندسة الحاسوب",
+        degree="بكالوريوس",
+        branches=("علمي",),
+        min_percentage=80,
+        source="academic_programs",
+        path="doc[0]",
+    )
+
+    evaluation = evaluate_eligibility(
+        [fact],
+        target="هندسة الحاسوب",
+        target_kind="program",
+        rate=rate,
+        branch=branch,
+        degree="bachelor",
+        provenance={
+            "rate": {"source": "current_explicit"},
+            "branch": {"source": "current_explicit"},
+        },
+    )
+
+    assert evaluation is not None
+    assert evaluation.final_eligible is expected
+    [program] = evaluation.evaluations
+    assert program.constraints["rate"]["satisfied"] is rate_satisfied
+    assert program.constraints["branch"]["satisfied"] is branch_satisfied
+    assert program.constraints["rate"]["source"] == "current_explicit"
+    assert program.constraints["branch"]["source"] == "current_explicit"
+
+
+def test_latest_admission_version_is_selected_before_branch_evaluation():
+    facts = [
+        AdmissionFact(
+            faculty="كلية الهندسة",
+            program="هندسة الحاسوب",
+            degree="بكالوريوس",
+            branches=("أدبي",),
+            min_percentage=75,
+            source="academic_programs",
+            path="doc[0]",
+            effective_year="2025/2026",
+        ),
+        AdmissionFact(
+            faculty="كلية الهندسة",
+            program="هندسة الحاسوب",
+            degree="بكالوريوس",
+            branches=("علمي",),
+            min_percentage=80,
+            source="academic_programs",
+            path="doc[1]",
+            effective_year="2026/2027",
+        ),
+    ]
+
+    evaluation = evaluate_eligibility(
+        facts,
+        target="هندسة الحاسوب",
+        target_kind="program",
+        rate=87,
+        branch="أدبي",
+        degree="bachelor",
+    )
+
+    assert evaluation is not None
+    [program] = evaluation.evaluations
+    assert program.effective_year == "2026/2027"
+    assert program.constraints["rate"]["required_value"] == 80
+    assert program.constraints["branch"]["satisfied"] is False
+    assert program.final_eligible is False
+
+
+def test_faculty_eligibility_aggregates_underlying_program_rules():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([
+        {"scope": {
+            "faculty": "كلية الهندسة", "program": "برنامج ألف",
+            "degree_level": "bachelor",
+        }},
+        {"scope": {
+            "faculty": "كلية الهندسة", "program": "برنامج باء",
+            "degree_level": "bachelor",
+        }},
+    ]))
+    facts = [
+        AdmissionFact(
+            faculty="كلية الهندسة",
+            program="برنامج ألف",
+            degree="بكالوريوس",
+            branches=("أدبي",),
+            min_percentage=80,
+            source="academic_programs",
+            path="doc[0]",
+        ),
+        AdmissionFact(
+            faculty="كلية الهندسة",
+            program="برنامج باء",
+            degree="بكالوريوس",
+            branches=("علمي",),
+            min_percentage=65,
+            source="academic_programs",
+            path="doc[1]",
+        ),
+    ]
+    try:
+        evaluation = evaluate_eligibility(
+            facts,
+            target="كلية الهندسة",
+            target_kind="faculty",
+            rate=87,
+            branch="أدبي",
+            degree="bachelor",
+        )
+
+        assert evaluation is not None
+        assert evaluation.aggregate_status == "eligible_for_some"
+        assert evaluation.final_eligible is None
+        assert evaluation.completeness_verified is True
+        assert [item.final_eligible for item in evaluation.evaluations] == [
+            True, False
+        ]
+    finally:
+        name_vocabulary.install(previous)
+
+
+def test_faculty_wide_rejection_requires_complete_program_rule_coverage():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([
+        {"scope": {
+            "faculty": "كلية الهندسة", "program": program,
+            "degree_level": "bachelor",
+        }}
+        for program in ("برنامج ألف", "برنامج باء", "برنامج جيم")
+    ]))
+    facts = [
+        AdmissionFact(
+            faculty="كلية الهندسة",
+            program=program,
+            degree="بكالوريوس",
+            branches=("علمي",),
+            min_percentage=80,
+            source="academic_programs",
+            path=f"doc[{index}]",
+        )
+        for index, program in enumerate(("برنامج ألف", "برنامج باء"))
+    ]
+    try:
+        evaluation = evaluate_eligibility(
+            facts,
+            target="كلية الهندسة",
+            target_kind="faculty",
+            rate=70,
+            branch="علمي",
+            degree="bachelor",
+        )
+
+        assert evaluation is not None
+        assert evaluation.completeness_verified is False
+        assert evaluation.missing_program_rule_count == 1
+        assert evaluation.aggregate_status == "insufficient"
+        assert evaluation.final_eligible is None
+    finally:
+        name_vocabulary.install(previous)
+
+
+def test_eligibility_prompt_makes_structured_result_authoritative():
+    fact = AdmissionFact(
+        faculty="كلية الهندسة",
+        program="هندسة الحاسوب",
+        degree="بكالوريوس",
+        branches=("علمي",),
+        min_percentage=80,
+        source="academic_programs",
+        path="doc[0]",
+    )
+    evaluation = evaluate_eligibility(
+        [fact],
+        target="هندسة الحاسوب",
+        target_kind="program",
+        rate=87,
+        branch="أدبي",
+        degree="bachelor",
+    )
+
+    assert evaluation is not None
+    prompt = evaluation.prompt_block()
+    assert "قيد المعدل" in prompt
+    assert "قيد الفرع" in prompt
+    assert "النتيجة النهائية للبرنامج: لا" in prompt
+    assert "لا تعِد حساب الأهلية" in prompt
 
 
 def test_rate_filtered_digest_keeps_program_names_for_the_llm():

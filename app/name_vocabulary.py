@@ -107,6 +107,9 @@ class NameVocabulary:
     parent_faculties_by_program: dict[str, list[str]] = field(
         default_factory=dict
     )
+    programs_by_faculty_degree: dict[str, dict[str, list[str]]] = field(
+        default_factory=dict
+    )
     host_institution: str | None = None
     _by_length: list[tuple[int, str, str]] = field(default_factory=list)
     _max_tokens: int = 1
@@ -261,6 +264,44 @@ class NameVocabulary:
                 .get(parent, ())
             )
             result.append(spellings[0] if spellings else parent)
+        return result
+
+    def programs_of_faculty(
+        self, faculty: object, degree: object = None
+    ) -> list[str]:
+        """Corpus-backed child programmes, optionally within one degree."""
+        canonical = self.resolve_as(faculty, "faculty") or _key(faculty)
+        if degree not in (None, ""):
+            aliases = {
+                "bachelor": {"bachelor", "بكالوريوس"},
+                "masters": {"masters", "master", "ماجستير"},
+                "phd": {"phd", "دكتوراه"},
+                "diploma": {"diploma", "دبلوم"},
+            }
+            degree_key = _key(degree)
+            wanted = aliases.get(degree_key, {degree_key})
+            programs = list(dict.fromkeys(
+                program
+                for key, values in self.programs_by_faculty_degree.get(
+                    canonical, {}
+                ).items()
+                if key in wanted
+                for program in values
+            ))
+        else:
+            programs = [
+                program
+                for program, parents in self.parent_faculties_by_program.items()
+                if canonical in parents
+            ]
+        result: list[str] = []
+        for program in programs:
+            spellings = (
+                self.spellings_by_kind_canonical
+                .get("program", {})
+                .get(program, ())
+            )
+            result.append(spellings[0] if spellings else program)
         return result
 
     def resolve(self, surface: object) -> str | None:
@@ -570,6 +611,7 @@ def build(
         "program": {},
     }
     parent_faculties_by_program: dict[str, list[str]] = {}
+    programs_by_faculty_degree: dict[str, dict[str, list[str]]] = {}
     official: set[str] = set()
 
     def declare(name: object, kind: str) -> str | None:
@@ -628,6 +670,18 @@ def build(
             parents = parent_faculties_by_program.setdefault(program, [])
             if faculty not in parents:
                 parents.append(faculty)
+            degree = _key(
+                scope.get("degree_level")
+                or data.get("degree_level")
+                or data.get("degree")
+                or data.get("academic_degree")
+            )
+            if degree:
+                programs = programs_by_faculty_degree.setdefault(
+                    faculty, {}
+                ).setdefault(degree, [])
+                if program not in programs:
+                    programs.append(program)
         target = program or faculty
         target_kind = "program" if program else "faculty"
         if not target:
@@ -695,6 +749,7 @@ def build(
         spellings_by_canonical=spellings_by_canonical,
         spellings_by_kind_canonical=spellings_by_kind_canonical,
         parent_faculties_by_program=parent_faculties_by_program,
+        programs_by_faculty_degree=programs_by_faculty_degree,
         host_institution=_host_institution(prose),
         _by_length=by_length,
         _max_tokens=max(
