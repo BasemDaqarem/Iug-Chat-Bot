@@ -114,6 +114,47 @@ def test_filtered_eligible_program_set_contains_exact_count_and_rows():
     assert "اللغة العربية" not in chunk
 
 
+def test_cutoff_claim_with_program_list_semantics_uses_exact_enumeration():
+    bot = SimpleNamespace(
+        _uploaded=SimpleNamespace(
+            _admissions=SimpleNamespace(facts=tuple(_admission_facts()))
+        )
+    )
+    plan = SimpleNamespace(
+        claims=[SimpleNamespace(canonical_field="admission_cutoff")],
+        domains=["admissions", "programs"],
+        is_list_question=True,
+        entities={
+            "rate": 91.0,
+            "branch": "علمي",
+            "degree_level": "bachelor",
+        },
+        referenced_result_set={},
+    )
+
+    chunk = _filtered_eligible_program_set(bot, plan, None)
+
+    assert chunk is not None
+    assert _parse_filtered_set([chunk])["count"] == 2
+
+
+def test_named_cutoff_lookup_does_not_become_program_enumeration():
+    bot = SimpleNamespace(
+        _uploaded=SimpleNamespace(
+            _admissions=SimpleNamespace(facts=tuple(_admission_facts()))
+        )
+    )
+    plan = SimpleNamespace(
+        claims=[SimpleNamespace(canonical_field="admission_cutoff")],
+        domains=["admissions", "programs"],
+        is_list_question=False,
+        entities={"rate": 91.0, "program": "الهندسة المدنية"},
+        referenced_result_set={},
+    )
+
+    assert _filtered_eligible_program_set(bot, plan, None) is None
+
+
 def test_filtered_set_exposes_verified_set_completeness():
     bot = SimpleNamespace(
         _uploaded=SimpleNamespace(

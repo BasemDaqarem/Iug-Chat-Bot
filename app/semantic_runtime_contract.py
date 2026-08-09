@@ -629,14 +629,23 @@ def _eligible_fact_rows(
 def _filtered_eligible_program_set(
     bot: Any, plan: Any, allowed_collections: set[str] | None
 ) -> str | None:
-    claims = [
-        claim for claim in (getattr(plan, "claims", []) or [])
-        if str(getattr(claim, "canonical_field", "") or "") == "programs"
-    ]
-    if not claims:
-        return None
+    claim_fields = {
+        str(getattr(claim, "canonical_field", "") or "")
+        for claim in (getattr(plan, "claims", []) or [])
+    }
     entities = getattr(plan, "entities", {}) or {}
     if not isinstance(entities, dict):
+        return None
+    domains = {
+        str(value) for value in (getattr(plan, "domains", []) or [])
+    }
+    cutoff_program_discovery = bool(
+        "admission_cutoff" in claim_fields
+        and "programs" in domains
+        and bool(getattr(plan, "is_list_question", False))
+        and entities.get("rate") not in (None, "")
+    )
+    if "programs" not in claim_fields and not cutoff_program_discovery:
         return None
     reused = _verified_active_result_set_chunk(
         bot, plan, allowed_collections

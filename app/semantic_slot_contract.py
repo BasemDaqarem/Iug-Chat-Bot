@@ -1177,16 +1177,21 @@ def _apply_referenced_result_set(
     current_fields = _requested_fields(semantic, include_general=True)
     specific_fields = current_fields - {"general"}
     normalized_question = _norm(question)
+    constraint_result_set_reference = bool(
+        _CONSTRAINT_CHANGE_REFERENCE_RE.search(normalized_question)
+        or _RATE_REFERENCE_RE.search(normalized_question)
+        or _DEGREE_REFERENCE_RE.search(normalized_question)
+    )
     explicit_cutoff_request = bool(
         any(marker in normalized_question for marker in (
-            "مفتاح", "مفاتيح", "تنسيق", "نسبة قبول", "معدل قبول",
-            "حد ادنى", "الحد الادنى",
+            "مفتاح", "مفاتيح", "تنسيق", "قبول", "نسبة", "نسب",
+            "معدل", "معدلات",
+            "حد ادنى", "الحد الادنى", "حدود قبول",
         ))
-        and not _CONSTRAINT_CHANGE_REFERENCE_RE.search(normalized_question)
+        and not constraint_result_set_reference
     )
     contextual_cutoff_noise = bool(
-        operation == "exhaustiveness"
-        and specific_fields
+        specific_fields
         and specific_fields <= {
             "programs", "faculties", "admission_cutoff",
         }

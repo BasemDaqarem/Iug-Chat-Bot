@@ -461,8 +461,8 @@ def test_explicit_current_rate_replaces_referenced_result_set_rate(question):
         "decision": "planned",
         "context_mode": "followup",
         "operation": "list",
-        "domains": ["programs"],
-        "requested_fields": ["programs"],
+        "domains": ["programs", "admissions"],
+        "requested_fields": ["programs", "admission_cutoff"],
         "entities": {},
         "claims": [{
             "canonical_field": "programs",
@@ -523,8 +523,8 @@ def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
         "decision": "planned",
         "context_mode": "followup",
         "operation": "list",
-        "domains": ["programs"],
-        "requested_fields": ["programs"],
+        "domains": ["programs", "admissions"],
+        "requested_fields": ["programs", "admission_cutoff"],
         "entities": {},
         "claims": [{
             "canonical_field": "programs",
@@ -551,7 +551,16 @@ def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
     assert "للفرع أدبي" in result["standalone_query"]
 
 
-def test_explicit_requirements_field_is_not_overwritten_by_result_set_reference():
+@pytest.mark.parametrize(
+    ("question", "field"),
+    [
+        ("في شروط غيرها؟", "requirements"),
+        ("في معدلات قبول غيرها؟", "admission_cutoff"),
+    ],
+)
+def test_explicit_fact_field_is_not_overwritten_by_result_set_reference(
+    question, field,
+):
     dialogue = [{
         "role": "user",
         "text": "شو تخصصات كلية الهندسة؟",
@@ -571,10 +580,10 @@ def test_explicit_requirements_field_is_not_overwritten_by_result_set_reference(
         "context_mode": "followup",
         "operation": "lookup",
         "domains": ["admissions"],
-        "requested_fields": ["requirements"],
+        "requested_fields": [field],
         "entities": {},
         "claims": [{
-            "canonical_field": "requirements",
+            "canonical_field": field,
             "entity": None,
             "answer_type": "text",
         }],
@@ -582,11 +591,11 @@ def test_explicit_requirements_field_is_not_overwritten_by_result_set_reference(
 
     result = reconcile_semantic_slots(
         semantic,
-        question="في شروط غيرها؟",
+        question=question,
         recent_dialogue=dialogue,
     )
 
-    assert result["requested_fields"] == ["requirements"]
+    assert result["requested_fields"] == [field]
     assert result["operation"] == "lookup"
     assert "referenced_result_set" not in result["semantic_slot_contract"]
 
@@ -698,8 +707,8 @@ def test_filtered_active_result_set_survives_program_followup_without_fake_entit
             "decision": "planned",
             "context_mode": "followup",
             "operation": "list",
-            "domains": ["programs"],
-            "requested_fields": ["programs"],
+            "domains": ["programs", "admissions"],
+            "requested_fields": ["programs", "admission_cutoff"],
             "entities": {"program": "علمي بيناسبني"},
             "claims": [{
                 "canonical_field": "programs",
