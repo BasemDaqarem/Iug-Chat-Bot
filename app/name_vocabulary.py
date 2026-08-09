@@ -655,6 +655,19 @@ def build(
                 key, canonical
             )
 
+    def relate(faculty: str, program: str, degree: object) -> None:
+        parents = parent_faculties_by_program.setdefault(program, [])
+        if faculty not in parents:
+            parents.append(faculty)
+        degree_key = _key(degree)
+        if not degree_key:
+            return
+        faculty_programs = programs_by_faculty_degree.setdefault(
+            faculty, {}
+        ).setdefault(degree_key, [])
+        if program not in faculty_programs:
+            faculty_programs.append(program)
+
     for record in (records or []):
         if not isinstance(record, dict):
             continue
@@ -667,21 +680,38 @@ def build(
             scope.get("program") or data.get("program_name"), "program"
         )
         if faculty and program:
-            parents = parent_faculties_by_program.setdefault(program, [])
-            if faculty not in parents:
-                parents.append(faculty)
-            degree = _key(
+            relate(
+                faculty,
+                program,
                 scope.get("degree_level")
                 or data.get("degree_level")
                 or data.get("degree")
-                or data.get("academic_degree")
+                or data.get("academic_degree"),
             )
-            if degree:
-                programs = programs_by_faculty_degree.setdefault(
-                    faculty, {}
-                ).setdefault(degree, [])
-                if program not in programs:
-                    programs.append(program)
+        # Canonical programme-catalog records enumerate the authoritative
+        # child roster in ``data.programs``.  Use that relationship directly
+        # instead of reconstructing the roster only from individual records;
+        # otherwise one malformed/missing child metadata row silently changes
+        # the faculty's program count.
+        roster_degree = (
+            data.get("degree_level")
+            or scope.get("degree_level")
+            or data.get("degree")
+            or data.get("academic_degree")
+        )
+        roster = data.get("programs")
+        if (
+            faculty
+            and roster_degree
+            and record.get("record_type") == "program_catalog"
+            and isinstance(roster, (list, tuple))
+        ):
+            for raw_program in roster:
+                if not isinstance(raw_program, str):
+                    continue
+                roster_program = declare(raw_program, "program")
+                if roster_program:
+                    relate(faculty, roster_program, roster_degree)
         target = program or faculty
         target_kind = "program" if program else "faculty"
         if not target:

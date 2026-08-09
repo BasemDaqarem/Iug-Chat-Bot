@@ -914,6 +914,10 @@ class UploadedFilesStore:
         """
         with self._state_lock:
             facts = list(self._admissions.facts)
+        # This digest is a table of numeric cutoffs.  Branch-only admission
+        # constraints are evaluated by the structured eligibility path and do
+        # not belong in a percentage table.
+        facts = [fact for fact in facts if fact.min_percentage is not None]
         if allowed_collections is not None:
             facts = [f for f in facts if f.source in allowed_collections]
         if branch:

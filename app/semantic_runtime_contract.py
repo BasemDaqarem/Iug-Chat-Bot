@@ -556,6 +556,12 @@ def _eligible_fact_rows(
     for fact in facts or ():
         if allowed_collections is not None and fact.source not in allowed_collections:
             continue
+        # Exact eligibility enumeration needs a comparable numeric cutoff.
+        # Branch-only facts are still authoritative for rejecting an
+        # incompatible branch, but cannot prove that a rate-qualified program
+        # belongs in a complete positive result set.
+        if fact.min_percentage is None:
+            continue
         if not _degree_matches(degree, fact.degree):
             continue
         if _norm(fact.program) in {"عام", "general"}:

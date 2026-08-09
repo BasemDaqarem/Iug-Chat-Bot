@@ -34,7 +34,7 @@ class AdmissionFact:
     program: str
     degree: str
     branches: Tuple[str, ...]
-    min_percentage: float
+    min_percentage: Optional[float]
     source: str
     path: str
     effective_year: str = ""
@@ -42,18 +42,28 @@ class AdmissionFact:
 
     def descriptor(self) -> str:
         branches = "، ".join(self.branches) if self.branches else "غير محدد"
+        rate = (
+            f"النسبة {self.min_percentage:g} بالمئة"
+            if self.min_percentage is not None
+            else "لا توجد نسبة دنيا رقمية في هذا السجل"
+        )
         return (
             f"شروط القبول والحد الأدنى لمعدل الثانوية | كلية {self.faculty} | "
             f"برنامج {self.program} | درجة {self.degree} | الفروع {branches} | "
-            f"النسبة {self.min_percentage:g} بالمئة"
+            f"{rate}"
         )
 
     def context_line(self) -> str:
         branches = "، ".join(self.branches) if self.branches else "غير محدد"
+        rate = (
+            f"{self.min_percentage:g}%"
+            if self.min_percentage is not None
+            else "غير مسجل"
+        )
         return (
             f"المصدر: {self.source} | الكلية: {self.faculty} | البرنامج: {self.program} | "
             f"الدرجة: {self.degree} | الفروع: {branches} | "
-            f"الحد الأدنى: {self.min_percentage:g}%"
+            f"الحد الأدنى: {rate}"
         )
 
 
@@ -92,6 +102,9 @@ class EligibilityEvaluation:
     facts: Tuple[AdmissionFact, ...]
     completeness_verified: bool
     missing_program_rule_count: int
+    known_program_count: int = 0
+    unevaluated_programs: Tuple[str, ...] = ()
+    indeterminate_programs: Tuple[str, ...] = ()
     strategy: str = "structured_admission_constraint_evaluation"
 
     def as_trace_metadata(self) -> Dict[str, Any]:
@@ -102,8 +115,17 @@ class EligibilityEvaluation:
             "aggregate_status": self.aggregate_status,
             "final_eligible": self.final_eligible,
             "evaluation_count": len(self.evaluations),
+            "known_program_count": self.known_program_count,
+            "evaluated_program_count": len(self.evaluations),
             "completeness_verified": self.completeness_verified,
             "missing_program_rule_count": self.missing_program_rule_count,
+            "not_evaluated_count": len(self.unevaluated_programs),
+            "unevaluated_programs": list(self.unevaluated_programs),
+            "indeterminate_count": len(self.indeterminate_programs),
+            "indeterminate_programs": list(self.indeterminate_programs),
+            "conclusive_program_count": sum(
+                item.final_eligible is not None for item in self.evaluations
+            ),
             "evaluations": [
                 {
                     "subject": item.program,
@@ -132,18 +154,35 @@ class EligibilityEvaluation:
         lines = [
             "[تقييم أهلية مهيكل|admission_eligibility]",
             f"الهدف: {self.target_kind} | {self.target}",
+            "تغطية التقييم: "
+            f"{len(self.evaluations)} من "
+            f"{self.known_program_count or len(self.evaluations)}",
             "النتيجة التجميعية: "
             + aggregate_ar.get(self.aggregate_status, self.aggregate_status),
-            "اكتمال قواعد الهدف: "
+            "اكتمال الحكم على جميع برامج الهدف: "
             + ("متحقق" if self.completeness_verified else "غير مكتمل"),
         ]
         if not self.completeness_verified:
+            unresolved_count = (
+                len(self.unevaluated_programs)
+                + len(self.indeterminate_programs)
+            )
             lines.append(
                 "قاعدة الصياغة الإلزامية: لا تحكم على الكلية/الهدف كله "
                 "بالقبول أو الرفض. اذكر نتيجة البرامج التي قُيّمت فقط، "
-                f"وصرّح بأن {self.missing_program_rule_count} برنامجاً "
-                "مرتبطاً بالهدف لا يملك قاعدة مهيكلة مكتملة في الكتالوج."
+                f"وصرّح بأن {unresolved_count} برنامجاً "
+                "مرتبطاً بالهدف لا تملك قيوده المهيكلة ما يكفي للحكم."
             )
+            if self.unevaluated_programs:
+                lines.append(
+                    "البرامج غير المقيّمة: "
+                    + "، ".join(self.unevaluated_programs)
+                )
+            if self.indeterminate_programs:
+                lines.append(
+                    "البرامج ذات التقييم غير المحسوم: "
+                    + "، ".join(self.indeterminate_programs)
+                )
         for item in self.evaluations:
             rate = item.constraints["rate"]
             branch = item.constraints["branch"]
@@ -168,11 +207,15 @@ class EligibilityEvaluation:
                 f"{rate['student_value']}%"
                 if rate["student_value"] is not None else "غير مقدم"
             )
+            required_rate = (
+                f"{rate['required_value']}%"
+                if rate["required_value"] is not None else "غير مسجل"
+            )
             lines.extend([
                 f"- {item.faculty} | {item.program} | {item.degree}",
                 "  قيد المعدل: "
                 f"قيمة الطالب={student_rate}؛ "
-                f"المطلوب={rate['required_value']}%؛ مستوفى={rate_ok}؛ "
+                f"المطلوب={required_rate}؛ مستوفى={rate_ok}؛ "
                 f"المصدر={rate['source']}",
                 "  قيد الفرع: "
                 f"فرع الطالب={branch['student_value'] or 'غير مقدم'}؛ "
@@ -191,6 +234,28 @@ class EligibilityEvaluation:
             "اشرحها للمستخدم ولا تعِد حساب الأهلية من النصوص المجاورة."
         )
         return "\n".join(lines)
+
+    def generation_instruction(self) -> str:
+        """High-priority wording contract for the normal Answer LLM."""
+        known = self.known_program_count or len(self.evaluations)
+        coverage = f"{len(self.evaluations)} من {known}"
+        if self.completeness_verified:
+            return (
+                "التقييم المهيكل للأهلية هو المرجع النهائي لهذا السؤال، "
+                f"وقد غطى {coverage} برنامجاً. انقل نتيجته التجميعية كما هي "
+                "ولا تعِد حساب الأهلية من المقاطع النصية المجاورة."
+            )
+        unresolved = len(self.unevaluated_programs) + len(
+            self.indeterminate_programs
+        )
+        conclusive = max(0, known - unresolved)
+        return (
+            "تعليمات أهلية إلزامية: التقييم المهيكل أنشأ تغطية لـ"
+            f"{coverage} برنامجاً، لكنه حسم {conclusive} من {known} فقط "
+            f"وبقي {unresolved} غير محسوم. لا تبدأ الجواب بنعم أو لا، ولا تقل "
+            "إن كل برامج الكلية تقبل أو ترفض السائل. ميّز صراحةً بين نتائج "
+            "البرامج المقيّمة والبرامج التي لم تكتمل لها قاعدة تسمح بالحكم."
+        )
 
 
 def _scalar(value) -> Optional[str]:
@@ -259,7 +324,11 @@ def _default_faculty(collection: str, docs: Sequence[dict]) -> str:
 
 
 def _degree_from(node: dict, inherited: str) -> str:
-    explicit = _scalar(node.get("degree")) or _scalar(node.get("academic_degree"))
+    explicit = (
+        _scalar(node.get("degree"))
+        or _scalar(node.get("academic_degree"))
+        or _scalar(node.get("degree_level"))
+    )
     if explicit:
         return explicit
     category = str(node.get("category", ""))
@@ -413,6 +482,50 @@ def extract_admission_facts(
                         doc_index=int(local.get("doc_index", -1)),
                     ))
 
+        # A branch restriction is an independent admission constraint.  Some
+        # canonical programme records carry the allowed branches even when a
+        # programme-specific numeric cutoff is absent (for example a track
+        # whose cutoff is not separately published).  The old extractor only
+        # emitted facts inside the percentage block above, so those programmes
+        # disappeared from branch eligibility evaluation entirely.
+        #
+        # When a nested admission_criteria object has a numeric or branch rule,
+        # it is the more specific source and will be visited recursively.  Do
+        # not also emit the broader top-level programme availability list,
+        # which could otherwise weaken a precise "scientific only" rule.
+        nested_criteria = node.get("admission_criteria")
+        nested_has_specific_constraint = bool(
+            (
+                _percentage_fields(nested_criteria)
+                or _branches(
+                    nested_criteria.get("allowed_high_school_branches")
+                )
+            )
+            if isinstance(nested_criteria, dict) else ()
+        )
+        branch_only = (
+            _branches(node.get("allowed_high_school_branches"))
+            if not percentages and not nested_has_specific_constraint else ()
+        )
+        if branch_only and local.get("faculty"):
+            target_programs = local.get("programs") or ("عام",)
+            degree = local.get("degree") or _DEGREE_BACHELOR
+            for program in target_programs:
+                facts.append(AdmissionFact(
+                    faculty=str(local["faculty"]),
+                    program=str(program),
+                    degree=str(degree),
+                    branches=tuple(branch_only),
+                    min_percentage=None,
+                    source=collection,
+                    path=(
+                        f"{path}.allowed_high_school_branches"
+                        if path else "allowed_high_school_branches"
+                    ),
+                    effective_year=str(local.get("year", "")),
+                    doc_index=int(local.get("doc_index", -1)),
+                ))
+
         for key, value in node.items():
             if isinstance(value, (dict, list)):
                 child_path = f"{path}.{key}" if path else key
@@ -527,7 +640,10 @@ def _program_evaluation(
     representative = sorted(
         selected,
         key=lambda fact: (
-            -float(fact.min_percentage), str(fact.source), str(fact.path)
+            fact.min_percentage is None,
+            -float(fact.min_percentage) if fact.min_percentage is not None else 0,
+            str(fact.source),
+            str(fact.path),
         ),
     )[0]
     accepted = sorted({
@@ -554,13 +670,16 @@ def _program_evaluation(
             and wanted_branch in {_branch_name(value) for value in fact.branches}
         )
     ]
-    rate_facts = matching_branch_facts or list(selected)
+    rate_facts = [
+        fact for fact in (matching_branch_facts or list(selected))
+        if fact.min_percentage is not None
+    ]
     rate_values = sorted({float(fact.min_percentage) for fact in rate_facts})
-    threshold = max(rate_values)
+    threshold = max(rate_values) if rate_values else None
     # Multiple values for the same requested branch in the same effective
     # version are conflicting rules.  Values for different branches are not.
     rate_conflict = bool(matching_branch_facts and len(rate_values) > 1)
-    if rate is None or rate_conflict:
+    if rate is None or rate_conflict or threshold is None:
         rate_satisfied: Optional[bool] = None
     else:
         rate_satisfied = float(rate) >= threshold
@@ -592,7 +711,7 @@ def _program_evaluation(
             "rate": {
                 "student_value": rate,
                 "required_value": threshold,
-                "applicable": True,
+                "applicable": threshold is not None,
                 "satisfied": rate_satisfied,
                 "conflict": rate_conflict,
                 "source": _constraint_source(
@@ -692,17 +811,35 @@ def evaluate_eligibility(
         return None
 
     missing_program_rule_count = 0
-    completeness_verified = True
+    known_program_count = len(evaluations)
+    unevaluated_programs: Tuple[str, ...] = ()
+    indeterminate_programs: Tuple[str, ...] = tuple(
+        item.program for item in evaluations
+        if item.final_eligible is None
+    )
+    completeness_verified = not indeterminate_programs
     if target_kind == "faculty":
         known = name_vocabulary.installed().programs_of_faculty(
             target, requested_degree
         )
+        known_program_count = len(known)
         evaluated_names = [item.program for item in evaluations]
-        missing_program_rule_count = sum(
-            1 for program in known
-            if not any(_same_entity(program, value, "program") for value in evaluated_names)
+        unevaluated_programs = tuple(
+            program for program in known
+            if not any(
+                _same_entity(program, value, "program")
+                for value in evaluated_names
+            )
         )
-        completeness_verified = missing_program_rule_count == 0 and bool(explicit)
+        missing_program_rule_count = len(unevaluated_programs)
+        # Faculty-wide completeness is query-specific.  A branch mismatch can
+        # conclusively reject a programme even when its numeric threshold is
+        # not separately published; an unresolved programme cannot be used to
+        # make a faculty-wide claim.  The canonical roster is what proves that
+        # every child programme was considered.
+        completeness_verified = bool(known) and not unevaluated_programs and all(
+            item.final_eligible is not None for item in evaluations
+        )
 
     outcomes = [item.final_eligible for item in evaluations]
     conflicting = any(item.evidence_state == "CONFLICTING_EVIDENCE" for item in evaluations)
@@ -746,6 +883,9 @@ def evaluate_eligibility(
         facts=selected_facts,
         completeness_verified=completeness_verified,
         missing_program_rule_count=missing_program_rule_count,
+        known_program_count=known_program_count,
+        unevaluated_programs=unevaluated_programs,
+        indeterminate_programs=indeterminate_programs,
     )
 
 
@@ -852,6 +992,11 @@ class AdmissionCatalog:
             return
         vectors = []
         for fact in self._facts:
+            # The legacy semantic cutoff resolver is numeric by definition.
+            # Branch-only constraints remain available through ``facts`` for
+            # structured eligibility, but must not masquerade as cutoff rows.
+            if fact.min_percentage is None:
+                continue
             vector = vector_for_fact(fact)
             if vector is None:
                 continue
@@ -892,10 +1037,14 @@ class AdmissionCatalog:
 
         normalized_question = normalize_arabic(question).lower()
         best_fact = self._search_facts[best_index]
+        numeric_facts = [
+            fact for fact in self._facts
+            if fact.min_percentage is not None
+        ]
 
         faculty_matches: Dict[str, int] = {}
         program_matches: Dict[Tuple[str, str], int] = {}
-        for fact in self._facts:
+        for fact in numeric_facts:
             faculty_norm = normalize_arabic(fact.faculty).lower()
             program_norm = normalize_arabic(fact.program).lower()
             faculty_overlap = len(question_tokens & _entity_tokens(fact.faculty))
@@ -930,15 +1079,15 @@ class AdmissionCatalog:
 
         asks_for_faculty = "كليه" in question_tokens and best_faculty_score > 0
         if asks_for_faculty:
-            selected = [fact for fact in self._facts if fact.faculty == best_faculty]
+            selected = [fact for fact in numeric_facts if fact.faculty == best_faculty]
         elif best_program_score > 0:
             selected = [
-                fact for fact in self._facts
+                fact for fact in numeric_facts
                 if fact.program == best_program and fact.faculty == program_faculty
             ]
         elif best_faculty_score > 0:
             selected = [
-                fact for fact in self._facts
+                fact for fact in numeric_facts
                 if fact.faculty == best_faculty
             ]
 

@@ -259,6 +259,49 @@ def test_admission_year_is_not_guessed_when_answer_mentions_two_years():
     assert {fact.effective_year for fact in facts} == {""}
 
 
+def test_branch_constraint_is_extracted_without_a_numeric_cutoff():
+    docs = [{
+        "data": {
+            "faculty_name": "كلية الهندسة",
+            "program_name": "مسار هندسي",
+            "degree": "بكالوريوس",
+            "admission_criteria": {},
+            "allowed_high_school_branches": ["علمي فقط"],
+        },
+    }]
+
+    facts = extract_admission_facts("academic_programs", docs)
+
+    assert len(facts) == 1
+    [fact] = facts
+    assert fact.program == "مسار هندسي"
+    assert fact.branches == ("علمي",)
+    assert fact.min_percentage is None
+    assert fact.path.endswith("allowed_high_school_branches")
+
+
+def test_specific_numeric_criteria_prevents_broader_branch_duplication():
+    docs = [{
+        "data": {
+            "faculty_name": "كلية الهندسة",
+            "program_name": "برنامج هندسي",
+            "degree": "بكالوريوس",
+            "admission_criteria": {
+                "min_high_school_percentage": 80,
+                "allowed_high_school_branches": ["علمي فقط"],
+            },
+            "allowed_high_school_branches": ["علمي", "صناعي"],
+        },
+    }]
+
+    facts = extract_admission_facts("academic_programs", docs)
+
+    assert len(facts) == 1
+    [fact] = facts
+    assert fact.min_percentage == 80
+    assert fact.branches == ("علمي",)
+
+
 def test_structured_competitive_fact_keeps_exact_record_narrative():
     store = UploadedFilesStore()
     fact = AdmissionFact(
@@ -495,6 +538,91 @@ def test_faculty_eligibility_aggregates_underlying_program_rules():
         assert [item.final_eligible for item in evaluation.evaluations] == [
             True, False
         ]
+    finally:
+        name_vocabulary.install(previous)
+
+
+def test_faculty_branch_failure_covers_numeric_and_branch_only_programs():
+    programs = tuple(f"برنامج هندسي {index:02d}" for index in range(1, 16))
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([{
+        "record_type": "program_catalog",
+        "scope": {
+            "faculty": "كلية الهندسة",
+            "degree_level": "bachelor",
+        },
+        "data": {
+            "faculty_name": "كلية الهندسة",
+            "degree_level": "bachelor",
+            "program_count": 15,
+            "programs": list(programs),
+        },
+    }]))
+    facts = [
+        AdmissionFact(
+            faculty="كلية الهندسة",
+            program=program,
+            degree="بكالوريوس",
+            branches=("علمي",),
+            min_percentage=80 if index <= 11 else None,
+            source="academic_programs",
+            path=f"doc[{index}]",
+        )
+        for index, program in enumerate(programs, start=1)
+    ]
+    try:
+        evaluation = evaluate_eligibility(
+            facts,
+            target="كلية الهندسة",
+            target_kind="faculty",
+            rate=87,
+            branch="أدبي",
+            degree="bachelor",
+        )
+
+        assert evaluation is not None
+        assert evaluation.known_program_count == 15
+        assert len(evaluation.evaluations) == 15
+        assert evaluation.missing_program_rule_count == 0
+        assert evaluation.unevaluated_programs == ()
+        assert evaluation.indeterminate_programs == ()
+        assert evaluation.completeness_verified is True
+        assert evaluation.aggregate_status == "eligible_for_none"
+        assert evaluation.final_eligible is False
+        assert all(
+            item.constraints["branch"]["satisfied"] is False
+            for item in evaluation.evaluations
+        )
+        branch_only = evaluation.evaluations[-4:]
+        assert all(
+            item.constraints["rate"]["applicable"] is False
+            and item.final_eligible is False
+            and item.evidence_state == "SUPPORTED"
+            for item in branch_only
+        )
+        metadata = evaluation.as_trace_metadata()
+        assert metadata["known_program_count"] == 15
+        assert metadata["evaluated_program_count"] == 15
+        assert metadata["not_evaluated_count"] == 0
+        assert "تغطية التقييم: 15 من 15" in evaluation.prompt_block()
+        assert "غطى 15 من 15 برنامجاً" in evaluation.generation_instruction()
+
+        branch_passes = evaluate_eligibility(
+            facts,
+            target="كلية الهندسة",
+            target_kind="faculty",
+            rate=87,
+            branch="علمي",
+            degree="bachelor",
+        )
+        assert branch_passes is not None
+        assert branch_passes.completeness_verified is False
+        assert branch_passes.final_eligible is None
+        assert branch_passes.aggregate_status == "eligible_for_some"
+        assert branch_passes.unevaluated_programs == ()
+        assert branch_passes.indeterminate_programs == programs[-4:]
+        assert branch_passes.as_trace_metadata()["indeterminate_count"] == 4
+        assert "وبقي 4 غير محسوم" in branch_passes.generation_instruction()
     finally:
         name_vocabulary.install(previous)
 

@@ -267,6 +267,7 @@ _TRACE_FREE_TEXT_KEYS = {
 _TRACE_FREE_TEXT_COLLECTION_KEYS = {
     "comparison_entities", "entity_candidates", "unresolved_clauses",
     "rejected_history_academic_anchor", "entity_terms",
+    "unevaluated_programs", "indeterminate_programs",
 }
 _TRACE_SENSITIVE_MAPPING_KEYS = {
     "entities", "metadata_filters", "filters", "current_explicit_slots",
@@ -4086,6 +4087,10 @@ class IUGChatbot:
             max_chars=context_budget,
         )
         dynamic_instructions: list[str] = []
+        if eligibility_evaluation is not None:
+            dynamic_instructions.append(
+                eligibility_evaluation.generation_instruction()
+            )
         scholarship_name_only = bool(
             any(
                 claim.canonical_field == "scholarships"
