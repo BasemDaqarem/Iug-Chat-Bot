@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.admissions import AdmissionFact
-from app import config
+from app import config, semantic_rag
 from app.chatbot import (
     IUGChatbot,
     _merge_admission_evidence,
@@ -11,6 +11,7 @@ from app.chatbot import (
 )
 from app.conversation_frame import build_query_plan
 from app.semantic_runtime_contract import (
+    _access_scope_value,
     _access_scope_fingerprint,
     _enrich_prepared_active_result_set,
     _evidence_advisory,
@@ -122,7 +123,7 @@ def test_filtered_eligible_program_set_contains_exact_count_and_rows():
     chunk = _filtered_eligible_program_set(bot, plan, None)
 
     assert chunk is not None
-    assert chunk.startswith("[مجموعة قبول مهيكلة كاملة|eligible_programs]")
+    assert chunk.startswith("[مجموعة أهلية مهيكلة|eligible_programs]")
     assert "عدد البرامج الفريدة: 2" in chunk
     assert "التمريض" in chunk
     assert "الهندسة المدنية" in chunk
@@ -187,17 +188,21 @@ def test_filtered_set_exposes_verified_set_completeness():
     assert parsed["count"] == 2
 
     prepared = {
-        "chunks": [chunk],
+        "chunks": ["rendered evidence may be truncated or translated"],
+        "verified_result_set": plan.verified_result_set,
         "retrieval_metadata": {"query_plan": {}},
     }
     completeness = _prepare_set_completeness(prepared)
-    assert completeness == {
-        "required": True,
-        "verified": True,
-        "strategy": "structured_admission_filtered_enumeration",
-        "unique_count": 2,
-        "kind": "eligible_programs",
-    }
+    assert completeness is not None
+    assert completeness["required"] is True
+    assert completeness["verified"] is True
+    assert completeness["strategy"] == "shared_admission_constraint_evaluator"
+    assert completeness["unique_count"] == 2
+    assert completeness["kind"] == "eligible_programs"
+    assert completeness["source"] == "shared_eligibility_evaluator"
+    assert completeness["evaluator_version"]
+    assert completeness["evaluated_program_count"] == 4
+    assert completeness["indeterminate_program_count"] == 0
 
 
 def test_verified_set_prefers_full_validation_evidence_over_truncated_prompt():
@@ -239,8 +244,8 @@ def test_verified_eligibility_members_are_persisted_and_scope_safe_for_reuse():
     )
     full = _filtered_eligible_program_set(initial_bot, initial_plan, None)
     prepared = {
-        "chunks": ["bounded prompt without the complete set"],
-        "validation_chunks": [full],
+        "chunks": ["corrupt/truncated Arabic rendering must not be state"],
+        "verified_result_set": initial_plan.verified_result_set,
         "planning_summary": {
             "active_result_set": {
                 "field": "programs",
@@ -262,6 +267,8 @@ def test_verified_eligibility_members_are_persisted_and_scope_safe_for_reuse():
     assert active is not None
     assert active["unique_count"] == 2
     assert active["completeness_verified"] is True
+    assert active["source"] == "shared_eligibility_evaluator"
+    assert active["evaluator_version"]
     assert [item["program"] for item in active["members"]] == [
         "التمريض", "الهندسة المدنية",
     ]
@@ -284,13 +291,78 @@ def test_verified_eligibility_members_are_persisted_and_scope_safe_for_reuse():
     parsed = _parse_filtered_set([reused])
     assert parsed is not None
     assert parsed["count"] == 2
-    assert parsed["strategy"] == "structured_eligibility_active_set_reuse"
+    assert parsed["strategy"] == (
+        "shared_eligibility_evaluator_active_set_reuse"
+    )
     assert [item["program"] for item in parsed["members"]] == [
         "التمريض", "الهندسة المدنية",
     ]
     assert _filtered_eligible_program_set(
         reuse_bot, followup_plan, {"private_admissions"}
     ) is None
+
+
+def test_incomplete_structured_set_reuses_confirmed_members_without_claiming_complete():
+    branch_only = AdmissionFact(
+        faculty="كلية الهندسة",
+        program="مسار هندسي",
+        degree="بكالوريوس",
+        branches=("علمي",),
+        min_percentage=None,
+        source="academic_programs",
+        path="doc[0].allowed_high_school_branches",
+    )
+    initial_bot = SimpleNamespace(
+        _uploaded=SimpleNamespace(
+            _admissions=SimpleNamespace(facts=(branch_only,))
+        )
+    )
+    initial_plan = SimpleNamespace(
+        claims=[SimpleNamespace(canonical_field="programs")],
+        entities={
+            "rate": 91.0,
+            "branch": "علمي",
+            "degree_level": "bachelor",
+        },
+    )
+    assert _filtered_eligible_program_set(initial_bot, initial_plan, None)
+    prepared = {
+        "chunks": ["rendering is not state"],
+        "verified_result_set": initial_plan.verified_result_set,
+        "planning_summary": {},
+    }
+    active = _enrich_prepared_active_result_set(
+        prepared,
+        index_version="index-v1",
+        allowed_collections={"academic_programs"},
+    )
+    assert active is not None
+    assert active["completeness_verified"] is False
+
+    followup_plan = SimpleNamespace(
+        claims=[SimpleNamespace(canonical_field="programs")],
+        entities={
+            "rate": 91.0,
+            "branch": "علمي",
+            "degree_level": "bachelor",
+        },
+        referenced_result_set=active,
+    )
+    reuse_bot = SimpleNamespace(
+        index_version="index-v1",
+        _uploaded=SimpleNamespace(_admissions=SimpleNamespace(facts=())),
+    )
+
+    rendered = _filtered_eligible_program_set(
+        reuse_bot, followup_plan, {"academic_programs"}
+    )
+
+    assert rendered is not None
+    assert followup_plan.verified_result_set["source"] == (
+        "validated_active_reference"
+    )
+    assert followup_plan.verified_result_set["completeness_verified"] is False
+    assert "اكتمال المجموعة: غير مكتملة" in rendered
 
 
 def test_verified_exhaustiveness_followup_instructs_answer_llm_not_to_relist():
@@ -315,6 +387,66 @@ def test_verified_exhaustiveness_followup_instructs_answer_llm_not_to_relist():
     assert _verified_result_set_exhaustiveness_instruction(
         plan, ["مقطع سردي غير مكتمل"]
     ) is None
+
+
+def test_exhaustiveness_instruction_uses_structured_state_not_rendered_arabic():
+    plan = SimpleNamespace(
+        referenced_result_set={
+            "field": "programs",
+            "kind": "eligible_programs",
+            "operation": "exhaustiveness",
+        },
+        verified_result_set={
+            "field": "programs",
+            "kind": "eligible_programs",
+            "members": [],
+            "unique_count": 0,
+            "completeness_verified": True,
+        },
+    )
+
+    instruction = _verified_result_set_exhaustiveness_instruction(
+        plan, ["not an eligibility rendering"]
+    )
+
+    assert instruction is not None
+    assert "لا توجد تخصصات أخرى مطابقة خارجها" in instruction
+
+
+def test_guest_conversation_namespace_is_part_of_turn_plan_cache_identity(
+    monkeypatch,
+):
+    monkeypatch.setattr(semantic_rag, "_TURN_PLAN_CACHE", {})
+    public = {"academic_programs"}
+    scope_a = _access_scope_value(
+        public,
+        conversation_chain=True,
+        session_id="guest-chain:aaaaaaaaaaaaaaaa",
+    )
+    scope_b = _access_scope_value(
+        public,
+        conversation_chain=True,
+        session_id="guest-chain:bbbbbbbbbbbbbbbb",
+    )
+    key_a = semantic_rag.turn_plan_key("same previous", "same current", scope_a)
+    key_b = semantic_rag.turn_plan_key("same previous", "same current", scope_b)
+
+    assert key_a != key_b
+    base_scope = _access_scope_value(public)
+    assert scope_a.startswith(base_scope + "\x00conversation-chain:")
+    assert scope_b.startswith(base_scope + "\x00conversation-chain:")
+    semantic_rag.remember_turn_plan(
+        key_a,
+        {"active_result_set": {"unique_count": 2}},
+        now=100.0,
+        ttl_seconds=60.0,
+    )
+    assert semantic_rag.recall_turn_plan(
+        key_a, now=101.0, ttl_seconds=60.0
+    )["active_result_set"]["unique_count"] == 2
+    assert semantic_rag.recall_turn_plan(
+        key_b, now=101.0, ttl_seconds=60.0
+    ) == {}
 
 
 def test_validated_referenced_result_set_is_projected_into_query_plan():
@@ -788,7 +920,7 @@ def test_runtime_wrappers_keep_compound_evidence_and_do_not_overstate_trace():
     )
 
     chunks = bot._search_claims_for_plan(plan, 8, None)
-    assert chunks[0].startswith("[مجموعة قبول مهيكلة كاملة|eligible_programs]")
+    assert chunks[0].startswith("[مجموعة أهلية مهيكلة|eligible_programs]")
     assert "رسوم البرنامج: 20 دينارًا" in chunks
     assert bot.original_search_calls == 1
 
@@ -982,6 +1114,46 @@ def test_short_unanchored_cross_scope_disagreement_becomes_semantic_ambiguity(
     assert ambiguity["deterministic_fact_fields"] == ["fee"]
     assert ambiguity["current_academic_anchor"] is False
     assert ambiguity["history_dependency"] is False
+
+
+def test_weak_deterministic_followup_guess_does_not_suppress_ambiguity():
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "outside_university",
+        "answer_mode": "direct",
+        "context_mode": "independent",
+        "operation": "explain",
+        "domains": ["general"],
+        "requested_fields": ["general"],
+        "entities": {},
+        "claims": [{"canonical_field": "general", "entity": None}],
+        "needs_clarification": False,
+        "confidence": 0.95,
+        "confidence_by_dimension": {
+            "scope": 0.96,
+            "domain": 0.95,
+            "context": 0.94,
+        },
+    }
+    deterministic = {
+        "context_mode": "followup",
+        "domains": ["fees"],
+        "claims": [{"canonical_field": "fee", "entity": None}],
+        "entities": {},
+    }
+
+    result = reconcile_runtime_semantics(
+        semantic,
+        question="كم الساعة؟",
+        deterministic_plan=deterministic,
+        recent_dialogue=[{"role": "user", "text": "رسالة سابقة"}],
+    )
+
+    assert result["decision"] == "clarify"
+    ambiguity = result["semantic_runtime_contract"]["ambiguity_resolution"]
+    assert ambiguity["history_dependency"] is False
+    assert ambiguity["reason"] == "cross_scope_sense_disagreement"
 
 
 def test_short_unanchored_domain_claim_disagreement_is_ambiguity_even_when_scope_is_university():

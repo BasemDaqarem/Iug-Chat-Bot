@@ -289,15 +289,34 @@
   // الزوار بلا جلسات على الخادم — نحمل آخر 5 أدوار محلياً ونرسلها مع كل
   // سؤال ليفهم البوت المتابعات («هل ممكن انقبل بالتمريض؟» بعد ذكر المعدل).
   const guestHistory = [];
+  const newGuestConversationId = () => {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      const bytes = new Uint8Array(16);
+      window.crypto.getRandomValues(bytes);
+      return Array.from(bytes, (value) => value.toString(16).padStart(2, "0")).join("");
+    }
+    // The ID is only a cache namespace, never a credential. This fallback
+    // keeps old/non-secure browser contexts functional when Web Crypto is absent.
+    return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+  };
+  let guestConversationId = newGuestConversationId();
   async function plainAsk(question, dots) {
     const res = await fetch("/api/chat/guest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ question, history: guestHistory.slice(-5) }),
+      body: JSON.stringify({
+        question,
+        history: guestHistory.slice(-5),
+        conversation_id: guestConversationId,
+      }),
     });
     let data = null; try { data = await res.json(); } catch (_) {}
     dots.remove();
     if (res.ok && data) {
+      if (data.conversation_id) guestConversationId = data.conversation_id;
       const answer = data.answer || "لم أستطع إيجاد إجابة.";
       bubble(answer, "bot");
       guestHistory.push({ user: question, assistant: answer });

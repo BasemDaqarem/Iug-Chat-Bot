@@ -7,7 +7,7 @@ This module keeps those fields atomic and answers matching questions without
 combining unrelated chunks.
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import re
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -26,6 +26,9 @@ _ADMISSION_INTENT_TOKENS = {
     "قبول", "تنسيق", "التحاق", "التحق", "ادخل", "دخول", "معدل", "نسبه", "ثانويه",
 }
 _NON_ADMISSION_TOPICS = {"سعر", "رسوم", "تكلفه", "ساعه"}
+
+
+ELIGIBILITY_EVALUATOR_VERSION = "structured-admission-constraints-v2"
 
 
 @dataclass(frozen=True)
@@ -87,6 +90,7 @@ class ProgramEligibilityEvaluation:
     final_eligible: Optional[bool]
     evidence_state: str
     sources: Tuple[str, ...]
+    evaluator_version: str = ELIGIBILITY_EVALUATOR_VERSION
 
     def as_metadata(self) -> Dict[str, Any]:
         return asdict(self)
@@ -106,12 +110,30 @@ class EligibilityEvaluation:
     unevaluated_programs: Tuple[str, ...] = ()
     indeterminate_programs: Tuple[str, ...] = ()
     strategy: str = "structured_admission_constraint_evaluation"
+    evaluator_version: str = ELIGIBILITY_EVALUATOR_VERSION
+    student_constraints: Dict[str, Any] = field(default_factory=dict)
 
     def as_trace_metadata(self) -> Dict[str, Any]:
+        program_evaluations = [
+            {
+                "subject": item.program,
+                "evaluator_version": item.evaluator_version,
+                "final_eligible": item.final_eligible,
+                "evidence_state": item.evidence_state,
+                "constraints": item.constraints,
+            }
+            for item in self.evaluations
+        ]
         return {
+            "evaluator_version": self.evaluator_version,
             "strategy": self.strategy,
             "target_kind": self.target_kind,
             "subject": self.target,
+            "target": {
+                "kind": self.target_kind,
+                "subject": self.target,
+            },
+            "student_constraints": dict(self.student_constraints),
             "aggregate_status": self.aggregate_status,
             "final_eligible": self.final_eligible,
             "evaluation_count": len(self.evaluations),
@@ -126,16 +148,10 @@ class EligibilityEvaluation:
             "conclusive_program_count": sum(
                 item.final_eligible is not None for item in self.evaluations
             ),
-            "evaluations": [
-                {
-                    "subject": item.program,
-                    "final_eligible": item.final_eligible,
-                    "evidence_state": item.evidence_state,
-                    "constraints": item.constraints,
-                }
-                for item in self.evaluations
-            ],
+            "evaluations": program_evaluations,
+            "program_evaluations": program_evaluations,
         }
+
 
     @property
     def top_chunks(self) -> List[str]:
@@ -256,6 +272,89 @@ class EligibilityEvaluation:
             "إن كل برامج الكلية تقبل أو ترفض السائل. ميّز صراحةً بين نتائج "
             "البرامج المقيّمة والبرامج التي لم تكتمل لها قاعدة تسمح بالحكم."
         )
+
+
+@dataclass(frozen=True)
+class EligibilityResultSet:
+    """A structured discovery result produced by the shared evaluator.
+
+    This object is the internal contract for state, diagnostics and evidence
+    rendering. Arabic text is a view of this state, never an input used to
+    reconstruct it.
+    """
+
+    filters: Dict[str, Any]
+    evaluations: Tuple[ProgramEligibilityEvaluation, ...]
+    members: Tuple[ProgramEligibilityEvaluation, ...]
+    facts: Tuple[AdmissionFact, ...]
+    completeness_verified: bool
+    authorized_program_count: int
+    unevaluated_programs: Tuple[str, ...] = ()
+    indeterminate_programs: Tuple[str, ...] = ()
+    strategy: str = "shared_admission_constraint_evaluator"
+    evaluator_version: str = ELIGIBILITY_EVALUATOR_VERSION
+    provenance: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def unique_count(self) -> int:
+        return len(self.members)
+
+    def as_state(self) -> Dict[str, Any]:
+        def member(item: ProgramEligibilityEvaluation) -> Dict[str, Any]:
+            rate = item.constraints.get("rate", {})
+            branch = item.constraints.get("branch", {})
+            return {
+                "faculty": item.faculty,
+                "program": item.program,
+                "degree": item.degree,
+                "min_percentage": rate.get("required_value"),
+                "branches": list(branch.get("accepted_values") or []),
+                "effective_year": item.effective_year,
+                "sources": list(item.sources),
+            }
+
+        return {
+            "field": "programs",
+            "kind": "eligible_programs",
+            "filters": dict(self.filters),
+            "members": [member(item) for item in self.members],
+            "unique_count": self.unique_count,
+            "count": self.unique_count,
+            "completeness_verified": self.completeness_verified,
+            "strategy": self.strategy,
+            "source": "shared_eligibility_evaluator",
+            "evaluator_version": self.evaluator_version,
+            "authorized_program_count": self.authorized_program_count,
+            "evaluated_program_count": len(self.evaluations),
+            "conclusive_program_count": sum(
+                item.final_eligible is not None for item in self.evaluations
+            ),
+            "unevaluated_program_count": len(self.unevaluated_programs),
+            "unevaluated_programs": list(self.unevaluated_programs),
+            "indeterminate_program_count": len(self.indeterminate_programs),
+            "indeterminate_programs": list(self.indeterminate_programs),
+            "provenance": dict(self.provenance),
+        }
+
+    def as_trace_metadata(self) -> Dict[str, Any]:
+        return {
+            "source": "shared_eligibility_evaluator",
+            "evaluator_version": self.evaluator_version,
+            "strategy": self.strategy,
+            "student_constraints": dict(self.filters),
+            "member_count": self.unique_count,
+            "authorized_program_count": self.authorized_program_count,
+            "evaluated_program_count": len(self.evaluations),
+            "conclusive_program_count": sum(
+                item.final_eligible is not None for item in self.evaluations
+            ),
+            "completeness_verified": self.completeness_verified,
+            "unevaluated_program_count": len(self.unevaluated_programs),
+            "indeterminate_program_count": len(self.indeterminate_programs),
+            "program_evaluations": [
+                item.as_metadata() for item in self.evaluations
+            ],
+        }
 
 
 def _scalar(value) -> Optional[str]:
@@ -629,11 +728,12 @@ def _constraint_source(
     return fallback
 
 
-def _program_evaluation(
+def evaluate_program_constraints(
     facts: Sequence[AdmissionFact], *, rate: Optional[float], branch: Optional[str],
     degree: str, provenance: Dict[str, Any] | None,
     requested_years: Sequence[str],
 ) -> Optional[ProgramEligibilityEvaluation]:
+    """Evaluate one canonical program with the shared constraint kernel."""
     selected = _latest_rule_facts(facts, requested_years)
     if not selected:
         return None
@@ -798,7 +898,7 @@ def evaluate_eligibility(
     evaluations = tuple(
         item
         for group in grouped.values()
-        if (item := _program_evaluation(
+        if (item := evaluate_program_constraints(
             group,
             rate=rate,
             branch=branch,
@@ -886,6 +986,140 @@ def evaluate_eligibility(
         known_program_count=known_program_count,
         unevaluated_programs=unevaluated_programs,
         indeterminate_programs=indeterminate_programs,
+        student_constraints={
+            "rate": rate,
+            "branch": _branch_name(branch) if branch else None,
+            "degree_level": requested_degree,
+            "effective_years": requested_years,
+        },
+    )
+
+
+def evaluate_eligible_programs(
+    facts: Sequence[AdmissionFact], *, rate: Optional[float],
+    branch: Optional[str], degree: Optional[str], question: str = "",
+    allowed_collections: Optional[set[str]] = None,
+    provenance: Dict[str, Any] | None = None,
+    program_roster: Sequence[Dict[str, Any]] | None = None,
+) -> Optional[EligibilityResultSet]:
+    """Enumerate eligible programs through the same kernel as target checks.
+
+    Every authorized program/rule group is evaluated, including branch-only
+    facts.  A positive member requires ``final_eligible is True``.  Any
+    indeterminate or conflicting program keeps the result useful but prevents
+    it from being advertised as an exhaustive verified set.
+    """
+    authorized = [
+        fact for fact in facts
+        if allowed_collections is None or fact.source in allowed_collections
+    ]
+    if not authorized:
+        return None
+    requested_degree = degree or "bachelor"
+    requested_years = list(dict.fromkeys(re.findall(r"20\d{2}", question)))
+    generic_programs = {normalize_arabic("عام"), "general"}
+    grouped: Dict[Tuple[str, str, str], List[AdmissionFact]] = {}
+    for fact in authorized:
+        if not _degree_matches(requested_degree, fact.degree):
+            continue
+        if normalize_arabic(fact.program).lower() in generic_programs:
+            continue
+        key = (
+            normalize_arabic(fact.faculty),
+            normalize_arabic(fact.program),
+            normalize_arabic(fact.degree),
+        )
+        grouped.setdefault(key, []).append(fact)
+    if not grouped:
+        return None
+
+    evaluations = tuple(
+        item
+        for group in grouped.values()
+        if (item := evaluate_program_constraints(
+            group,
+            rate=rate,
+            branch=branch,
+            degree=requested_degree,
+            provenance=provenance,
+            requested_years=requested_years,
+        )) is not None
+    )
+    if not evaluations:
+        return None
+    members = tuple(
+        item for item in evaluations if item.final_eligible is True
+    )
+    known_programs: List[str] = []
+
+    def remember_known(program: Any) -> None:
+        value = str(program or "").strip()
+        if value and not any(
+            _same_entity(value, existing, "program")
+            for existing in known_programs
+        ):
+            known_programs.append(value)
+
+    for entry in program_roster or ():
+        if not isinstance(entry, dict):
+            continue
+        roster_degree = str(entry.get("degree_level") or "").strip()
+        if roster_degree and not _degree_matches(
+            requested_degree, roster_degree
+        ):
+            continue
+        remember_known(entry.get("program"))
+    for group in grouped.values():
+        if group:
+            remember_known(group[0].program)
+
+    unevaluated = tuple(
+        program for program in known_programs
+        if not any(
+            _same_entity(program, item.program, "program")
+            for item in evaluations
+        )
+    )
+    indeterminate = tuple(
+        item.program for item in evaluations if item.final_eligible is None
+    )
+    completeness_verified = bool(
+        len(evaluations) == len(grouped)
+        and not unevaluated
+        and not indeterminate
+        and all(
+            item.evidence_state != "CONFLICTING_EVIDENCE"
+            for item in evaluations
+        )
+    )
+    selected_facts = tuple(dict.fromkeys(
+        fact for group in grouped.values()
+        for fact in _latest_rule_facts(group, requested_years)
+    ))
+    return EligibilityResultSet(
+        filters={
+            "rate": rate,
+            "branch": _branch_name(branch) if branch else None,
+            "degree_level": requested_degree,
+            **(
+                {"effective_years": requested_years}
+                if requested_years else {}
+            ),
+        },
+        evaluations=evaluations,
+        members=members,
+        facts=selected_facts,
+        completeness_verified=completeness_verified,
+        authorized_program_count=len(known_programs),
+        unevaluated_programs=unevaluated,
+        indeterminate_programs=indeterminate,
+        provenance={
+            "authorized_collection_count": (
+                None if allowed_collections is None
+                else len(allowed_collections)
+            ),
+            "authorized_roster_supplied": program_roster is not None,
+        },
     )
 
 

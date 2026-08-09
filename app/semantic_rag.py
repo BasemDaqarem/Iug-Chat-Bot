@@ -910,11 +910,11 @@ def turn_plan_key(
 ) -> str:
     """Cache key for one turn, scoped to the turn it follows.
 
-    A guest mints a fresh subject per request (`app.rbac.Principal`), so there
-    is no server-side session to hang this on.  The normalized access scope is
-    part of the key before the (previous turn, current turn) pair, preventing a
-    cached structured result set from crossing RBAC/private-context boundaries
-    while still allowing public guest follow-ups to recover their prior turn.
+    Guests remain stateless on the server, but the browser supplies an opaque
+    conversation-chain namespace which the caller folds into ``access_scope``.
+    The normalized scope precedes the (previous turn, current turn) pair, so a
+    cached structured result set cannot cross RBAC, private-context, or guest
+    conversation boundaries.
     """
     payload = "␟".join((
         str(access_scope or ""),

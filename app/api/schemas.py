@@ -124,6 +124,14 @@ class StudentChatRequest(BaseModel):
     # للزائر فقط (مسار /chat/guest): سياق محادثته من متصفحه — لا يُخزَّن أبداً.
     # للمسارات الموثّقة يُتجاهَل (سجلهم على الخادم أوثق من أي مدخل عميل).
     history: Optional[List[GuestTurn]] = Field(default=None, max_length=5)
+    # Guest-only opaque namespace for the browser-held conversation chain.
+    # Authenticated routes ignore it; it is not an authentication credential.
+    conversation_id: Optional[str] = Field(
+        default=None,
+        min_length=16,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9._:-]+$",
+    )
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -170,6 +178,13 @@ class ChatResponse(BaseModel):
     trace_id: Optional[str] = Field(
         default=None,
         description="معرّف آمن لمقارنة سجل الاسترجاع عند الإبلاغ عن جواب.",
+    )
+    conversation_id: Optional[str] = Field(
+        default=None,
+        description=(
+            "Opaque guest conversation namespace returned by /chat/guest; "
+            "it is not an authentication credential."
+        ),
     )
 
 

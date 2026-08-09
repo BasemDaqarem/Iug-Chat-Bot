@@ -220,6 +220,7 @@ def _allow_unbounded_admission_textual_support(
 
 
 _VERIFIED_COMPLETE_SET_PREFIXES = (
+    "[مجموعة أهلية مهيكلة|eligible_programs]",
     "[مجموعة قبول مهيكلة كاملة|eligible_programs]",
     "[مجموعة مهيكلة كاملة|programs]",
 )
@@ -232,10 +233,17 @@ def _verified_result_set_exhaustiveness_instruction(
     active = getattr(plan, "referenced_result_set", None)
     if not isinstance(active, dict) or active.get("operation") != "exhaustiveness":
         return None
-    if not any(
+    structured = getattr(plan, "verified_result_set", None)
+    structured_complete = bool(
+        isinstance(structured, dict)
+        and structured.get("kind") == "eligible_programs"
+        and structured.get("completeness_verified")
+    )
+    legacy_complete = any(
         str(chunk).startswith("[مجموعة قبول مهيكلة كاملة|eligible_programs]")
         for chunk in evidence_chunks
-    ):
+    )
+    if not structured_complete and not legacy_complete:
         return None
     return (
         "السائل يسأل هل توجد تخصصات أخرى خارج مجموعة الأهلية السابقة. "
@@ -2737,6 +2745,8 @@ class IUGChatbot:
         )
         if private_context:
             turn_plan_access_scope += "\x00private-session:" + str(session_id)
+        if client_history is not None:
+            turn_plan_access_scope += "\x00conversation-chain:" + str(session_id)
         # الدورُ المصحِّح يضيّق موضوعه ولا يعيد تسميته: «جامعة الزهر» بعد
         # «جامعة الأزهر» ألفٌ ساقطة لا جهةٌ أخرى، وقراءتها اسماً جديداً تُسقط
         # الموضوع كلَّه فيصير الجواب «لا توجد معلومات» عن سؤالٍ سبق أن أُجيب.
@@ -4583,6 +4593,41 @@ class IUGChatbot:
         agent_metadata["retrieval_attempts_used"] = (
             0 if skip_general_retrieval else 1 + int(bool(coverage_retry_query))
         )
+        verified_result_set = dict(
+            getattr(plan, "verified_result_set", {}) or {}
+        )
+        verified_result_set_trace = None
+        if verified_result_set:
+            verified_result_set_trace = {
+                "source": verified_result_set.get("source"),
+                "evaluator_version": verified_result_set.get(
+                    "evaluator_version"
+                ),
+                "strategy": verified_result_set.get("strategy"),
+                "member_count": verified_result_set.get("unique_count"),
+                "completeness_verified": bool(
+                    verified_result_set.get("completeness_verified")
+                ),
+                "authorized_program_count": verified_result_set.get(
+                    "authorized_program_count"
+                ),
+                "evaluated_program_count": verified_result_set.get(
+                    "evaluated_program_count"
+                ),
+                "unevaluated_program_count": verified_result_set.get(
+                    "unevaluated_program_count", 0
+                ),
+                "indeterminate_program_count": verified_result_set.get(
+                    "indeterminate_program_count", 0
+                ),
+                "filters": dict(verified_result_set.get("filters") or {}),
+                "filter_fields": sorted(
+                    str(key)
+                    for key in dict(
+                        verified_result_set.get("filters") or {}
+                    )
+                ),
+            }
         semantic_trace_metadata = planner_trace_metadata(
             semantic_planner,
             redact_sensitive=bool(
@@ -4603,6 +4648,7 @@ class IUGChatbot:
                 eligibility_evaluation.as_trace_metadata()
                 if eligibility_evaluation is not None else None
             ),
+            "verified_result_set": verified_result_set_trace,
             "coverage_requested": coverage_requested,
             "target_k": target_k,
             "fetch_k": fetch_k,
@@ -4723,6 +4769,7 @@ class IUGChatbot:
             "retrieval_metadata": retrieval_metadata,
             "generation_max_tokens": generation_max_tokens,
             "planning_summary": dict(semantic_turn_summary),
+            "verified_result_set": verified_result_set,
         }
 
     def chat_as_student(self, question: str, student_id: str) -> dict:

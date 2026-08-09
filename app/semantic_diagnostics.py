@@ -189,6 +189,7 @@ def _deterministic_reading(plan: Any) -> dict[str, Any]:
     ))
     return {
         "context_mode": plan.get("context_mode"),
+        "operation": plan.get("operation"),
         "intent": plan.get("intent"),
         "domains": list(plan.get("domains") or [])[:24],
         "requested_fields_from_claims": fields[:24],
@@ -242,6 +243,77 @@ def _effective_reading(result: Any) -> dict[str, Any]:
     }
 
 
+_VALIDATED_STATE_SOURCES = {
+    "validated_active_reference", "structured_exact_set",
+}
+_LEGACY_DETERMINISTIC_SOURCES = {
+    "legacy_deterministic_guess", "keyword_parser", "old_standalone_query",
+    "old_query_plan_default",
+}
+
+
+def _applied_override(effective: dict, field: str) -> dict[str, Any] | None:
+    for item in reversed(effective.get("semantic_overrides") or []):
+        if not isinstance(item, dict) or not item.get("applied"):
+            continue
+        if str(item.get("field") or "") == field:
+            return item
+    return None
+
+
+def _authority_dimension(
+    *, field: str, model_value: Any, deterministic_value: Any,
+    effective_value: Any, effective_reading: dict,
+) -> dict[str, Any]:
+    override = _applied_override(effective_reading, field)
+    override_source = str((override or {}).get("source") or "") or None
+    override_reason = str((override or {}).get("reason") or "") or None
+    disagrees = bool(
+        model_value not in (None, [], "")
+        and deterministic_value not in (None, [], "")
+        and model_value != deterministic_value
+    )
+    model_overridden = bool(
+        model_value not in (None, [], "")
+        and effective_value not in (None, [], "")
+        and model_value != effective_value
+    )
+    if override_source:
+        effective_source = override_source
+    elif model_value not in (None, [], "") and effective_value == model_value:
+        effective_source = "semantic_model"
+    elif (
+        deterministic_value not in (None, [], "")
+        and effective_value == deterministic_value
+        and model_value != deterministic_value
+    ):
+        effective_source = "legacy_deterministic_inferred"
+    else:
+        effective_source = "effective_pipeline_default"
+    validated_state_won = effective_source in _VALIDATED_STATE_SOURCES
+    deterministic_won = bool(
+        effective_source in _LEGACY_DETERMINISTIC_SOURCES
+        or effective_source == "legacy_deterministic_inferred"
+    )
+    return {
+        "model": model_value,
+        "deterministic": deterministic_value,
+        "effective": effective_value,
+        "model_vs_deterministic_disagree": disagrees,
+        "model_overridden": model_overridden,
+        "effective_source": effective_source,
+        "override_source": override_source,
+        "override_reason": override_reason,
+        "semantic_won": bool(
+            effective_source == "semantic_model" and effective_value == model_value
+        ),
+        "validated_state_won": validated_state_won,
+        "current_explicit_won": effective_source == "current_explicit",
+        "corpus_validation_won": effective_source == "corpus_validation",
+        "deterministic_won": deterministic_won,
+    }
+
+
 def _authority_diagnostics(model: dict, deterministic: dict, effective: dict) -> dict:
     model_context = model.get("context_mode")
     deterministic_context = deterministic.get("context_mode")
@@ -257,48 +329,44 @@ def _authority_diagnostics(model: dict, deterministic: dict, effective: dict) ->
     deterministic_query = (deterministic.get("standalone_query") or {}).get("sha256")
     effective_query = (effective.get("standalone_query") or {}).get("sha256")
 
+    context = _authority_dimension(
+        field="context_mode",
+        model_value=model_context,
+        deterministic_value=deterministic_context,
+        effective_value=effective_context,
+        effective_reading=effective,
+    )
+    fields = _authority_dimension(
+        field="requested_fields",
+        model_value=model_fields,
+        deterministic_value=deterministic_fields,
+        effective_value=effective_fields,
+        effective_reading=effective,
+    )
+    operation = _authority_dimension(
+        field="operation",
+        model_value=model.get("operation"),
+        deterministic_value=deterministic.get("operation"),
+        effective_value=effective.get("operation"),
+        effective_reading=effective,
+    )
+    query = _authority_dimension(
+        field="standalone_query",
+        model_value=model_query,
+        deterministic_value=deterministic_query,
+        effective_value=effective_query,
+        effective_reading=effective,
+    )
+    query.update({
+        "model_sha256": query.pop("model"),
+        "deterministic_sha256": query.pop("deterministic"),
+        "effective_sha256": query.pop("effective"),
+    })
     return {
-        "context_mode": {
-            "model": model_context,
-            "deterministic": deterministic_context,
-            "effective": effective_context,
-            "model_vs_deterministic_disagree": bool(
-                model_context and deterministic_context
-                and model_context != deterministic_context
-            ),
-            "model_overridden": bool(
-                model_context and effective_context
-                and model_context != effective_context
-            ),
-            "deterministic_won": bool(
-                model_context and deterministic_context and effective_context
-                and model_context != deterministic_context
-                and effective_context == deterministic_context
-            ),
-        },
-        "requested_fields": {
-            "model": model_fields,
-            "deterministic": deterministic_fields,
-            "effective": effective_fields,
-            "model_vs_deterministic_disagree": model_fields != deterministic_fields,
-            "model_overridden": bool(model_fields and model_fields != effective_fields),
-        },
-        "standalone_query": {
-            "model_sha256": model_query,
-            "deterministic_sha256": deterministic_query,
-            "effective_sha256": effective_query,
-            "model_vs_deterministic_disagree": bool(
-                model_query and deterministic_query and model_query != deterministic_query
-            ),
-            "model_overridden": bool(
-                model_query and effective_query and model_query != effective_query
-            ),
-            "deterministic_won": bool(
-                model_query and deterministic_query and effective_query
-                and model_query != deterministic_query
-                and effective_query == deterministic_query
-            ),
-        },
+        "context_mode": context,
+        "requested_fields": fields,
+        "operation": operation,
+        "standalone_query": query,
     }
 
 

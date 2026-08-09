@@ -80,11 +80,6 @@ _PROGRAM_DEFINITION_RE = re.compile(
     r"(?:^|\s)(?:شو|ما|ايش)\s+(?:هو\s+)?(?:تخصص|برنامج)(?:\s|$)"
 )
 _NUMBER_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%?")
-_RESULT_SET_REFERENCE_RE = re.compile(
-    r"(?:غيرهم|غيرها|غيره|غيرهن|هذول|هدول|هؤلاء|فقط\s+(?:هذه|هذي|هدول|هذول)|"
-    r"بس\s+(?:هذه|هذي|هدول|هذول)|عددهم|عددها|كم\s+عددهم|كم\s+عددها)",
-    re.IGNORECASE,
-)
 _DEGREE_REFERENCE_RE = re.compile(
     r"(?:نفس\s+(?:المرحلة|المرحله|الدرجة|الدرجه)|"
     r"(?:المرحلة|المرحله|الدرجة|الدرجه)\s+نفسها)",
@@ -99,11 +94,12 @@ _CONSTRAINT_CHANGE_REFERENCE_RE = re.compile(
     r"(?:^|\s)(?:طيب\s+)?و?لو\s+(?:معدلي|نسبتي|فرعي)(?:\s|$)",
     re.IGNORECASE,
 )
-_RESULT_SET_MORE_RE = re.compile(
-    r"(?:غيرهم|غيرها|غيره|غيرهن|خيارات?\s+(?:اخرى|أخرى)|"
-    r"تخصصات?\s+(?:اخرى|أخرى)|برامج?\s+(?:اخرى|أخرى))",
-    re.IGNORECASE,
-)
+_RESULT_SET_COUNT_TOKENS = {"كم", "عدد", "عددهم", "عددها"}
+_RESULT_SET_EXHAUSTIVENESS_TOKENS = {
+    "غيرهم", "غيرها", "غيره", "غيرهن",
+}
+_RESULT_SET_DEMONSTRATIVE_TOKENS = {"هذول", "هدول", "هؤلاء"}
+_RESULT_SET_EXCLUSIVITY_TOKENS = {"بس", "فقط"}
 _BRANCH_ALIASES = (
     ("علمي", "علمي"),
     ("صناعي", "صناعي"),
@@ -229,8 +225,8 @@ def _has_reference_expression(question: str) -> bool:
     except Exception:
         pass
     tokens = {_norm(token) for token in tokenize(question)}
-    return bool(tokens & _REFERENCE_WORDS) or bool(
-        _RESULT_SET_REFERENCE_RE.search(_norm(question))
+    return bool(tokens & _REFERENCE_WORDS) or query_rewrite.has_reference_tokens(
+        question
     )
 
 
@@ -1069,14 +1065,23 @@ def _strip_invalid_history_academic_anchor(semantic: dict[str, Any]) -> bool:
 def _is_result_set_reference(question: str) -> bool:
     text = _norm(question)
     if (
-        _RESULT_SET_REFERENCE_RE.search(text)
-        or _RATE_REFERENCE_RE.search(text)
+        _RATE_REFERENCE_RE.search(text)
         or _DEGREE_REFERENCE_RE.search(text)
         or _CONSTRAINT_CHANGE_REFERENCE_RE.search(text)
+        or query_rewrite.asks_if_prior_admission_options_are_exhaustive(
+            question
+        )
     ):
         return True
     tokens = set(tokenize(text))
-    return bool(tokens & {"غيرهم", "غيرها", "غيره", "هذول", "هدول", "هؤلاء"})
+    return bool(
+        tokens & (
+            _RESULT_SET_COUNT_TOKENS
+            | _RESULT_SET_EXHAUSTIVENESS_TOKENS
+            | _RESULT_SET_DEMONSTRATIVE_TOKENS
+        )
+        and query_rewrite.has_reference_tokens(question)
+    )
 
 
 def _active_result_set_from_summary(summary: Any) -> dict[str, Any] | None:
@@ -1108,6 +1113,31 @@ def _active_result_set_from_summary(summary: Any) -> dict[str, Any] | None:
     return None
 
 
+def _validated_active_result_set(active: Any) -> bool:
+    """Return whether exact set state is structurally authoritative.
+
+    A planning hint such as ``field=programs`` is useful context, but it is not
+    proof of a count or exhaustive collection. Only the evaluator-produced
+    member payload can authorize the narrow lexical fallback below.
+    """
+    if not isinstance(active, dict) or active.get("kind") != "eligible_programs":
+        return False
+    members = active.get("members")
+    count = active.get("unique_count")
+    completeness = active.get("completeness_verified")
+    return bool(
+        isinstance(members, list)
+        and isinstance(count, int)
+        and count == len(members)
+        and isinstance(completeness, bool)
+        and all(
+            isinstance(member, dict)
+            and str(member.get("program") or "").strip()
+            for member in members
+        )
+    )
+
+
 def _latest_active_result_set(recent_dialogue: Any) -> dict[str, Any] | None:
     for item in reversed(recent_dialogue or []):
         if not isinstance(item, dict) or item.get("role") != "user":
@@ -1123,11 +1153,17 @@ def _latest_active_result_set(recent_dialogue: Any) -> dict[str, Any] | None:
 
 
 def _result_set_operation(question: str, fallback: str = "list") -> str:
-    text = _norm(question)
-    if "كم" in text or "عدد" in text:
+    if fallback in {"count", "exhaustiveness"}:
+        return fallback
+    tokens = set(tokenize(_norm(question)))
+    if tokens & _RESULT_SET_COUNT_TOKENS:
         return "count"
     if (
-        _RESULT_SET_MORE_RE.search(text)
+        tokens & _RESULT_SET_EXHAUSTIVENESS_TOKENS
+        or (
+            tokens & _RESULT_SET_EXCLUSIVITY_TOKENS
+            and tokens & _RESULT_SET_DEMONSTRATIVE_TOKENS
+        )
         or query_rewrite.asks_if_prior_admission_options_are_exhaustive(
             question
         )
@@ -1169,10 +1205,25 @@ def _apply_referenced_result_set(
     semantic: dict[str, Any], *, question: str, recent_dialogue: Any,
     explicit_slots: dict[str, Any],
 ) -> dict[str, Any] | None:
-    if not _is_result_set_reference(question):
+    active = _latest_active_result_set(recent_dialogue)
+    if not active:
         return None
+    semantic_operation = str(semantic.get("operation") or "")
+    semantic_reference = bool(
+        semantic_operation in {"count", "exhaustiveness"}
+        and str(semantic.get("context_mode") or "") in {
+            "followup", "correction", "assistant_reference",
+        }
+        and _requested_fields(semantic, include_general=True)
+        & {"programs", "faculties"}
+    )
+    if not semantic_reference:
+        if not _validated_active_result_set(active):
+            return None
+        if not _is_result_set_reference(question):
+            return None
     operation = _result_set_operation(
-        question, str(semantic.get("operation") or "list")
+        question, semantic_operation or "list"
     )
     current_fields = _requested_fields(semantic, include_general=True)
     specific_fields = current_fields - {"general"}
@@ -1202,9 +1253,6 @@ def _apply_referenced_result_set(
         and not specific_fields <= {"programs", "faculties"}
         and not contextual_cutoff_noise
     ):
-        return None
-    active = _latest_active_result_set(recent_dialogue)
-    if not active:
         return None
     field = str(active.get("field") or "")
     if field not in {"programs", "faculties"}:

@@ -2,6 +2,7 @@ import json
 from types import SimpleNamespace
 
 from app.semantic_diagnostics import (
+    _authority_diagnostics,
     _effective_reading,
     install_semantic_planner_diagnostics,
 )
@@ -211,3 +212,47 @@ def test_override_and_scalar_provenance_are_visible_but_values_are_redacted():
     assert "استعلام قديم حساس" not in serialized
     assert "علمي" not in serialized
     assert "91.0" not in serialized
+
+
+def test_validated_active_state_is_not_reported_as_deterministic_victory():
+    model = {
+        "context_mode": "independent",
+        "operation": "list",
+        "requested_fields": ["programs"],
+    }
+    deterministic = {
+        "context_mode": "followup",
+        "operation": "exhaustiveness",
+        "requested_fields_from_claims": ["programs"],
+    }
+    effective = {
+        "context_mode": "followup",
+        "operation": "exhaustiveness",
+        "requested_fields": ["programs"],
+        "semantic_overrides": [
+            {
+                "field": "context_mode",
+                "source": "validated_active_reference",
+                "reason": "explicit_reference_to_active_result_set",
+                "applied": True,
+            },
+            {
+                "field": "operation",
+                "source": "validated_active_reference",
+                "reason": "explicit_reference_to_active_result_set",
+                "applied": True,
+            },
+        ],
+    }
+
+    authority = _authority_diagnostics(model, deterministic, effective)
+
+    for dimension in ("context_mode", "operation"):
+        diagnostic = authority[dimension]
+        assert diagnostic["effective_source"] == "validated_active_reference"
+        assert diagnostic["override_source"] == "validated_active_reference"
+        assert diagnostic["override_reason"] == (
+            "explicit_reference_to_active_result_set"
+        )
+        assert diagnostic["validated_state_won"] is True
+        assert diagnostic["deterministic_won"] is False

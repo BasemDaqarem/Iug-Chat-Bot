@@ -223,9 +223,16 @@ class QueryPlan:
     semantic_metadata_filters: dict[str, Any] = field(default_factory=dict)
     program_granularity: str = "unspecified"
     referenced_result_set: dict[str, Any] = field(default_factory=dict)
+    # Populated only after the structured admission evaluator runs.  It is a
+    # runtime transport object, not part of language-planning authority.
+    verified_result_set: dict[str, Any] = field(default_factory=dict)
 
     def as_metadata(self) -> dict[str, Any]:
-        return asdict(self)
+        value = asdict(self)
+        # Members can be large and are reported separately in redacted result-
+        # set diagnostics.  They must not inflate or influence QueryPlan.
+        value.pop("verified_result_set", None)
+        return value
 
 
 def _fresh_user_turns(history: list) -> list[str]:

@@ -24,12 +24,18 @@ import time
 from typing import Any
 
 from app import name_vocabulary, retrieval
+from app.admissions import (
+    ELIGIBILITY_EVALUATOR_VERSION,
+    EligibilityResultSet,
+    evaluate_eligible_programs,
+)
 from app.semantic_rag import question_claims_this_university
 from app.semantic_slot_contract import _record_semantic_override
 from app.text_norm import normalize_arabic, tokenize
 
 
-_FILTERED_HEADER = "[مجموعة قبول مهيكلة كاملة|eligible_programs]"
+_FILTERED_HEADER = "[مجموعة أهلية مهيكلة|eligible_programs]"
+_LEGACY_FILTERED_HEADER = "[مجموعة قبول مهيكلة كاملة|eligible_programs]"
 _EXISTING_COMPLETE_HEADER = "[مجموعة مهيكلة كاملة|programs]"
 _FACT_SENSITIVE_FIELDS = {
     "admission_cutoff", "branch", "requirements", "documents", "fee",
@@ -74,14 +80,6 @@ _DEGREE_ALIASES = {
     "masters": {"ماجستير", "دراسات عليا", "masters", "master"},
     "phd": {"دكتوراه", "phd", "doctorate"},
     "diploma": {"دبلوم", "diploma"},
-}
-_BRANCH_ALIASES = {
-    "علمي": "علمي",
-    "صناعي": "صناعي",
-    "ادبي": "أدبي",
-    "أدبي": "أدبي",
-    "شرعي": "شرعي",
-    "تجاري": "تجاري",
 }
 _DIGIT_TRANS = str.maketrans(
     "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹",
@@ -349,12 +347,42 @@ def _history_dependency(
             bool(value) for value in dependencies.values()
         ):
             return True
+        referenced = slot_contract.get("referenced_result_set")
+        if isinstance(referenced, dict) and referenced.get("field") in {
+            "programs", "faculties",
+        }:
+            return True
     semantic_mode = str(semantic.get("context_mode") or "independent")
     deterministic_mode = (
         str(deterministic_plan.get("context_mode") or "independent")
         if isinstance(deterministic_plan, dict) else "independent"
     )
-    return semantic_mode != "independent" or deterministic_mode != "independent"
+    if semantic_mode != "independent" and _confidence_at_least(
+        semantic, "context"
+    ):
+        subject = (
+            str(slot_contract.get("subject") or "").strip()
+            if isinstance(slot_contract, dict) else ""
+        )
+        role = (
+            str(slot_contract.get("role_hint") or "").strip()
+            if isinstance(slot_contract, dict) else ""
+        )
+        if subject and role in {"faculty", "program"}:
+            if name_vocabulary.installed().resolve_as(subject, role):
+                return True
+        reference = _runtime(semantic).get("reference_resolution")
+        if isinstance(reference, dict) and reference.get("source") in {
+            "validated_active_reference", "corpus_validation",
+        }:
+            return True
+    # A lexical/deterministic follow-up guess is only a fallback when Semantic
+    # is weak or incomplete.  It cannot veto a coherent high-confidence
+    # independent/general reading and thereby suppress a real ambiguity.
+    semantic_weak = not _confidence_at_least(semantic, "context") or not (
+        semantic.get("claims") or semantic.get("requested_fields")
+    )
+    return bool(semantic_weak and deterministic_mode != "independent")
 
 
 def _has_current_academic_anchor(
@@ -530,22 +558,6 @@ def _degree_matches(requested: str | None, actual: str) -> bool:
     return any(_norm(alias).lower() in actual_norm for alias in aliases)
 
 
-def _branch_matches(requested: str | None, branches: Any) -> bool:
-    if not requested:
-        return True
-    wanted = _norm(_BRANCH_ALIASES.get(str(requested), str(requested)))
-    values = tuple(branches or ())
-    return bool(values) and any(_norm(value) == wanted for value in values)
-
-
-def _year_key(value: str) -> tuple[int, int]:
-    years = re.findall(r"20\d{2}", str(value or ""))
-    if not years:
-        return (0, 0)
-    parsed = [int(year) for year in years[:2]]
-    return (parsed[0], parsed[-1])
-
-
 def _eligible_fact_rows(
     facts: Any,
     *,
@@ -554,76 +566,95 @@ def _eligible_fact_rows(
     degree: str | None,
     allowed_collections: set[str] | None,
 ) -> list[dict[str, Any]]:
-    candidates = []
-    for fact in facts or ():
-        if allowed_collections is not None and fact.source not in allowed_collections:
-            continue
-        # Exact eligibility enumeration needs a comparable numeric cutoff.
-        # Branch-only facts are still authoritative for rejecting an
-        # incompatible branch, but cannot prove that a rate-qualified program
-        # belongs in a complete positive result set.
-        if fact.min_percentage is None:
-            continue
-        if not _degree_matches(degree, fact.degree):
-            continue
-        if _norm(fact.program) in {"عام", "general"}:
-            continue
-        candidates.append(fact)
-
-    grouped: dict[tuple[str, str, str], list[Any]] = {}
-    for fact in candidates:
-        key = (_norm(fact.faculty), _norm(fact.program), _norm(fact.degree))
-        grouped.setdefault(key, []).append(fact)
-
-    rows: list[dict[str, Any]] = []
-    for _key, variants in grouped.items():
-        explicit_years = [fact for fact in variants if _year_key(fact.effective_year) != (0, 0)]
-        selected = variants
-        if explicit_years:
-            latest = max(_year_key(fact.effective_year) for fact in explicit_years)
-            selected = [
-                fact for fact in explicit_years
-                if _year_key(fact.effective_year) == latest
-            ]
-        # Branch policy belongs to the selected effective version. Filtering
-        # first would resurrect an older row merely because that historical
-        # version allowed the requested branch.
-        selected = [
-            fact for fact in selected
-            if _branch_matches(branch, fact.branches)
-        ]
-        if not selected:
-            continue
-        threshold = max(float(fact.min_percentage) for fact in selected)
-        if float(rate) < threshold:
-            continue
-        representative = sorted(
-            selected,
-            key=lambda fact: (
-                -float(fact.min_percentage),
-                str(fact.source),
-                str(fact.path),
-            ),
-        )[0]
-        branches = sorted({
-            branch_value
-            for fact in selected
-            for branch_value in (fact.branches or ())
-        })
-        sources = sorted({str(fact.source) for fact in selected})
-        rows.append({
-            "faculty": str(representative.faculty),
-            "program": str(representative.program),
-            "degree": str(representative.degree),
-            "branches": branches,
-            "min_percentage": threshold,
-            "effective_year": str(representative.effective_year or ""),
-            "sources": sources,
-        })
+    """Compatibility view backed only by the shared eligibility evaluator."""
+    result = evaluate_eligible_programs(
+        tuple(facts or ()),
+        rate=rate,
+        branch=branch,
+        degree=degree,
+        allowed_collections=allowed_collections,
+    )
+    if result is None:
+        return []
+    rows = result.as_state()["members"]
     rows.sort(key=lambda row: (
-        _norm(row["faculty"]), float(row["min_percentage"]), _norm(row["program"])
+        _norm(row["faculty"]),
+        float(row["min_percentage"] or 0),
+        _norm(row["program"]),
     ))
     return rows
+
+
+def _set_plan_verified_result_set(plan: Any, state: dict[str, Any]) -> None:
+    if hasattr(plan, "verified_result_set") or hasattr(plan, "__dict__"):
+        plan.verified_result_set = dict(state)
+
+
+def _render_eligibility_result_set(state: dict[str, Any]) -> str:
+    """Render structured state for the Answer LLM; never parse it for state."""
+    filters = dict(state.get("filters") or {})
+    members = list(state.get("members") or [])
+    completeness = bool(state.get("completeness_verified"))
+    unevaluated = list(state.get("unevaluated_programs") or [])
+    indeterminate = list(state.get("indeterminate_programs") or [])
+    rate = filters.get("rate")
+    branch = filters.get("branch")
+    degree = filters.get("degree_level")
+    lines = [
+        _FILTERED_HEADER,
+        (
+            f"المعدل: {float(rate):g}%"
+            if rate not in (None, "") else "المعدل: غير محدد"
+        ),
+        f"الفرع: {branch or 'غير محدد'}",
+        f"المرحلة: {degree or 'غير محدد'}",
+        f"إصدار مقيّم الأهلية: {state.get('evaluator_version') or ELIGIBILITY_EVALUATOR_VERSION}",
+        f"استراتيجية المجموعة: {state.get('strategy') or 'shared_admission_constraint_evaluator'}",
+        (
+            "اكتمال المجموعة: مكتملة ومتحقق منها؛ لا توجد نتائج مطابقة "
+            "للقيود خارجها."
+            if completeness
+            else "اكتمال المجموعة: غير مكتملة؛ توجد برامج ذات قيود "
+            "غير كافية للحكم، فلا تنفِ وجود نتائج أخرى."
+        ),
+        f"عدد البرامج المؤهلة المؤكدة: {len(members)}",
+        f"عدد البرامج الفريدة: {len(members)}",
+        "البرامج:",
+    ]
+    for member in members:
+        branches = "، ".join(member.get("branches") or []) or "غير محدد"
+        threshold = member.get("min_percentage")
+        threshold_text = (
+            f"{float(threshold):g}%" if threshold not in (None, "")
+            else "غير مسجل"
+        )
+        year = (
+            f" | السنة: {member['effective_year']}"
+            if member.get("effective_year") else ""
+        )
+        lines.append(
+            f"- {member.get('faculty') or ''} | {member.get('program') or ''} | "
+            f"الحد الأدنى: {threshold_text} | الفروع: {branches}{year}"
+        )
+    if indeterminate:
+        lines.append(
+            "برامج غير محسومة بسبب نقص/تعارض قاعدة مهيكلة: "
+            + "، ".join(str(value) for value in indeterminate)
+        )
+    if unevaluated:
+        lines.append(
+            "برامج في الكتالوج بلا قاعدة قبول مهيكلة كافية للتقييم: "
+            + "، ".join(str(value) for value in unevaluated)
+        )
+    sources = sorted({
+        str(source)
+        for member in members
+        for source in (member.get("sources") or [])
+        if str(source)
+    })
+    if sources:
+        lines.append("المصادر المهيكلة: " + "، ".join(sources))
+    return "\n".join(lines)
 
 
 def _filtered_eligible_program_set(
@@ -663,76 +694,65 @@ def _filtered_eligible_program_set(
         return None
 
     store = getattr(bot, "_uploaded", None)
-    catalog = getattr(store, "_admissions", None)
-    if catalog is None:
+    if store is None:
         return None
-    facts = tuple(getattr(catalog, "facts", ()) or ())
-    if not facts:
-        # An unavailable/unbuilt catalogue is not a verified empty result set.
-        return None
-    authorized_facts = tuple(
-        fact for fact in facts
-        if allowed_collections is None
-        or str(getattr(fact, "source", "")) in allowed_collections
-    )
-    if not authorized_facts:
-        # Likewise, RBAC may leave this principal with no enumerable source.
-        # Do not turn that absence of evidence into a categorical zero result.
-        return None
-    rows = _eligible_fact_rows(
-        authorized_facts,
-        rate=rate_value,
-        branch=str(branch) if branch else None,
-        degree=str(degree) if degree else None,
-        allowed_collections=None,
-    )
-
-    lines = [
-        _FILTERED_HEADER,
-        f"المعدل: {rate_value:g}%",
-        f"الفرع: {branch or 'غير محدد'}",
-        f"المرحلة: {degree or 'غير محدد'}",
-        "استراتيجية المجموعة: structured_admission_filtered_enumeration",
-        "اكتمال المجموعة: مكتملة ومتحقق منها؛ لا توجد نتائج مطابقة للقيود خارجها.",
-        f"عدد البرامج الفريدة: {len(rows)}",
-        "البرامج:",
-    ]
-    for row in rows:
-        branches = "، ".join(row["branches"]) if row["branches"] else "غير محدد"
-        year = f" | السنة: {row['effective_year']}" if row["effective_year"] else ""
-        lines.append(
-            f"- {row['faculty']} | {row['program']} | "
-            f"الحد الأدنى: {row['min_percentage']:g}% | الفروع: {branches}{year}"
+    evaluator = getattr(store, "evaluate_admission_discovery", None)
+    if callable(evaluator):
+        result = evaluator(
+            rate=rate_value,
+            branch=str(branch) if branch else None,
+            degree=str(degree) if degree else None,
+            question=str(getattr(plan, "original_question", "") or ""),
+            allowed_collections=allowed_collections,
         )
-    sources = sorted({
-        source for row in rows for source in row.get("sources", [])
-    })
-    if sources:
-        lines.append("المصادر المهيكلة: " + "، ".join(sources))
+    else:
+        catalog = getattr(store, "_admissions", None)
+        facts = tuple(getattr(catalog, "facts", ()) or ())
+        result = evaluate_eligible_programs(
+            facts,
+            rate=rate_value,
+            branch=str(branch) if branch else None,
+            degree=str(degree) if degree else None,
+            question=str(getattr(plan, "original_question", "") or ""),
+            allowed_collections=allowed_collections,
+        )
+    if not isinstance(result, EligibilityResultSet):
+        # An unavailable or unauthorized catalogue is not an empty result.
+        return None
+    state = result.as_state()
+    _set_plan_verified_result_set(plan, state)
 
     retrieval.record_trace({
         "scope": "complete_set_retrieval",
-        "strategy": "structured_admission_filtered_enumeration",
+        "strategy": state["strategy"],
+        "source": state["source"],
+        "evaluator_version": state["evaluator_version"],
         "field": "programs",
         "rate": rate_value,
         "branch": branch,
         "degree_level": degree,
-        "unique_count": len(rows),
-        "set_completeness_verified": True,
+        "unique_count": state["unique_count"],
+        "evaluated_program_count": state["evaluated_program_count"],
+        "unevaluated_program_count": state["unevaluated_program_count"],
+        "indeterminate_program_count": state["indeterminate_program_count"],
+        "set_completeness_verified": state["completeness_verified"],
     })
-    return "\n".join(lines)
+    return _render_eligibility_result_set(state)
 
 
 def _parse_filtered_set(chunks: Any) -> dict[str, Any] | None:
+    """Legacy text fallback for state produced before structured transport."""
     for chunk in chunks or []:
         text = str(chunk)
-        if not text.startswith(_FILTERED_HEADER):
+        if not text.startswith((_FILTERED_HEADER, _LEGACY_FILTERED_HEADER)):
             continue
         rate = None
         branch = ""
         degree = ""
         declared = None
-        strategy = "structured_admission_filtered_enumeration"
+        strategy = "legacy_rendered_eligibility_parse"
+        evaluator_version = "legacy-rendered-state"
+        completeness_verified = text.startswith(_LEGACY_FILTERED_HEADER)
         rows = []
         in_programs = False
         for raw in text.splitlines()[1:]:
@@ -749,6 +769,12 @@ def _parse_filtered_set(chunks: Any) -> dict[str, Any] | None:
                 degree = line.split(":", 1)[1].strip()
             elif line.startswith("استراتيجية المجموعة:"):
                 strategy = line.split(":", 1)[1].strip() or strategy
+            elif line.startswith("إصدار مقيّم الأهلية:"):
+                evaluator_version = (
+                    line.split(":", 1)[1].strip() or evaluator_version
+                )
+            elif line.startswith("اكتمال المجموعة:"):
+                completeness_verified = "مكتملة ومتحقق منها" in line
             elif line.startswith("عدد البرامج الفريدة:"):
                 try:
                     declared = int(line.split(":", 1)[1].strip().translate(_DIGIT_TRANS))
@@ -781,8 +807,10 @@ def _parse_filtered_set(chunks: Any) -> dict[str, Any] | None:
             "count": declared,
             "rows": rows,
             "members": members,
-            "completeness_verified": True,
+            "completeness_verified": completeness_verified,
             "strategy": strategy,
+            "source": "legacy_rendered_state_fallback",
+            "evaluator_version": evaluator_version,
         }
     return None
 
@@ -818,9 +846,44 @@ def _parse_existing_complete_set(chunks: Any) -> dict[str, Any] | None:
     return None
 
 
+def _structured_result_set(prepared: Any) -> dict[str, Any] | None:
+    if not isinstance(prepared, dict):
+        return None
+    value = prepared.get("verified_result_set")
+    if not isinstance(value, dict) or value.get("kind") != "eligible_programs":
+        return None
+    members = value.get("members")
+    count = value.get("unique_count", value.get("count"))
+    if not isinstance(members, list) or not isinstance(count, int):
+        return None
+    if count != len(members) or any(
+        not isinstance(member, dict) or not str(member.get("program") or "").strip()
+        for member in members
+    ):
+        return None
+    filters = dict(value.get("filters") or {})
+    return {
+        **value,
+        "count": count,
+        "unique_count": count,
+        "members": [dict(member) for member in members],
+        "rate": filters.get("rate"),
+        "branch": filters.get("branch") or "",
+        "degree": filters.get("degree_level") or "",
+        "completeness_verified": bool(value.get("completeness_verified")),
+        "source": value.get("source") or "shared_eligibility_evaluator",
+        "evaluator_version": (
+            value.get("evaluator_version") or ELIGIBILITY_EVALUATOR_VERSION
+        ),
+    }
+
+
 def _verified_set(prepared: Any) -> dict[str, Any] | None:
     if not isinstance(prepared, dict):
         return None
+    structured = _structured_result_set(prepared)
+    if structured is not None:
+        return structured
     # ``chunks`` is the bounded Answer-LLM envelope and may legitimately cut
     # the tail from a long exact set.  Completeness validation must inspect the
     # unbounded de-duplicated evidence first; falling back to prompt chunks is
@@ -833,6 +896,7 @@ def _verified_set(prepared: Any) -> dict[str, Any] | None:
             chunks
         )
         if exact:
+            exact.setdefault("source", "legacy_rendered_state_fallback")
             return exact
     return None
 
@@ -841,6 +905,7 @@ def _access_scope_value(
     allowed_collections: set[str] | None,
     *,
     private_context: bool = False,
+    conversation_chain: bool = False,
     session_id: str = "",
 ) -> str:
     value = (
@@ -849,6 +914,8 @@ def _access_scope_value(
     )
     if private_context:
         value += "\x00private-session:" + str(session_id)
+    if conversation_chain:
+        value += "\x00conversation-chain:" + str(session_id)
     return value
 
 
@@ -864,7 +931,7 @@ def _enrich_prepared_active_result_set(
     index_version: str,
     allowed_collections: set[str] | None,
 ) -> dict[str, Any] | None:
-    """Persist the verified eligibility members for the next follow-up."""
+    """Persist structured eligibility state without parsing rendered Arabic."""
     exact = _verified_set(prepared)
     if not isinstance(exact, dict) or exact.get("kind") != "eligible_programs":
         return None
@@ -886,16 +953,36 @@ def _enrich_prepared_active_result_set(
             filters[key] = value
         else:
             filters.pop(key, None)
+    completeness_verified = bool(exact.get("completeness_verified"))
     active.update({
         "field": "programs",
         "kind": "eligible_programs",
         "filters": filters,
         "members": [dict(member) for member in members],
         "unique_count": int(exact["count"]),
-        "completeness_verified": True,
+        "completeness_verified": completeness_verified,
         "strategy": exact.get("strategy"),
-        "collection_semantics": "filtered_complete_set",
-        "source": "verified_structured_result_set",
+        "collection_semantics": (
+            "filtered_complete_set"
+            if completeness_verified else "filtered_partial_set"
+        ),
+        "source": exact.get("source") or "shared_eligibility_evaluator",
+        "evaluator_version": exact.get("evaluator_version"),
+        "authorized_program_count": exact.get("authorized_program_count"),
+        "evaluated_program_count": exact.get("evaluated_program_count"),
+        "conclusive_program_count": exact.get("conclusive_program_count"),
+        "unevaluated_program_count": exact.get(
+            "unevaluated_program_count", 0
+        ),
+        "unevaluated_programs": list(
+            exact.get("unevaluated_programs") or []
+        ),
+        "indeterminate_program_count": exact.get(
+            "indeterminate_program_count", 0
+        ),
+        "indeterminate_programs": list(
+            exact.get("indeterminate_programs") or []
+        ),
         "index_version": str(index_version or ""),
         "access_scope_hash": _access_scope_fingerprint(allowed_collections),
     })
@@ -941,7 +1028,6 @@ def _verified_active_result_set_chunk(
         return None
     if (
         active.get("kind") != "eligible_programs"
-        or not active.get("completeness_verified")
         or active.get("requires_recompute")
     ):
         return None
@@ -963,42 +1049,47 @@ def _verified_active_result_set_chunk(
         return None
     if count != len(members):
         return None
-    rows = []
     for member in members:
         if not isinstance(member, dict):
             return None
-        faculty = str(member.get("faculty") or "").strip()
         program = str(member.get("program") or "").strip()
         if not program:
             return None
-        rows.append(f"- {faculty} | {program}" if faculty else f"- {program}")
     filters = dict(active.get("filters") or {})
     rate = filters.get("rate")
     branch = filters.get("branch")
     degree = filters.get("degree_level")
-    lines = [
-        _FILTERED_HEADER,
-        f"المعدل: {float(rate):g}%" if rate not in (None, "") else "المعدل: غير محدد",
-        f"الفرع: {branch or 'غير محدد'}",
-        f"المرحلة: {degree or 'غير محدد'}",
-        "استراتيجية المجموعة: structured_eligibility_active_set_reuse",
-        "اكتمال المجموعة: مكتملة ومتحقق منها؛ لا توجد نتائج مطابقة للقيود خارجها.",
-        f"عدد البرامج الفريدة: {count}",
-        "البرامج:",
-        *rows,
-    ]
+    completeness_verified = bool(active.get("completeness_verified"))
+    state = {
+        **active,
+        "field": "programs",
+        "kind": "eligible_programs",
+        "filters": filters,
+        "members": [dict(member) for member in members],
+        "unique_count": count,
+        "count": count,
+        "completeness_verified": completeness_verified,
+        "strategy": "shared_eligibility_evaluator_active_set_reuse",
+        "source": "validated_active_reference",
+        "evaluator_version": (
+            active.get("evaluator_version") or ELIGIBILITY_EVALUATOR_VERSION
+        ),
+    }
+    _set_plan_verified_result_set(plan, state)
     retrieval.record_trace({
         "scope": "complete_set_retrieval",
-        "strategy": "structured_eligibility_active_set_reuse",
+        "strategy": state["strategy"],
+        "source": state["source"],
+        "evaluator_version": state["evaluator_version"],
         "field": "programs",
         "rate": rate,
         "branch": branch,
         "degree_level": degree,
         "unique_count": count,
-        "set_completeness_verified": True,
+        "set_completeness_verified": completeness_verified,
         "reused_verified_set": True,
     })
-    return "\n".join(lines)
+    return _render_eligibility_result_set(state)
 
 
 def _object_claim_fields(plan: Any) -> set[str]:
@@ -1064,7 +1155,9 @@ def _evidence_advisory(prepared: Any) -> dict[str, Any]:
     requested = _fact_fields(plan)
     exact = _verified_set(prepared)
     set_verified = bool(
-        exact and exact.get("kind") in {"programs", "eligible_programs"}
+        exact
+        and exact.get("kind") in {"programs", "eligible_programs"}
+        and exact.get("completeness_verified", True)
     )
     covered_by_set = {"programs"} if set_verified else set()
     resolved = _resolved_fact_fields(contract, requested) | (
@@ -1110,10 +1203,19 @@ def _prepare_set_completeness(prepared: Any) -> dict[str, Any] | None:
         return None
     return {
         "required": True,
-        "verified": True,
+        "verified": bool(exact.get("completeness_verified", True)),
         "strategy": exact.get("strategy"),
         "unique_count": exact.get("count"),
         "kind": exact.get("kind"),
+        "source": exact.get("source"),
+        "evaluator_version": exact.get("evaluator_version"),
+        "evaluated_program_count": exact.get("evaluated_program_count"),
+        "unevaluated_program_count": exact.get(
+            "unevaluated_program_count", 0
+        ),
+        "indeterminate_program_count": exact.get(
+            "indeterminate_program_count", 0
+        ),
     }
 
 
@@ -1314,6 +1416,7 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                 scope = _access_scope_value(
                     allowed_collections,
                     private_context=bool(kwargs.get("private_context")),
+                    conversation_chain=kwargs.get("client_history") is not None,
                     session_id=str(session_id),
                 )
                 key_builder = getattr(chatbot_module, "turn_plan_key", None)
@@ -1385,6 +1488,9 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                     (prepared or {}).get("retrieval_metadata", {})
                     if isinstance(prepared, dict) else {}
                 )
+                verified_result = metadata.get("verified_result_set")
+                if isinstance(verified_result, dict):
+                    summary["verified_result_set"] = dict(verified_result)
                 semantic = metadata.get("semantic_planner")
                 if isinstance(semantic, dict):
                     slot_contract = semantic.get("semantic_slot_contract")

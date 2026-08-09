@@ -13,15 +13,17 @@ from app.conversation_frame import (
     build_query_plan,
 )
 from app.admissions import (
+    ELIGIBILITY_EVALUATOR_VERSION,
     AdmissionFact,
     AdmissionResolution,
+    evaluate_eligible_programs,
     evaluate_eligibility,
     extract_admission_facts,
 )
 from app.chunking import ChunkRecord
 from app import answer_check
 from app.rbac import Principal
-from app.uploaded_files import UploadedFilesStore
+from app.uploaded_files import UploadedFilesStore, _program_roster_from_records
 
 
 def _turn(user: str, *, age_seconds: int = 0) -> dict:
@@ -280,6 +282,27 @@ def test_branch_constraint_is_extracted_without_a_numeric_cutoff():
     assert fact.path.endswith("allowed_high_school_branches")
 
 
+def test_authorized_engineering_catalog_contributes_all_fifteen_programs():
+    programs = [f"برنامج هندسي {index:02d}" for index in range(1, 16)]
+    roster = _program_roster_from_records([{
+        "record_type": "program_catalog",
+        "scope": {
+            "faculty": "كلية الهندسة",
+            "degree_level": "bachelor",
+        },
+        "data": {
+            "faculty_name": "كلية الهندسة",
+            "degree_level": "bachelor",
+            "program_count": 15,
+            "programs": programs,
+        },
+    }])
+
+    assert len(roster) == 15
+    assert {item["program"] for item in roster} == set(programs)
+    assert {item["degree_level"] for item in roster} == {"bachelor"}
+
+
 def test_specific_numeric_criteria_prevents_broader_branch_duplication():
     docs = [{
         "data": {
@@ -446,6 +469,145 @@ def test_structured_eligibility_enforces_all_applicable_constraints(
     assert program.constraints["branch"]["satisfied"] is branch_satisfied
     assert program.constraints["rate"]["source"] == "current_explicit"
     assert program.constraints["branch"]["source"] == "current_explicit"
+
+
+@pytest.mark.parametrize(
+    ("rate", "branch", "expected"),
+    [
+        (87, "أدبي", False),   # rate passes; branch fails
+        (75, "علمي", False),   # branch passes; rate fails
+        (87, "علمي", True),    # every represented constraint passes
+    ],
+)
+def test_targeted_and_discovery_use_the_same_constraint_kernel(
+    rate, branch, expected,
+):
+    fact = AdmissionFact(
+        faculty="كلية الهندسة",
+        program="هندسة الحاسوب",
+        degree="بكالوريوس",
+        branches=("علمي",),
+        min_percentage=80,
+        source="academic_programs",
+        path="doc[0]",
+        effective_year="2026/2027",
+    )
+
+    targeted = evaluate_eligibility(
+        [fact],
+        target="هندسة الحاسوب",
+        target_kind="program",
+        rate=rate,
+        branch=branch,
+        degree="bachelor",
+    )
+    discovery = evaluate_eligible_programs(
+        [fact],
+        rate=rate,
+        branch=branch,
+        degree="bachelor",
+    )
+
+    assert targeted is not None
+    assert discovery is not None
+    assert targeted.evaluator_version == discovery.evaluator_version
+    assert targeted.evaluator_version == ELIGIBILITY_EVALUATOR_VERSION
+    assert targeted.evaluations[0].evaluator_version == (
+        discovery.evaluations[0].evaluator_version
+    )
+    assert targeted.final_eligible is expected
+    assert ("هندسة الحاسوب" in {
+        item.program for item in discovery.members
+    }) is expected
+
+
+@pytest.mark.parametrize(
+    ("faculty", "program"),
+    [
+        ("كلية الهندسة", "هندسة الحاسوب"),
+        ("كلية الطب", "الطب البشري"),
+    ],
+)
+def test_branch_only_scientific_rule_never_admits_literary_in_either_path(
+    faculty, program,
+):
+    fact = AdmissionFact(
+        faculty=faculty,
+        program=program,
+        degree="بكالوريوس",
+        branches=("علمي",),
+        min_percentage=None,
+        source="academic_programs",
+        path="doc[0].allowed_high_school_branches",
+    )
+
+    literary_targeted = evaluate_eligibility(
+        [fact], target=program, target_kind="program", rate=100,
+        branch="أدبي", degree="bachelor",
+    )
+    literary_discovery = evaluate_eligible_programs(
+        [fact], rate=100, branch="أدبي", degree="bachelor",
+    )
+    scientific_targeted = evaluate_eligibility(
+        [fact], target=program, target_kind="program", rate=100,
+        branch="علمي", degree="bachelor",
+    )
+    scientific_discovery = evaluate_eligible_programs(
+        [fact], rate=100, branch="علمي", degree="bachelor",
+    )
+
+    assert literary_targeted is not None
+    assert literary_discovery is not None
+    assert literary_targeted.final_eligible is False
+    assert literary_discovery.members == ()
+    assert literary_discovery.completeness_verified is True
+
+    # A compatible branch cannot manufacture a positive decision when its
+    # numeric threshold is genuinely absent.
+    assert scientific_targeted is not None
+    assert scientific_discovery is not None
+    assert scientific_targeted.final_eligible is None
+    assert scientific_discovery.members == ()
+    assert scientific_discovery.completeness_verified is False
+    assert scientific_discovery.indeterminate_programs == (program,)
+
+
+def test_discovery_does_not_claim_complete_when_catalog_program_lacks_rules():
+    fact = AdmissionFact(
+        faculty="كلية الهندسة",
+        program="هندسة الحاسوب",
+        degree="بكالوريوس",
+        branches=("علمي",),
+        min_percentage=80,
+        source="academic_programs",
+        path="doc[0]",
+    )
+    roster = [
+        {
+            "faculty": "كلية الهندسة",
+            "program": "هندسة الحاسوب",
+            "degree_level": "bachelor",
+        },
+        {
+            "faculty": "كلية الهندسة",
+            "program": "هندسة الميكاترونكس",
+            "degree_level": "bachelor",
+        },
+    ]
+
+    result = evaluate_eligible_programs(
+        [fact],
+        rate=90,
+        branch="علمي",
+        degree="bachelor",
+        program_roster=roster,
+    )
+
+    assert result is not None
+    assert result.authorized_program_count == 2
+    assert result.unevaluated_programs == ("هندسة الميكاترونكس",)
+    assert result.completeness_verified is False
+    assert [member.program for member in result.members] == ["هندسة الحاسوب"]
 
 
 def test_latest_admission_version_is_selected_before_branch_evaluation():

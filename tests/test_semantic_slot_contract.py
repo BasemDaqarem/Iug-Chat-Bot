@@ -6,6 +6,7 @@ from app import name_vocabulary
 from app.semantic_slot_contract import (
     _active_result_set_from_summary,
     _clear_stale_plan_slots,
+    _result_set_operation,
     _role_hint,
     reconcile_semantic_slots,
 )
@@ -433,10 +434,11 @@ def test_explicit_current_rate_replaces_referenced_result_set_rate(question):
         "role": "user",
         "text": "معدلي 91 وفرعي علمي، شو التخصصات المناسبة؟",
         "planning_summary": {
-            "active_result_set": {
-                "field": "programs",
-                "entity": None,
-                "entity_kind": None,
+                    "active_result_set": {
+                        "field": "programs",
+                        "kind": "eligible_programs",
+                        "entity": None,
+                        "entity_kind": None,
                 "filters": {
                     "rate": 91.0,
                     "branch": "علمي",
@@ -690,16 +692,29 @@ def test_filtered_active_result_set_survives_program_followup_without_fake_entit
             "planning_summary": {
                 "active_result_set": {
                     "field": "programs",
+                    "kind": "eligible_programs",
                     "entity": None,
                     "entity_kind": None,
                     "filters": {
                         "rate": 91.0,
                         "branch": "علمي",
                         "degree_level": "bachelor",
-                    },
-                    "collection_semantics": "filtered_complete_set",
-                    "source": "current_turn",
-                }
+                        },
+                        "members": [
+                            {
+                                "faculty": "كلية التمريض",
+                                "program": "التمريض (عام)",
+                            },
+                            {
+                                "faculty": "كلية الهندسة",
+                                "program": "هندسة الحاسوب",
+                            },
+                        ],
+                        "unique_count": 2,
+                        "completeness_verified": True,
+                        "collection_semantics": "filtered_complete_set",
+                        "source": "shared_eligibility_evaluator",
+                    }
             },
         }]
         semantic = {
@@ -805,6 +820,103 @@ def test_has_more_followup_overrides_contextual_cutoff_field_noise():
     assert referenced["unique_count"] == 1
     assert referenced["operation"] == "exhaustiveness"
     assert referenced["members"][0]["program"] == "التمريض (عام)"
+
+
+def test_fresh_result_set_phrase_does_not_manufacture_exhaustiveness():
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "independent",
+        "operation": "list",
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entities": {},
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": None,
+            "answer_type": "list",
+            "confidence": 0.95,
+        }],
+        "needs_clarification": False,
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="في غيرهم؟",
+        recent_dialogue=[],
+    )
+    contract = result["semantic_slot_contract"]
+    assert "referenced_result_set" not in contract
+    assert result["operation"] == "list"
+    assert not any(
+        item.get("source") == "validated_active_reference"
+        and item.get("applied")
+        for item in result.get("semantic_overrides") or []
+    )
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["في غيرهم؟", "فقط هدول؟", "بس هذول؟"],
+)
+def test_bounded_verified_set_exhaustiveness_phrases_share_one_operation(
+    question,
+):
+    assert _result_set_operation(question, "list") == "exhaustiveness"
+
+
+def test_coherent_semantic_set_operation_precedes_lexical_fallback():
+    recent_dialogue = [{
+        "role": "user",
+        "text": "ما البرامج المناسبة لمعدلي؟",
+        "planning_summary": {
+            "active_result_set": {
+                "field": "programs",
+                "kind": "eligible_programs",
+                "filters": {"rate": 91.0, "degree_level": "bachelor"},
+                "members": [{
+                    "faculty": "كلية التمريض",
+                    "program": "التمريض (عام)",
+                }],
+                "unique_count": 1,
+                "completeness_verified": True,
+                "collection_semantics": "filtered_complete_set",
+                "source": "shared_eligibility_evaluator",
+            }
+        },
+    }]
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "followup",
+        "operation": "count",
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entities": {},
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": None,
+            "answer_type": "number",
+            "confidence": 0.96,
+        }],
+        "needs_clarification": False,
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="اذكرهم",
+        recent_dialogue=recent_dialogue,
+    )
+
+    assert result["operation"] == "count"
+    assert result["expected_answer_type"] == "number"
+    assert result["semantic_slot_contract"][
+        "referenced_result_set"
+    ]["operation"] == "count"
 
 
 def test_typed_official_names_keep_shared_faculty_program_surface_distinct():
