@@ -81,14 +81,13 @@ def test_scholarship_context_is_never_a_hard_entity_filter():
     ]
 
 
-def test_semantic_planner_cannot_invent_entity_or_replace_standalone_query():
+def test_semantic_planner_cannot_invent_entity_or_poison_semantic_query():
     history = [
         _fresh_turn(
             "انا امتياز ومحول من جامعة ثانية ايش بطلع الي وايش بطلع علي"
         )
     ]
     frame, plan = build_query_plan(SCHOLARSHIP_QUESTION, history)
-    deterministic_query = plan.standalone_query
     semantic_json = {
         "decision": "planned",
         "scope": "university",
@@ -140,10 +139,14 @@ def test_semantic_planner_cannot_invent_entity_or_replace_standalone_query():
     assert semantic["context_mode"] == CONTEXT_INDEPENDENT
     assert "faculty" not in semantic["entities"]
     assert semantic["claims"][0]["entity"] is None
-    assert semantic["standalone_query"] == deterministic_query
+    assert semantic["standalone_query"] == SCHOLARSHIP_QUESTION
     assert IUGChatbot._apply_semantic_plan(plan, frame, semantic)
     assert plan.context_mode == CONTEXT_INDEPENDENT
-    assert plan.standalone_query == deterministic_query
+    assert normalize_arabic(
+        SCHOLARSHIP_QUESTION.rstrip("؟")
+    ) in normalize_arabic(plan.standalone_query)
+    assert "سؤال محول قديم" not in plan.standalone_query
+    assert "كلية ابن شهيد بطلعلي" not in plan.standalone_query
     assert plan.claims[0].entity is None
 
     # Even a correctly grounded faculty name is applicant context in this
@@ -171,6 +174,157 @@ def test_semantic_planner_cannot_invent_entity_or_replace_standalone_query():
     assert "faculty" not in contextual_semantic["metadata_filters"]
     assert contextual_semantic["claims"][0]["entity"] is None
     assert contextual_semantic["claims"][0]["refined_query"] == SCHOLARSHIP_QUESTION
+    assert contextual_semantic["standalone_query"] == SCHOLARSHIP_QUESTION
+
+
+def test_semantic_compare_decision_owns_context_fields_and_retrieval_queries():
+    question = "ليش أسجل في الجامعة الإسلامية وما أسجل في جامعة ثانية؟"
+    frame, plan = build_query_plan(question, [])
+    deterministic = plan.as_metadata()
+    deterministic.update({
+        "context_mode": "correction",
+        "standalone_query": "خطوات التسجيل في الجامعة الإسلامية",
+        "claims": [{
+            "canonical_field": "procedures",
+            "retrieval_query": "خطوات التسجيل في الجامعة الإسلامية",
+        }],
+    })
+    semantic_json = {
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "direct_answer_safety": "not_eligible",
+        "confidence": 0.98,
+        "confidence_by_dimension": {
+            "scope": 0.99,
+            "context": 0.96,
+            "domain": 0.97,
+            "entity": 0.94,
+            "request": 0.98,
+        },
+        "context_mode": "independent",
+        "operation": "compare",
+        "program_granularity": "unspecified",
+        "domains": ["general"],
+        "requested_fields": ["general"],
+        "entities": {},
+        "context_only_entities": {},
+        "comparison_entities": ["الجامعة الإسلامية", "جامعة ثانية"],
+        "standalone_query": "مقارنة مزايا الجامعة الإسلامية بجامعة ثانية",
+        "preferred_collections": [],
+        "preferred_record_types": [],
+        "metadata_filters": {},
+        "needs_clarification": False,
+        "claims": [
+            {
+                "surface_text": "مزايا الجامعة الإسلامية",
+                "canonical_field": "general",
+                "entity": "الجامعة الإسلامية",
+                "answer_type": "comparison",
+                "confidence": 0.98,
+                "refined_query": "مزايا الجامعة الإسلامية",
+            },
+            {
+                "surface_text": "المقارنة بجامعة ثانية",
+                "canonical_field": "general",
+                "entity": "جامعة ثانية",
+                "answer_type": "comparison",
+                "confidence": 0.96,
+                "refined_query": "معايير مقارنة الجامعة الإسلامية بجامعة ثانية",
+            },
+        ],
+        "unresolved_clauses": [],
+        "concept_resolutions": [],
+        "clarification_question": None,
+    }
+
+    semantic = run_semantic_planner(
+        question=question,
+        deterministic_plan=deterministic,
+        recent_user_turns=[],
+        conversation_frame=frame.as_metadata(),
+        recent_dialogue=[],
+        source_catalog=[],
+        completion=lambda *_args, **_kwargs: json.dumps(
+            semantic_json, ensure_ascii=False
+        ),
+    )
+
+    assert semantic["context_mode"] == CONTEXT_INDEPENDENT
+    assert semantic["operation"] == "compare"
+    assert semantic["requested_fields"] == ["general"]
+    assert semantic["standalone_query"] == semantic_json["standalone_query"]
+    assert [claim["canonical_field"] for claim in semantic["claims"]] == [
+        "general", "general"
+    ]
+    assert [claim["refined_query"] for claim in semantic["claims"]] == [
+        "مزايا الجامعة الإسلامية",
+        "معايير مقارنة الجامعة الإسلامية بجامعة ثانية",
+    ]
+
+
+def test_semantic_followup_beats_lexical_correction_without_replacement_fact():
+    question = "وماذا عن شروطه؟"
+    semantic_json = {
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "direct_answer_safety": "not_eligible",
+        "confidence": 0.97,
+        "context_mode": "followup",
+        "operation": "lookup",
+        "domains": ["admissions"],
+        "requested_fields": ["requirements"],
+        "entities": {"program": "برنامج ألف"},
+        "comparison_entities": [],
+        "standalone_query": "شروط برنامج ألف",
+        "preferred_collections": [],
+        "preferred_record_types": [],
+        "metadata_filters": {},
+        "needs_clarification": False,
+        "claims": [{
+            "surface_text": question,
+            "canonical_field": "requirements",
+            "entity": "برنامج ألف",
+            "answer_type": "text",
+            "confidence": 0.97,
+            "refined_query": "شروط برنامج ألف",
+        }],
+        "unresolved_clauses": [],
+        "concept_resolutions": [],
+        "clarification_question": None,
+    }
+    dialogue = [{
+        "role": "user",
+        "text": "عرفني على برنامج ألف",
+        "planning_summary": {
+            "entity_candidates": ["برنامج ألف"],
+            "claims": [{
+                "canonical_field": "general", "entity": "برنامج ألف"
+            }],
+            "domains": ["programs"],
+        },
+    }]
+
+    semantic = run_semantic_planner(
+        question=question,
+        deterministic_plan={
+            "context_mode": "correction",
+            "standalone_query": "legacy correction query",
+            "claims": [{"canonical_field": "requirements"}],
+            "unresolved_clauses": [],
+            "requires_clarification": False,
+        },
+        recent_user_turns=["عرفني على برنامج ألف"],
+        recent_dialogue=dialogue,
+        source_catalog=[],
+        completion=lambda *_args, **_kwargs: json.dumps(
+            semantic_json, ensure_ascii=False
+        ),
+    )
+
+    assert semantic["context_mode"] == CONTEXT_FOLLOWUP
+    assert semantic["standalone_query"] == "شروط برنامج ألف"
 
 
 def test_online_answer_path_is_single_pass_and_findings_are_advisory():

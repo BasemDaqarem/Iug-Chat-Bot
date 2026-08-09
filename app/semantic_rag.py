@@ -990,11 +990,6 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
         deterministic_context_mode = str(
             deterministic_plan.get("context_mode") or "independent"
         )
-        if deterministic_context_mode in _ALLOWED_CONTEXT_MODES:
-            # Context ownership is deterministic.  The semantic planner may
-            # describe a disagreement in trace metadata, but may not open or
-            # close conversation history based on a stochastic classification.
-            context_mode = deterministic_context_mode
         inherited_scope = inherited_outside_scope(
             question=question,
             previous_user_turns=recent_user_turns,
@@ -1028,16 +1023,10 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             if isinstance(item, dict)
             and str(item.get("canonical_field") or "") in _ALLOWED_FIELDS
         ))
-        closed_request_schema = bool(
-            deterministic_claim_fields
-            and not deterministic_plan.get("unresolved_clauses")
-            and not deterministic_plan.get("requires_clarification")
-            and "general" not in deterministic_claim_fields
-        )
-        if closed_request_schema:
-            # A clear deterministic request owns what must be answered.  The
-            # semantic model may refine retrieval for those fields but cannot
-            # expand «ما المنح؟» into unasked rate/retention/link obligations.
+        if not requested_fields:
+            # A missing semantic field list may use the deterministic parse as
+            # a fallback.  A non-empty semantic list is language meaning and
+            # must not be replaced by an older keyword interpretation.
             requested_fields = deterministic_claim_fields
 
         comparison_entities: list[str] = []
@@ -1143,8 +1132,6 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             field_name = str(item.get("canonical_field") or "")
             if field_name not in _ALLOWED_FIELDS:
                 continue
-            if closed_request_schema and field_name not in requested_fields:
-                continue
             raw_claim_entity = (
                 _bounded_text(item.get("entity"), 160)
                 if item.get("entity") not in (None, "") else None
@@ -1191,19 +1178,40 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 ]
                 or [item["canonical_field"] for item in claims]
             ))
-            templates = {
-                field_name: next((
-                    item for item in claims
-                    if item["canonical_field"] == field_name
-                ), None)
-                for field_name in fields_to_expand
-            }
             expanded_claims = []
             for field_name in fields_to_expand:
-                template = templates.get(field_name) or {}
-                for entity in comparison_entities:
+                field_templates = [
+                    item for item in claims
+                    if item["canonical_field"] == field_name
+                ]
+                for entity_index, entity in enumerate(comparison_entities):
+                    template = next((
+                        item for item in field_templates
+                        if item.get("entity")
+                        and normalize_arabic(str(item["entity"]))
+                        == normalize_arabic(entity)
+                    ), None)
+                    if template is None and field_templates:
+                        template = field_templates[
+                            min(entity_index, len(field_templates) - 1)
+                        ]
+                    template = template or {}
+                    refined_query = _bounded_text(
+                        template.get("refined_query")
+                        or parsed.get("standalone_query")
+                        or question,
+                        600,
+                    )
+                    if normalize_arabic(entity) not in normalize_arabic(
+                        refined_query
+                    ):
+                        refined_query = _bounded_text(
+                            f"{refined_query} — {entity}", 600
+                        )
                     expanded_claims.append({
-                        "surface_text": _bounded_text(question, 500),
+                        "surface_text": _bounded_text(
+                            template.get("surface_text") or question, 500
+                        ),
                         "canonical_field": field_name,
                         "entity": entity,
                         "answer_type": _bounded_text(
@@ -1212,9 +1220,7 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                         "confidence": max(
                             _confidence(template.get("confidence")), 0.9
                         ),
-                        "refined_query": _bounded_text(
-                            f"{question} — {entity}", 600
-                        ),
+                        "refined_query": refined_query,
                     })
             if expanded_claims:
                 claims = expanded_claims
@@ -1348,11 +1354,6 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                     })
 
         explicit_correction = query_rewrite.is_correction(question)
-        if recent_anchor and explicit_correction:
-            # «لا، أريد كلية العلوم» تصحيح بنيوي مؤكد حتى لو وصفه النموذج
-            # بأنه followup. الكيان الجديد نفسه يبقى من نص المستخدم أدناه.
-            context_mode = "correction"
-
         generic_replacement_tokens = _GENERIC_ENTITY_TOKENS
         explicit_replacement_entity = False
         if explicit_correction:
@@ -1365,6 +1366,15 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 if value and informative_tokens:
                     explicit_replacement_entity = True
                     break
+        if (
+            recent_anchor
+            and explicit_correction
+            and explicit_replacement_entity
+        ):
+            # A correction marker alone is only a lexical guess.  It may
+            # override a coherent semantic follow-up only when this turn also
+            # supplies the replacement academic entity explicitly.
+            context_mode = "correction"
 
         reference_dependency = bool(
             recent_anchor
@@ -1507,12 +1517,31 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 value for value in unresolved_clauses
                 if normalize_arabic(value) != question_norm
             ]
-        # The deterministic rewriter owns the online retrieval query.  Keeping
-        # this value stable prevents planner temperature/model variance from
-        # changing top-k, while semantic claims and source hints remain soft.
-        standalone_query = _bounded_text(
-            deterministic_plan.get("standalone_query") or question,
-            1200,
+        raw_entities = canonicalize_semantic_entities(
+            parsed.get("entities") or {}
+        )
+        rejected_academic_entity = any(
+            raw_entities.get(key)
+            and normalize_arabic(str(raw_entities[key]))
+            != normalize_arabic(str(entities.get(key) or ""))
+            for key in _TEXTUAL_ENTITY_KEYS
+        )
+        if (
+            rejected_academic_entity
+            and not query_rewrite.needs_history_context(question)
+        ):
+            context_mode = "independent"
+        # The winning semantic reading owns retrieval meaning.  Corpus/entity
+        # validation may reject an invented identity, in which case the safe
+        # fallback is this turn's own text—not a losing deterministic intent.
+        semantic_query = parsed.get("standalone_query")
+        if rejected_academic_entity or scholarship_request:
+            semantic_query = question
+        standalone_query = _preserve_program_granularity(
+            semantic_query or question,
+            question=question,
+            granularity=program_granularity,
+            max_chars=1200,
         )
         if (
             reference_dependency
