@@ -104,6 +104,9 @@ class NameVocabulary:
     spellings_by_kind_canonical: dict[str, dict[str, list[str]]] = field(
         default_factory=dict
     )
+    parent_faculties_by_program: dict[str, list[str]] = field(
+        default_factory=dict
+    )
     host_institution: str | None = None
     _by_length: list[tuple[int, str, str]] = field(default_factory=list)
     _max_tokens: int = 1
@@ -238,6 +241,27 @@ class NameVocabulary:
                 resolved, ()
             )
         )
+
+    def parent_faculties_of(self, program: object) -> list[str]:
+        """Corpus-backed parent faculties for one canonical programme.
+
+        The relation is learned only from records that declare both
+        ``scope.program`` and ``scope.faculty`` (or their data equivalents).
+        Returning the records' display spelling lets evidence binding follow a
+        real parent record without changing the Semantic programme entity into
+        a faculty.
+        """
+        canonical = self.resolve_as(program, "program") or _key(program)
+        parents = self.parent_faculties_by_program.get(canonical, ())
+        result: list[str] = []
+        for parent in parents:
+            spellings = (
+                self.spellings_by_kind_canonical
+                .get("faculty", {})
+                .get(parent, ())
+            )
+            result.append(spellings[0] if spellings else parent)
+        return result
 
     def resolve(self, surface: object) -> str | None:
         """The official name for a surface form, or None when unrecognised."""
@@ -545,6 +569,7 @@ def build(
         "faculty": {},
         "program": {},
     }
+    parent_faculties_by_program: dict[str, list[str]] = {}
     official: set[str] = set()
 
     def declare(name: object, kind: str) -> str | None:
@@ -599,6 +624,10 @@ def build(
         program = declare(
             scope.get("program") or data.get("program_name"), "program"
         )
+        if faculty and program:
+            parents = parent_faculties_by_program.setdefault(program, [])
+            if faculty not in parents:
+                parents.append(faculty)
         target = program or faculty
         target_kind = "program" if program else "faculty"
         if not target:
@@ -665,6 +694,7 @@ def build(
         kind_by_canonical=kind_by_canonical,
         spellings_by_canonical=spellings_by_canonical,
         spellings_by_kind_canonical=spellings_by_kind_canonical,
+        parent_faculties_by_program=parent_faculties_by_program,
         host_institution=_host_institution(prose),
         _by_length=by_length,
         _max_tokens=max(

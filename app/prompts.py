@@ -139,7 +139,15 @@ def build_system_prompt(ctx: PromptContext) -> str:
     evidence = (ctx.evidence or "").strip()
     parts.append(
         "\n────────────────────────────────────────\n"
-        + (evidence if evidence else "لا توجد أدلة جامعية مباشرة لهذا السؤال.")
+        + (
+            evidence
+            if evidence
+            else (
+                "لم تصل إلى هذا الدور أدلة جامعية مباشرة قابلة للاستخدام. "
+                "هذا لا يثبت أن المعلومة غير موجودة؛ تجنّب النفي القطعي "
+                "ووضّح حدود التحقق."
+            )
+        )
         + "\n────────────────────────────────────────"
     )
     parts.append(_section("حالة الحوار الحالية", ctx.conversation_frame))

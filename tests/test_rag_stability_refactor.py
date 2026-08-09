@@ -15,7 +15,14 @@ from app.conversation_frame import (
     build_query_plan,
 )
 from app.data_quality import deduplicate_evidence
-from app.evidence_contract import build_evidence_map
+from app.evidence_contract import (
+    INCOMPLETE_EVIDENCE,
+    RELATIONSHIP_UNRESOLVED,
+    RETRIEVAL_MISS,
+    SUPPORTED,
+    TRUE_NOT_FOUND,
+    build_evidence_map,
+)
 from app.semantic_rag import run_semantic_planner
 from app.text_norm import normalize_arabic
 
@@ -631,6 +638,93 @@ def test_typed_program_evidence_does_not_bind_faculty_sibling_fee():
         assert right.resolved_fields == ["fee"]
     finally:
         name_vocabulary.install(previous)
+
+
+def test_program_fee_can_bind_canonical_parent_faculty_record():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([{
+        "scope": {
+            "faculty": "كلية الهندسة",
+            "program": "هندسة الحاسوب",
+        },
+        "data": {
+            "faculty_name": "كلية الهندسة",
+            "program_name": "هندسة الحاسوب",
+        },
+    }]))
+    try:
+        frame, plan = _typed_fee_plan("هندسة الحاسوب", "program")
+        faculty_fee = (
+            "doc[0].faculty_name: كلية الهندسة\n"
+            "doc[0].credit_hour_fee: 28\n"
+            "doc[0].currency: JOD"
+        )
+
+        evidence_map = build_evidence_map(plan, frame, [faculty_fee])
+        coverage = evidence_map.claim_coverage["claim_fee"]
+
+        assert coverage["resolved"] is True
+        assert coverage["resolution_relation"] == "program_parent_faculty"
+        assert coverage["matched_parent_entity"] == "كلية الهندسة"
+        assert evidence_map.evidence_state == SUPPORTED
+    finally:
+        name_vocabulary.install(previous)
+
+
+def test_parent_relation_never_turns_a_sibling_program_fee_into_support():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "هندسة الحاسوب",
+            },
+        },
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "الهندسة المعمارية",
+            },
+        },
+    ]))
+    try:
+        frame, plan = _typed_fee_plan("هندسة الحاسوب", "program")
+        sibling_fee = (
+            "doc[0].program_name: الهندسة المعمارية\n"
+            "doc[0].faculty_name: كلية الهندسة\n"
+            "doc[0].credit_hour_fee: 30\n"
+            "doc[0].currency: JOD"
+        )
+
+        evidence_map = build_evidence_map(plan, frame, [sibling_fee])
+
+        assert evidence_map.claim_coverage["claim_fee"]["resolved"] is False
+        assert evidence_map.evidence_state == RELATIONSHIP_UNRESOLVED
+    finally:
+        name_vocabulary.install(previous)
+
+
+def test_missing_evidence_is_not_a_verified_not_found_fact():
+    frame, plan = _typed_fee_plan("برنامج غير موثق", "program")
+
+    retrieval_miss = build_evidence_map(plan, frame, [])
+    verified_absence = build_evidence_map(
+        plan, frame, [], evidence_state_hint=TRUE_NOT_FOUND
+    )
+
+    assert retrieval_miss.evidence_state == RETRIEVAL_MISS
+    assert verified_absence.evidence_state == TRUE_NOT_FOUND
+
+
+def test_partial_field_evidence_is_classified_as_incomplete_not_absent():
+    frame, plan = _typed_fee_plan("هندسة الحاسوب", "program")
+
+    evidence_map = build_evidence_map(
+        plan, frame, ["رسوم برنامج هندسة الحاسوب تخضع للخطة المنشورة."]
+    )
+
+    assert evidence_map.evidence_state == INCOMPLETE_EVIDENCE
+    assert "لا يكفي لنفي" in evidence_map.prompt_block()
 
 
 @pytest.mark.parametrize(

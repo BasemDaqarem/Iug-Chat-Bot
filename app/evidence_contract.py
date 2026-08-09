@@ -17,6 +17,28 @@ from app.conversation_frame import ConversationFrame, QueryPlan
 from app.text_norm import normalize_arabic, tokenize
 
 
+SUPPORTED = "SUPPORTED"
+TRUE_NOT_FOUND = "TRUE_NOT_FOUND"
+RETRIEVAL_MISS = "RETRIEVAL_MISS"
+RELATIONSHIP_UNRESOLVED = "RELATIONSHIP_UNRESOLVED"
+CONFLICTING_EVIDENCE = "CONFLICTING_EVIDENCE"
+INCOMPLETE_EVIDENCE = "INCOMPLETE_EVIDENCE"
+PERMISSION_DENIED = "PERMISSION_DENIED"
+SYSTEM_FAILURE = "SYSTEM_FAILURE"
+VERIFIED_EMPTY_RESULT = "VERIFIED_EMPTY_RESULT"
+EVIDENCE_STATES = frozenset({
+    SUPPORTED,
+    TRUE_NOT_FOUND,
+    RETRIEVAL_MISS,
+    RELATIONSHIP_UNRESOLVED,
+    CONFLICTING_EVIDENCE,
+    INCOMPLETE_EVIDENCE,
+    PERMISSION_DENIED,
+    SYSTEM_FAILURE,
+    VERIFIED_EMPTY_RESULT,
+})
+
+
 _FIELD_MARKERS = {
     "institution_type": (
         "مؤسسة مستقلة", "مؤسسة أكاديمية مستقلة", "جامعة حكومية",
@@ -98,6 +120,7 @@ class EvidenceMap:
     field_evidence: dict[str, list[int]] = field(default_factory=dict)
     claim_coverage: dict[str, dict[str, Any]] = field(default_factory=dict)
     unresolved_clauses: list[str] = field(default_factory=list)
+    evidence_state: str = RETRIEVAL_MISS
 
     def as_metadata(self) -> dict[str, Any]:
         metadata = asdict(self)
@@ -110,6 +133,25 @@ class EvidenceMap:
 
     def prompt_block(self) -> str:
         lines = []
+        state_guidance = {
+            SUPPORTED: "الأدلة المتاحة تغطي المطلوب.",
+            TRUE_NOT_FOUND: "فحص مهيكل شامل أثبت عدم وجود حقيقة مطابقة.",
+            VERIFIED_EMPTY_RESULT: "الفحص المهيكل الشامل أعاد مجموعة صحيحة فارغة.",
+            RETRIEVAL_MISS: (
+                "لم تصل أدلة قابلة للربط؛ هذا لا يثبت أن المعلومة غير موجودة."
+            ),
+            RELATIONSHIP_UNRESOLVED: (
+                "تعذر حسم علاقة الكيان بالدليل؛ لا تحوّل ذلك إلى نفي للمعلومة."
+            ),
+            CONFLICTING_EVIDENCE: "الأدلة متعارضة وتحتاج عرض التعارض بحذر.",
+            INCOMPLETE_EVIDENCE: "وصل دليل جزئي لا يكفي لنفي الحقيقة أو إثباتها كاملة.",
+            PERMISSION_DENIED: "المصدر خارج صلاحية السائل؛ لا تكشف محتواه.",
+            SYSTEM_FAILURE: "تعذر التحقق تقنياً؛ لا تدّعِ غياب المعلومة.",
+        }
+        lines.append(
+            "- حالة الأدلة الداخلية: "
+            + state_guidance.get(self.evidence_state, state_guidance[RETRIEVAL_MISS])
+        )
         if self.required_fields:
             lines.append("- المطلوب إثباته: " + "، ".join(self.required_fields))
         if self.resolved_fields:
@@ -482,6 +524,82 @@ def _matching_evidence_indexes(
     return matches
 
 
+_PROGRAM_IDENTITY_LEAVES = {
+    "program", "program_name", "programme", "programme_name",
+}
+
+
+def _matching_parent_fee_indexes(
+    evidence: list[str], parent_terms: list[str]
+) -> list[int]:
+    """Match only a faculty-level fee, never a sibling programme fee."""
+    matches: list[int] = []
+    vocabulary = name_vocabulary.installed()
+    for index, item in enumerate(evidence):
+        if not _has_marker(item, _FIELD_MARKERS["fee"]):
+            continue
+        if not _has_exact_value("fee", item):
+            continue
+        structured_program = any(
+            match.group("key").rsplit(".", 1)[-1].lower()
+            in _PROGRAM_IDENTITY_LEAVES
+            and bool(match.group("value").strip())
+            for match in _STRUCTURED_LINE_RE.finditer(item)
+        )
+        # A programme-local value belongs to that programme.  It must not be
+        # inherited by a sibling merely because both rows name the same
+        # faculty.
+        if structured_program or vocabulary.longest_name_in_as(item, "program"):
+            continue
+        normalized = normalize_arabic(item)
+        structured_match = _structured_fee_matches_entity(item, parent_terms)
+        parent_match = (
+            structured_match
+            if structured_match is not None
+            else all(term in normalized for term in parent_terms)
+        )
+        if parent_match:
+            matches.append(index)
+    return matches
+
+
+def _has_field_candidate(field_name: str, evidence: list[str]) -> bool:
+    markers = _FIELD_MARKERS.get(field_name, (field_name,))
+    return any(not markers or _has_marker(item, markers) for item in evidence)
+
+
+def _has_exact_field_candidate(field_name: str, evidence: list[str]) -> bool:
+    markers = _FIELD_MARKERS.get(field_name, (field_name,))
+    return any(
+        (not markers or _has_marker(item, markers))
+        and _has_exact_value(field_name, item)
+        for item in evidence
+    )
+
+
+def _overall_evidence_state(
+    *, sufficient: bool, contradictions: list[str], claim_coverage: dict[str, dict[str, Any]],
+    required: list[str], resolved: list[str], evidence: list[str], state_hint: str | None,
+) -> str:
+    if state_hint is not None:
+        if state_hint not in EVIDENCE_STATES:
+            raise ValueError(f"unknown evidence state: {state_hint}")
+        return state_hint
+    if contradictions:
+        return CONFLICTING_EVIDENCE
+    if sufficient:
+        return SUPPORTED
+    states = {
+        str(value.get("evidence_state") or "")
+        for value in claim_coverage.values()
+    }
+    if RELATIONSHIP_UNRESOLVED in states:
+        return RELATIONSHIP_UNRESOLVED
+    if resolved or any(_has_field_candidate(field, evidence) for field in required):
+        return INCOMPLETE_EVIDENCE
+    return RETRIEVAL_MISS
+
+
 def _contradictions(text: str, frame: ConversationFrame) -> list[str]:
     norm = normalize_arabic(text)
     issues = []
@@ -505,6 +623,7 @@ def build_evidence_map(
     *,
     authoritative_evidence: list[str] | None = None,
     evidence_conflicts: list[dict[str, Any]] | None = None,
+    evidence_state_hint: str | None = None,
 ) -> EvidenceMap:
     authoritative_evidence = authoritative_evidence or []
     evidence_conflicts = evidence_conflicts or []
@@ -548,12 +667,15 @@ def build_evidence_map(
             for item in all_evidence
         ]
         for claim in plan.claims:
+            claim_role = _claim_entity_role(plan, claim)
             claim_terms = (
                 [] if claim.canonical_field == "privacy"
                 else _claim_entity_terms(
-                    claim.entity, role=_claim_entity_role(plan, claim)
+                    claim.entity, role=claim_role
                 )
             )
+            resolution_relation = "canonical_entity"
+            matched_parent = None
             # منحتان في بند واحد («امتياز وابن شهيد») سجلان منفصلان بطبيعة
             # البيانات — اشتراط اجتماع كل المصطلحات في مقطع واحد كان يجعل
             # الادعاء غير مسند فيُنكر البوت منحاً موجودة. تغطية المنح
@@ -594,6 +716,26 @@ def build_evidence_map(
                         }
                     ),
                 )
+            relationship_unresolved = False
+            if (
+                not indexes
+                and claim.canonical_field == "fee"
+                and claim_role == "program"
+            ):
+                vocabulary = name_vocabulary.installed()
+                parents = vocabulary.parent_faculties_of(claim.entity)
+                if len(parents) == 1:
+                    parent_terms = _claim_entity_terms(parents[0], role="faculty")
+                    indexes = _matching_parent_fee_indexes(
+                        all_evidence, parent_terms
+                    )
+                    if indexes:
+                        resolution_relation = "program_parent_faculty"
+                        matched_parent = parents[0]
+                    elif _has_exact_field_candidate("fee", all_evidence):
+                        relationship_unresolved = True
+                elif _has_exact_field_candidate("fee", all_evidence):
+                    relationship_unresolved = True
             prior = field_evidence.setdefault(claim.canonical_field, [])
             field_evidence[claim.canonical_field] = list(dict.fromkeys([
                 *prior, *indexes,
@@ -602,6 +744,16 @@ def build_evidence_map(
                 value for value in evidence_conflicts
                 if value.get("canonical_field") == claim.canonical_field
             ]
+            if claim_conflicts:
+                claim_state = CONFLICTING_EVIDENCE
+            elif indexes:
+                claim_state = SUPPORTED
+            elif relationship_unresolved:
+                claim_state = RELATIONSHIP_UNRESOLVED
+            elif _has_field_candidate(claim.canonical_field, all_evidence):
+                claim_state = INCOMPLETE_EVIDENCE
+            else:
+                claim_state = RETRIEVAL_MISS
             claim_coverage[claim.claim_id] = {
                 "claim_id": claim.claim_id,
                 "surface_text": claim.surface_text,
@@ -610,6 +762,9 @@ def build_evidence_map(
                 "resolved": bool(indexes) and not claim_conflicts,
                 "conflicts": claim_conflicts,
                 "entity": claim.entity,
+                "evidence_state": claim_state,
+                "resolution_relation": resolution_relation,
+                "matched_parent_entity": matched_parent,
             }
         resolved = [
             field_name for field_name in required
@@ -657,6 +812,15 @@ def build_evidence_map(
             value["resolved"] for value in claim_coverage.values()
         )
     )
+    evidence_state = _overall_evidence_state(
+        sufficient=sufficient,
+        contradictions=contradictions,
+        claim_coverage=claim_coverage,
+        required=required,
+        resolved=resolved,
+        evidence=all_evidence,
+        state_hint=evidence_state_hint,
+    )
     return EvidenceMap(
         required_fields=required,
         resolved_fields=resolved,
@@ -670,6 +834,7 @@ def build_evidence_map(
         field_evidence=field_evidence,
         claim_coverage=claim_coverage,
         unresolved_clauses=list(plan.unresolved_clauses),
+        evidence_state=evidence_state,
     )
 
 
@@ -685,6 +850,10 @@ def build_evidence_contract(*args, **kwargs) -> EvidenceMap:
 __all__ = [
     "EvidenceMap", "build_evidence_map",
     "EvidenceContract", "build_evidence_contract",
+    "SUPPORTED", "TRUE_NOT_FOUND", "RETRIEVAL_MISS",
+    "RELATIONSHIP_UNRESOLVED", "CONFLICTING_EVIDENCE",
+    "INCOMPLETE_EVIDENCE", "PERMISSION_DENIED", "SYSTEM_FAILURE",
+    "VERIFIED_EMPTY_RESULT", "EVIDENCE_STATES",
 ]
 
 _FIELD_EXPANSIONS = {
