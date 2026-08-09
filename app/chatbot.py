@@ -231,6 +231,8 @@ def _merge_admission_evidence(
     textual_support: list[str],
     fee_evidence: list[str],
     other_evidence: list[str],
+    *,
+    preserve_claim_evidence: bool = False,
 ) -> list[str]:
     """Replace legacy admission evidence without erasing exact set results.
 
@@ -242,9 +244,13 @@ def _merge_admission_evidence(
         chunk for chunk in previous_chunks
         if str(chunk).startswith(_VERIFIED_COMPLETE_SET_PREFIXES)
     ]
+    preserved_claim_evidence = (
+        previous_chunks if preserve_claim_evidence else []
+    )
     return list(dict.fromkeys([
         *complete_sets,
         digest_chunk,
+        *preserved_claim_evidence,
         *textual_support,
         *fee_evidence,
         *other_evidence,
@@ -3528,6 +3534,11 @@ class IUGChatbot:
                         textual_support,
                         focused_fee_evidence,
                         other_evidence,
+                        # Semantic planning owns compoundness.  Do not let
+                        # the narrower punctuation/interrogative heuristic
+                        # erase link/requirements claim batches merely because
+                        # their fields were coordinated in one Arabic clause.
+                        preserve_claim_evidence=plan.is_compound,
                     )
                 elif focused:
                     # When a large admission collection is bounded to a

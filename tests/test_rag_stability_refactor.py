@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import name_vocabulary, query_rewrite
-from app.chatbot import IUGChatbot
+from app.chatbot import IUGChatbot, _merge_admission_evidence
 from app.conversation_frame import (
     ClaimRequirement,
     CONTEXT_FOLLOWUP,
@@ -113,6 +113,33 @@ def test_link_semantics_do_not_become_exclusionary_metadata_filters():
     )
     assert requirements_filter["degree_level"] == "bachelor"
     assert requirements_filter["strict_entity"] is True
+
+
+def test_compound_admission_merge_keeps_all_semantic_claim_evidence():
+    exact_set = (
+        "[مجموعة قبول مهيكلة كاملة|eligible_programs]\n"
+        "عدد البرامج الفريدة: 2"
+    )
+    link_evidence = (
+        "تعبئة طلب الالتحاق للطالب الجديد\n"
+        "https://eportal.iugaza.edu.ps/ords/f?p=142:LOGIN"
+    )
+    requirements_evidence = "الوثائق المطلوبة: شهادة الثانوية وصورة الهوية"
+
+    merged = _merge_admission_evidence(
+        [exact_set, link_evidence, requirements_evidence],
+        "structured admission digest",
+        ["competitive textual support"],
+        ["fee evidence"],
+        [],
+        preserve_claim_evidence=True,
+    )
+
+    assert merged[0] == exact_set
+    assert merged[1] == "structured admission digest"
+    assert link_evidence in merged
+    assert requirements_evidence in merged
+    assert merged.count(exact_set) == 1
 
 
 def test_semantic_planner_cannot_invent_entity_or_poison_semantic_query():
