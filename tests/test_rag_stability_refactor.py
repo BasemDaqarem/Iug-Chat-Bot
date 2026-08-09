@@ -1,11 +1,16 @@
 import json
 import time
 
-from app import query_rewrite
+import pytest
+
+from app import name_vocabulary, query_rewrite
 from app.chatbot import IUGChatbot
 from app.conversation_frame import (
+    ClaimRequirement,
     CONTEXT_FOLLOWUP,
     CONTEXT_INDEPENDENT,
+    ConversationFrame,
+    QueryPlan,
     build_query_plan,
 )
 from app.data_quality import deduplicate_evidence
@@ -251,3 +256,238 @@ def test_evidence_map_declares_itself_advisory():
     assert metadata["advisory_only"] is True
     assert metadata["coverage_complete"] == metadata["sufficient"]
     assert "ليست بوابة رفض" in evidence_map.prompt_block()
+
+
+def _typed_fee_plan(entity: str, role: str) -> tuple[ConversationFrame, QueryPlan]:
+    claim = ClaimRequirement(
+        claim_id="claim_fee",
+        surface_text="كم سعر الساعة؟",
+        canonical_field="fee",
+        entity=entity,
+        scope={
+            "degree_level": "bachelor",
+            "branch": None,
+            "rate": None,
+            "transfer_scope": None,
+        },
+        answer_type="money",
+        time_state="indexed",
+        retrieval_query=f"سعر الساعة في {entity}",
+    )
+    frame = ConversationFrame(
+        context_mode=CONTEXT_INDEPENDENT,
+        intent="fees",
+        active_topic=entity,
+        reference=entity,
+        requested_fields=["fee"],
+        domains=["fees"],
+        degree_level="bachelor",
+        followup=False,
+    )
+    plan = QueryPlan(
+        original_question="كم سعر الساعة؟",
+        standalone_query=f"سعر الساعة في {entity}",
+        context_mode=CONTEXT_INDEPENDENT,
+        intent="fees",
+        domains=["fees"],
+        entities={role: entity, "degree_level": "bachelor"},
+        expected_answer_type="money",
+        is_followup=False,
+        is_ambiguous=False,
+        is_compound=False,
+        is_list_question=False,
+        route="fast_rag",
+        needs_reranking=False,
+        needs_query_expansion=False,
+        claims=[claim],
+    )
+    return frame, plan
+
+
+def test_typed_program_evidence_does_not_bind_faculty_sibling_fee():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([
+        {
+            "scope": {"faculty": "كلية التمريض"},
+            "data": {"faculty_name": "كلية التمريض"},
+        },
+        {
+            "scope": {
+                "faculty": "كلية التمريض",
+                "program": "التمريض (عام)",
+            },
+            "data": {"program_name": "التمريض (عام)"},
+            "retrieval": {"aliases": ["التمريض"]},
+        },
+        {
+            "scope": {
+                "faculty": "كلية التمريض",
+                "program": "القبالة (طالبات فقط)",
+            },
+            "data": {"program_name": "القبالة (طالبات فقط)"},
+        },
+    ]))
+    try:
+        frame, plan = _typed_fee_plan("التمريض", "program")
+        midwifery = (
+            "doc[0].program_name: القبالة (طالبات فقط)\n"
+            "doc[0].faculty_name: كلية التمريض\n"
+            "doc[0].credit_hour_fee: 20\n"
+            "doc[0].currency: JOD"
+        )
+        nursing = (
+            "doc[0].program_name: التمريض (عام)\n"
+            "doc[0].faculty_name: كلية التمريض\n"
+            "doc[0].credit_hour_fee: 22\n"
+            "doc[0].currency: JOD"
+        )
+
+        wrong = build_evidence_map(plan, frame, [midwifery])
+        right = build_evidence_map(plan, frame, [nursing])
+
+        assert wrong.claim_coverage["claim_fee"]["resolved"] is False
+        assert right.claim_coverage["claim_fee"]["resolved"] is True
+        assert right.resolved_fields == ["fee"]
+    finally:
+        name_vocabulary.install(previous)
+
+
+@pytest.mark.parametrize(
+    ("question", "evidence", "expected"),
+    [
+        (
+            "قصدي سعر الساعة في تخصص التمريض",
+            "برنامج التمريض (عام): رسوم الساعة 22 دينارًا أردنيًا.",
+            "22",
+        ),
+        (
+            "كم سعر الساعة في كلية تكنولوجيا المعلومات؟",
+            "كلية تكنولوجيا المعلومات: رسوم الساعة 25 دينارًا أردنيًا.",
+            "25",
+        ),
+        (
+            "كم رسوم كلية الطب؟",
+            "برنامج الطب البشري في كلية الطب: رسوم الساعة 100 دينار أردني.",
+            "100",
+        ),
+    ],
+)
+def test_fee_evidence_reaches_single_answer_llm_call_when_map_is_unresolved(
+    question, evidence, expected
+):
+    from types import SimpleNamespace
+
+    from app.semantic_runtime_contract import install_semantic_runtime_contract
+
+    class PipelineBot:
+        _generate_validated_answer = IUGChatbot._generate_validated_answer
+
+        def __init__(self):
+            self.calls = []
+
+        def _build_user_message(self, *_args, **_kwargs):
+            return question, None, []
+
+        def _anchor_active_constraints(self, message, _prepared):
+            return message
+
+        def _complete_llm(
+            self, system, user_message, *, max_tokens=None, component=None
+        ):
+            self.calls.append(component)
+            assert evidence in system
+            assert user_message == question
+            return f"رسوم الساعة هي {expected} دينارًا أردنيًا."
+
+    module = SimpleNamespace(IUGChatbot=PipelineBot)
+    install_semantic_runtime_contract(module)
+    bot = module.IUGChatbot()
+    prepared = {
+        "system": "اعتمد الدليل التالي فقط:\n" + evidence,
+        "chunks": [evidence],
+        "validation_chunks": [evidence],
+        "excluded": [],
+        "retrieval_metadata": {
+            "conversation_question": question,
+            "query_plan": {
+                "context_mode": CONTEXT_INDEPENDENT,
+                "requires_clarification": False,
+                "claims": [{"canonical_field": "fee"}],
+                "expected_answer_type": "money",
+            },
+            "evidence_map": {
+                "coverage_complete": False,
+                "sufficient": False,
+                "resolved_fields": [],
+                "missing_fields": ["fee"],
+                "entity_terms": [],
+                "unresolved_clauses": [],
+            },
+            "semantic_planner_call_count": 1,
+            "live_policy": "indexed",
+        },
+    }
+
+    answer, _vector, metadata = bot._generate_validated_answer(
+        prepared, question, "guest-test"
+    )
+
+    assert expected in answer
+    assert bot.calls == ["answer_generation"]
+    assert metadata["final_answer_origin"] == "llm"
+    assert metadata["llm_generation_count"] == 1
+    assert prepared["retrieval_metadata"]["evidence_gate_mode"] == "advisory"
+    assert prepared["retrieval_metadata"]["answer_generation_allowed"] is True
+
+
+def test_typed_faculty_and_program_fee_evidence_cover_it_and_medicine():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([
+        {
+            "scope": {"faculty": "كلية تكنولوجيا المعلومات"},
+            "data": {"faculty_name": "كلية تكنولوجيا المعلومات"},
+        },
+        {
+            "scope": {
+                "faculty": "كلية تكنولوجيا المعلومات",
+                "program": "تكنولوجيا المعلومات",
+            },
+            "data": {"program_name": "تكنولوجيا المعلومات"},
+        },
+        {
+            "scope": {
+                "faculty": "كلية الطب",
+                "program": "الطب البشري",
+            },
+            "data": {"program_name": "الطب البشري"},
+        },
+    ]))
+    try:
+        it_frame, it_plan = _typed_fee_plan(
+            "كلية تكنولوجيا المعلومات", "faculty"
+        )
+        medicine_frame, medicine_plan = _typed_fee_plan(
+            "الطب البشري", "program"
+        )
+        it_evidence = (
+            "doc[0].program_name: تكنولوجيا المعلومات\n"
+            "doc[0].faculty_name: كلية تكنولوجيا المعلومات\n"
+            "doc[0].credit_hour_fee: 25\n"
+            "doc[0].currency: JOD"
+        )
+        medicine_evidence = (
+            "doc[0].program_name: الطب البشري\n"
+            "doc[0].faculty_name: كلية الطب\n"
+            "doc[0].credit_hour_fee: 100\n"
+            "doc[0].currency: JOD"
+        )
+
+        it_map = build_evidence_map(it_plan, it_frame, [it_evidence])
+        medicine_map = build_evidence_map(
+            medicine_plan, medicine_frame, [medicine_evidence]
+        )
+
+        assert it_map.claim_coverage["claim_fee"]["resolved"] is True
+        assert medicine_map.claim_coverage["claim_fee"]["resolved"] is True
+    finally:
+        name_vocabulary.install(previous)

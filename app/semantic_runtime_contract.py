@@ -1,4 +1,4 @@
-"""Runtime evidence, result-set, clarification, and routing contracts.
+"""Runtime result-set, semantic-ambiguity, and routing contracts.
 
 This module runs after semantic reconciliation. It does not reinterpret the
 user's language and it introduces no additional LLM calls. Its job is to make
@@ -7,9 +7,10 @@ the already-selected semantic decision executable:
 * filtered programme eligibility uses the complete structured AdmissionCatalog;
 * generic concept follow-ups (for example «وغيرها؟» after IUG advantages)
   preserve a concept reference without inventing an academic entity;
-* an unresolved semantic clarification is a hard planning state;
-* high-risk exact factual queries never fall through to free-form generation
-  when their evidence is incomplete; and
+* unresolved semantic ambiguity remains a planning state while the Answer LLM
+  phrases the final clarification;
+* evidence coverage is diagnostic/advisory and never blocks that Answer LLM;
+  and
 * a high-confidence independent outside-university turn is not forced back into
   IUG RAG merely because older dialogue was about the university.
 """
@@ -20,16 +21,37 @@ from functools import wraps
 import re
 from typing import Any
 
-from app import retrieval, sessions as sessions_mod
+from app import name_vocabulary, retrieval
 from app.semantic_rag import question_claims_this_university
 from app.text_norm import normalize_arabic, tokenize
 
 
 _FILTERED_HEADER = "[مجموعة قبول مهيكلة كاملة|eligible_programs]"
 _EXISTING_COMPLETE_HEADER = "[مجموعة مهيكلة كاملة|programs]"
-_HARD_EVIDENCE_FIELDS = {
+_FACT_SENSITIVE_FIELDS = {
     "admission_cutoff", "branch", "requirements", "documents", "fee",
     "procedures", "date", "link", "contact",
+}
+_UNIVERSITY_FACTUAL_DOMAINS = {
+    "fees", "admissions", "programs", "scholarships", "procedures",
+    "documents", "contacts", "people", "deadlines", "account_access",
+    "faculties", "privacy",
+}
+_GENERAL_ONLY_DOMAINS = {"general"}
+_SHORT_AMBIGUOUS_MAX_TOKENS = 4
+_FACT_FIELD_BY_DOMAIN = {
+    "fees": "fee",
+    "admissions": "admission_cutoff",
+    "programs": "programs",
+    "scholarships": "scholarships",
+    "procedures": "procedures",
+    "documents": "documents",
+    "contacts": "contact",
+    "people": "people",
+    "deadlines": "date",
+    "account_access": "account_access",
+    "faculties": "faculties",
+    "privacy": "privacy",
 }
 _PROGRAM_MARKERS = {
     "تخصص", "تخصصات", "برنامج", "برامج", "كلية", "كليه", "قسم", "اقبل",
@@ -229,16 +251,171 @@ def _apply_general_reference(
     }
 
 
+def _confidence_at_least(
+    semantic: dict[str, Any], dimension: str, threshold: float = 0.82
+) -> bool:
+    values = semantic.get("confidence_by_dimension")
+    raw = (
+        values.get(dimension)
+        if isinstance(values, dict) and dimension in values
+        else semantic.get("confidence")
+    )
+    try:
+        return float(raw or 0.0) >= threshold
+    except (TypeError, ValueError):
+        return False
+
+
+def _deterministic_fact_fields(plan: Any) -> set[str]:
+    if not isinstance(plan, dict):
+        return set()
+    fields = {
+        str(item.get("canonical_field") or "")
+        for item in (plan.get("claims") or [])
+        if isinstance(item, dict)
+    }
+    factual = fields & (
+        _FACT_SENSITIVE_FIELDS
+        | {"programs", "faculties", "scholarships", "people", "privacy"}
+    )
+    if factual:
+        return factual
+    domains = {
+        str(value) for value in (plan.get("domains") or []) if str(value)
+    }
+    return {
+        _FACT_FIELD_BY_DOMAIN[domain]
+        for domain in domains & _UNIVERSITY_FACTUAL_DOMAINS
+        if domain in _FACT_FIELD_BY_DOMAIN
+    }
+
+
+def _history_dependency(
+    semantic: dict[str, Any], deterministic_plan: Any
+) -> bool:
+    slot_contract = semantic.get("semantic_slot_contract")
+    if isinstance(slot_contract, dict):
+        dependencies = slot_contract.get("history_dependency")
+        if isinstance(dependencies, dict) and any(
+            bool(value) for value in dependencies.values()
+        ):
+            return True
+    semantic_mode = str(semantic.get("context_mode") or "independent")
+    deterministic_mode = (
+        str(deterministic_plan.get("context_mode") or "independent")
+        if isinstance(deterministic_plan, dict) else "independent"
+    )
+    return semantic_mode != "independent" or deterministic_mode != "independent"
+
+
+def _has_current_academic_anchor(
+    semantic: dict[str, Any], question: str
+) -> bool:
+    if question_claims_this_university(question):
+        return True
+    vocabulary = name_vocabulary.installed()
+    if vocabulary.longest_name_in(question):
+        return True
+    entities = semantic.get("entities")
+    return bool(
+        isinstance(entities, dict)
+        and any(
+            str(entities.get(key) or "").strip()
+            for key in ("faculty", "program", "department")
+        )
+    )
+
+
+def _apply_cross_scope_ambiguity(
+    semantic: dict[str, Any], *, question: str, deterministic_plan: Any
+) -> bool:
+    """Preserve a real sense disagreement instead of selecting either guess.
+
+    This is intentionally structural: short, self-contained language with no
+    current academic anchor, a high-confidence outside/general semantic
+    reading, and a conflicting deterministic university-fact reading.  It does
+    not name a particular phrase or choose among its possible meanings.
+    """
+    semantic_domains = {
+        str(value) for value in (semantic.get("domains") or []) if str(value)
+    }
+    semantic_fields = {
+        str(value)
+        for value in (semantic.get("requested_fields") or [])
+        if str(value) and str(value) != "general"
+    }
+    deterministic_fields = _deterministic_fact_fields(deterministic_plan)
+    tokens = [token for token in tokenize(question) if _norm(token)]
+    current_anchor = _has_current_academic_anchor(semantic, question)
+    history_dependency = _history_dependency(semantic, deterministic_plan)
+    disagreement = bool(
+        semantic.get("scope") == "outside_university"
+        and (not semantic_domains or semantic_domains <= _GENERAL_ONLY_DOMAINS)
+        and not semantic_fields
+        and deterministic_fields
+        and _confidence_at_least(semantic, "scope")
+        and _confidence_at_least(semantic, "domain")
+        and 0 < len(tokens) <= _SHORT_AMBIGUOUS_MAX_TOKENS
+        and not current_anchor
+        and not history_dependency
+    )
+    if not disagreement:
+        return False
+
+    semantic_domains_before = sorted(semantic_domains)
+    semantic["decision"] = "clarify"
+    semantic["scope"] = "ambiguous"
+    semantic["answer_mode"] = "clarify"
+    semantic["direct_answer"] = None
+    semantic["direct_answer_available"] = False
+    semantic["context_mode"] = "ambiguous"
+    semantic["operation"] = "clarify"
+    semantic["domains"] = ["general"]
+    semantic["requested_fields"] = []
+    semantic["entities"] = {}
+    semantic["metadata_filters"] = {}
+    semantic["claims"] = []
+    semantic["needs_clarification"] = True
+    semantic["standalone_query"] = question
+    semantic["unresolved_clauses"] = list(dict.fromkeys([
+        *(semantic.get("unresolved_clauses") or []),
+        question,
+    ]))
+    slot_contract = semantic.get("semantic_slot_contract")
+    if isinstance(slot_contract, dict):
+        slot_contract.pop("active_result_set", None)
+        slot_contract.pop("referenced_result_set", None)
+    set_contract = semantic.get("semantic_set_contract")
+    if isinstance(set_contract, dict):
+        set_contract.pop("active_set", None)
+    _runtime(semantic)["ambiguity_resolution"] = {
+        "reason": "cross_scope_sense_disagreement",
+        "deterministic_fact_fields": sorted(deterministic_fields),
+        "semantic_scope": "outside_university",
+        "semantic_domains": semantic_domains_before,
+        "short_surface": True,
+        "current_academic_anchor": current_anchor,
+        "history_dependency": history_dependency,
+        "answer_generation_policy": "answer_llm_clarification",
+    }
+    return True
+
+
 def reconcile_runtime_semantics(
-    semantic: dict[str, Any], *, question: str, recent_dialogue: Any = None
+    semantic: dict[str, Any], *, question: str, recent_dialogue: Any = None,
+    deterministic_plan: Any = None,
 ) -> dict[str, Any]:
     if not isinstance(semantic, dict) or semantic.get("status") != "applied":
         return semantic
-    _stabilize_scope(semantic, question)
-    _apply_general_reference(
-        semantic, question=question, recent_dialogue=recent_dialogue or []
+    ambiguous = _apply_cross_scope_ambiguity(
+        semantic, question=question, deterministic_plan=deterministic_plan
     )
-    _runtime(semantic)["version"] = "semantic-runtime-contract-v1"
+    if not ambiguous:
+        _stabilize_scope(semantic, question)
+        _apply_general_reference(
+            semantic, question=question, recent_dialogue=recent_dialogue or []
+        )
+    _runtime(semantic)["version"] = "semantic-runtime-contract-v2"
     return semantic
 
 
@@ -510,94 +687,6 @@ def _verified_set(prepared: Any) -> dict[str, Any] | None:
     return _parse_filtered_set(chunks) or _parse_existing_complete_set(chunks)
 
 
-def _is_result_set_followup(question: str) -> bool:
-    text = _norm(question)
-    return any(_norm(marker) in text for marker in (
-        "غيرهم", "غيرها", "غيره", "فقط هذه", "فقط هدول", "بس هدول",
-        "بس هذول", "في غيرهم", "فيه غيرهم",
-    ))
-
-
-def _filtered_set_answer(exact: dict[str, Any], question: str) -> str:
-    count = int(exact["count"])
-    if _is_result_set_followup(question):
-        if count == 0:
-            return (
-                "بحسب بيانات القبول المهيكلة لا توجد تخصصات مطابقة لهذه "
-                "الشروط ضمن البيانات المتاحة."
-            )
-        return (
-            f"نعم، هذه هي المجموعة الكاملة المطابقة لنفس الشروط في بيانات "
-            f"القبول المهيكلة، وعددها **{count}** تخصصًا؛ لا توجد تخصصات "
-            "إضافية مطابقة خارج هذه المجموعة."
-        )
-    text = _norm(question)
-    if "كم" in text or "عدد" in text:
-        return f"عدد التخصصات المطابقة لهذه الشروط هو **{count}** تخصصًا."
-    if count == 0:
-        return (
-            "لا توجد تخصصات مطابقة للمعدل والفرع والمرحلة المحددة في "
-            "بيانات القبول المهيكلة المتاحة."
-        )
-    lines = [
-        f"التخصصات المطابقة لشروطك في بيانات القبول المهيكلة ({count} تخصصًا):",
-        "",
-    ]
-    for row in exact["rows"]:
-        parts = [part.strip() for part in row.split("|")]
-        if len(parts) >= 2:
-            lines.append(f"- {parts[0]} — {parts[1]}")
-        else:
-            lines.append(f"- {row}")
-    return "\n".join(lines)
-
-
-def _coverage_complete(prepared: Any) -> bool:
-    contract = _evidence_contract(prepared)
-    plan = _query_plan(prepared)
-    hard_fields = _hard_fields(plan)
-    if not hard_fields:
-        return False
-    exact = _verified_set(prepared)
-    covered_by_set = (
-        {"programs"}
-        if exact and exact.get("kind") in {"programs", "eligible_programs"}
-        else set()
-    )
-    required_set_fields = hard_fields & {"programs", "faculties"}
-    if required_set_fields - covered_by_set:
-        # A Top-K evidence map may cover every returned chunk, but it cannot
-        # prove that a requested list/count is exhaustive.
-        return False
-    remaining = hard_fields - covered_by_set
-    if not remaining:
-        return bool(hard_fields & covered_by_set)
-    if contract.get("contradictions") or contract.get("unresolved_clauses"):
-        return False
-
-    claim_coverage = contract.get("claim_coverage")
-    if isinstance(claim_coverage, dict) and claim_coverage:
-        by_field: dict[str, list[bool]] = {}
-        for value in claim_coverage.values():
-            if not isinstance(value, dict):
-                continue
-            field = str(value.get("canonical_field") or "")
-            if field in remaining:
-                by_field.setdefault(field, []).append(bool(value.get("resolved")))
-        if any(not all(values) for values in by_field.values()):
-            return False
-        if remaining <= set(by_field):
-            return all(all(by_field[field]) for field in remaining)
-    resolved = {
-        str(value) for value in (contract.get("resolved_fields") or [])
-    }
-    if remaining <= resolved:
-        return True
-    return bool(contract.get(
-        "coverage_complete", contract.get("sufficient", False)
-    ))
-
-
 def _object_claim_fields(plan: Any) -> set[str]:
     return {
         str(getattr(claim, "canonical_field", "") or "")
@@ -606,98 +695,99 @@ def _object_claim_fields(plan: Any) -> set[str]:
     }
 
 
-def _programs_only_plan(plan: dict[str, Any]) -> bool:
-    fields = {
-        str(claim.get("canonical_field") or "")
-        for claim in (plan.get("claims") or [])
-        if isinstance(claim, dict) and str(claim.get("canonical_field") or "")
-    }
-    return fields == {"programs"}
-
-
-def _hard_fields(plan: dict[str, Any]) -> set[str]:
+def _fact_fields(plan: dict[str, Any]) -> set[str]:
     fields = {
         str(item.get("canonical_field") or "")
         for item in (plan.get("claims") or [])
         if isinstance(item, dict)
     }
-    hard = fields & _HARD_EVIDENCE_FIELDS
+    factual = fields & _FACT_SENSITIVE_FIELDS
     expected = str(plan.get("expected_answer_type") or "")
     if fields & {"programs", "faculties"} and (
         expected in {"list", "number", "count", "eligibility_or_list"}
         or bool(plan.get("is_list_question"))
     ):
-        hard.update(fields & {"programs", "faculties"})
+        factual.update(fields & {"programs", "faculties"})
     entities = plan.get("entities") or {}
     if isinstance(entities, dict) and entities.get("rate") not in (None, ""):
         if "programs" in fields:
-            hard.add("programs")
-    return hard
+            factual.add("programs")
+    return factual
 
 
-def _needs_hard_evidence_gate(prepared: Any) -> bool:
+def _resolved_fact_fields(
+    contract: dict[str, Any], requested: set[str]
+) -> set[str]:
+    resolved = {
+        str(value) for value in (contract.get("resolved_fields") or [])
+        if str(value) in requested
+    }
+    claim_coverage = contract.get("claim_coverage")
+    if not isinstance(claim_coverage, dict):
+        return resolved
+    by_field: dict[str, list[bool]] = {}
+    for value in claim_coverage.values():
+        if not isinstance(value, dict):
+            continue
+        field = str(value.get("canonical_field") or "")
+        if field in requested:
+            by_field.setdefault(field, []).append(bool(value.get("resolved")))
+    resolved.update(
+        field for field, values in by_field.items()
+        if values and all(values)
+    )
+    resolved.difference_update(
+        field for field, values in by_field.items()
+        if values and not all(values)
+    )
+    return resolved
+
+
+def _evidence_advisory(prepared: Any) -> dict[str, Any]:
+    """Summarize evidence without authorizing or blocking answer generation."""
     plan = _query_plan(prepared)
-    if not plan or not _hard_fields(plan):
-        return False
-    return not _coverage_complete(prepared)
-
-
-def _insufficient_answer(plan: dict[str, Any]) -> str:
-    fields = _hard_fields(plan)
-    labels = {
-        "programs": "التخصصات أو أهلية القبول",
-        "faculties": "قائمة الكليات",
-        "admission_cutoff": "مفتاح القبول",
-        "branch": "فرع الثانوية المطلوب",
-        "requirements": "الشروط",
-        "documents": "الوثائق المطلوبة",
-        "fee": "الرسوم",
-        "procedures": "الإجراء",
-        "date": "الموعد",
-        "link": "الرابط",
-        "contact": "بيانات التواصل",
-    }
-    target = " و".join(labels[field] for field in sorted(fields) if field in labels)
-    return (
-        f"لا توجد أدلة جامعية كافية ومطابقة لتأكيد {target or 'هذه المعلومة'} "
-        "بدقة، لذلك لن أخمّن الإجابة."
+    contract = _evidence_contract(prepared)
+    requested = _fact_fields(plan)
+    exact = _verified_set(prepared)
+    set_verified = bool(
+        exact and exact.get("kind") in {"programs", "eligible_programs"}
     )
-
-
-def _validation_metadata(
-    *,
-    prepared: Any,
-    turn_status: str,
-    origin: str,
-    generation_outcome: str,
-    integrity: list[str] | None = None,
-) -> dict[str, Any]:
-    metadata = (
-        dict(prepared.get("retrieval_metadata") or {})
-        if isinstance(prepared, dict) else {}
+    covered_by_set = {"programs"} if set_verified else set()
+    resolved = _resolved_fact_fields(contract, requested) | (
+        requested & covered_by_set
     )
-    planner_calls = int(metadata.get("semantic_planner_call_count", 0))
-    findings = list(integrity or [])
+    required_set_fields = requested & {"programs", "faculties"}
+    resolved.difference_update(required_set_fields - covered_by_set)
+    missing = requested - resolved
+    contradictory = bool(
+        contract.get("contradictions") or contract.get("unresolved_clauses")
+    )
+    coverage_complete = bool(requested) and not missing and not contradictory
     return {
-        "answer_check_retry": False,
-        "answer_check_issues": list(findings),
-        "answer_check_post_retry_issues": [],
-        "answer_check_safety_fallback": False,
-        "answer_integrity_findings": list(findings),
-        "answer_integrity_advisory_only": False,
-        "final_answer_origin": origin,
-        "llm_generation_count": 0,
-        "llm_call_count": planner_calls,
-        "semantic_planner_call_count": planner_calls,
-        "semantic_verifier_call_count": 0,
-        "turn_status": turn_status,
-        "generation_outcome": generation_outcome,
-        "semantic_verifier": {
-            "called": False, "decision": None, "status": "not_needed",
-        },
-        "verification_outcome": generation_outcome,
-        "advisory_only": False,
+        "evidence_gate_mode": "advisory",
+        "answer_generation_allowed": True,
+        "requested_fact_fields": sorted(requested),
+        "resolved_fact_fields": sorted(resolved),
+        "missing_fact_fields": sorted(missing),
+        "coverage_complete": coverage_complete,
+        "evidence_map_sufficient": bool(contract.get("sufficient", False)),
+        "set_completeness_verified": set_verified,
+        "contradictions_present": contradictory,
     }
+
+
+def _attach_evidence_advisory(prepared: Any) -> dict[str, Any]:
+    advisory = _evidence_advisory(prepared)
+    if not isinstance(prepared, dict):
+        return advisory
+    metadata = prepared.get("retrieval_metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        prepared["retrieval_metadata"] = metadata
+    metadata["evidence_gate_mode"] = "advisory"
+    metadata["answer_generation_allowed"] = True
+    metadata["evidence_advisory"] = dict(advisory)
+    return advisory
 
 
 def _prepare_set_completeness(prepared: Any) -> dict[str, Any] | None:
@@ -722,11 +812,44 @@ def _propagate_clarification(plan: Any, frame: Any, semantic: dict[str, Any]) ->
         or bool(semantic.get("needs_clarification"))
     ):
         return
+    semantic_claims = [
+        item for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+        and str(item.get("canonical_field") or "").strip()
+    ]
+    explicit_ambiguity = isinstance(
+        runtime.get("ambiguity_resolution"), dict
+    )
+    unresolved = [
+        str(value).strip()
+        for value in (semantic.get("unresolved_clauses") or [])
+        if str(value).strip()
+    ]
+    genuine_ambiguity = bool(
+        explicit_ambiguity
+        or (
+            not semantic_claims
+            and (
+                unresolved
+                or semantic.get("clarification_question")
+                or semantic.get("scope") == "ambiguous"
+            )
+        )
+    )
+    if not genuine_ambiguity:
+        runtime["clarification_not_propagated"] = {
+            "reason": "resolved_claims_after_reconciliation",
+            "claim_count": len(semantic_claims),
+        }
+        return
     if hasattr(plan, "requires_clarification"):
         plan.requires_clarification = True
     if hasattr(plan, "is_ambiguous"):
         plan.is_ambiguous = True
     if hasattr(plan, "claims"):
+        # Only a confirmed unresolved sense disagreement invalidates the
+        # deterministic interpretation. Resolved semantic claims never reach
+        # this branch and therefore are never erased by a raw model flag.
         plan.claims = []
     entities = dict(getattr(plan, "entities", {}) or {})
     for key in ("faculty", "program", "department", "person_role"):
@@ -760,6 +883,7 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                     result,
                     question=str(kwargs.get("question") or ""),
                     recent_dialogue=kwargs.get("recent_dialogue") or [],
+                    deterministic_plan=kwargs.get("deterministic_plan") or {},
                 )
             return result
         chatbot_module.run_semantic_planner = planner_wrapped
@@ -870,45 +994,7 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
             def generate_wrapped(
                 self, prepared, question, session_id, *args, **kwargs
             ):
-                plan = _query_plan(prepared)
-                exact = _parse_filtered_set(
-                    (prepared or {}).get("chunks", [])
-                    if isinstance(prepared, dict) else []
-                )
-                if exact and _programs_only_plan(plan):
-                    return (
-                        _filtered_set_answer(exact, question),
-                        None,
-                        _validation_metadata(
-                            prepared=prepared,
-                            turn_status=sessions_mod.TurnStatus.GROUNDED,
-                            origin="deterministic_filtered_complete_set",
-                            generation_outcome="deterministic_filtered_complete_set",
-                        ),
-                    )
-                if plan.get("requires_clarification"):
-                    return (
-                        "ممكن توضح المقصود أكثر حتى أحدد المعلومة المطلوبة بدقة؟",
-                        None,
-                        _validation_metadata(
-                            prepared=prepared,
-                            turn_status=sessions_mod.TurnStatus.NEEDS_CLARIFICATION,
-                            origin="deterministic_clarification",
-                            generation_outcome="clarification_required",
-                        ),
-                    )
-                if _needs_hard_evidence_gate(prepared):
-                    return (
-                        _insufficient_answer(plan),
-                        None,
-                        _validation_metadata(
-                            prepared=prepared,
-                            turn_status=sessions_mod.TurnStatus.INSUFFICIENT_EVIDENCE,
-                            origin="deterministic_evidence_gate",
-                            generation_outcome="insufficient_evidence_gate",
-                            integrity=["required_evidence_incomplete"],
-                        ),
-                    )
+                _attach_evidence_advisory(prepared)
                 return original_generate(
                     self, prepared, question, session_id, *args, **kwargs
                 )
@@ -925,20 +1011,52 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                 completeness = _prepare_set_completeness(prepared)
                 if completeness:
                     summary["set_completeness"] = completeness
+                advisory = _attach_evidence_advisory(prepared)
+                summary["evidence_gate_mode"] = advisory[
+                    "evidence_gate_mode"
+                ]
+                summary["answer_generation_allowed"] = advisory[
+                    "answer_generation_allowed"
+                ]
+                summary["evidence_advisory"] = advisory
                 metadata = (
                     (prepared or {}).get("retrieval_metadata", {})
                     if isinstance(prepared, dict) else {}
                 )
                 semantic = metadata.get("semantic_planner")
                 if isinstance(semantic, dict):
+                    slot_contract = semantic.get("semantic_slot_contract")
+                    if isinstance(slot_contract, dict):
+                        role_resolution = slot_contract.get(
+                            "entity_role_resolution"
+                        )
+                        if isinstance(role_resolution, dict):
+                            summary["entity_role_resolution"] = {
+                                "role": role_resolution.get("role"),
+                                "source": role_resolution.get("source"),
+                                "resolved": bool(
+                                    role_resolution.get(
+                                        "typed_official_name"
+                                    )
+                                ),
+                            }
                     runtime = semantic.get("semantic_runtime_contract")
                     if isinstance(runtime, dict):
+                        ambiguity = runtime.get("ambiguity_resolution")
+                        if isinstance(ambiguity, dict) and ambiguity.get(
+                            "reason"
+                        ):
+                            summary["semantic_ambiguity_reason"] = str(
+                                ambiguity["reason"]
+                            )
                         summary["semantic_runtime_contract"] = {
                             key: value for key, value in runtime.items()
                             if key in {
                                 "version", "scope_stabilization",
                                 "reference_resolution",
+                                "ambiguity_resolution",
                                 "clarification_propagated",
+                                "clarification_not_propagated",
                                 "direct_route_blocked_by_clarification",
                                 "ignored_history_university_context_for_direct_route",
                             }
@@ -956,6 +1074,6 @@ __all__ = [
     "_filtered_eligible_program_set",
     "_parse_filtered_set",
     "_prepare_set_completeness",
-    "_needs_hard_evidence_gate",
+    "_evidence_advisory",
     "_propagate_clarification",
 ]

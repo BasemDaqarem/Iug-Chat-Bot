@@ -11,9 +11,9 @@ three deterministic invariants that are not language-generation tasks:
 * complete programme list/count requests enumerate the structured corpus by
   metadata instead of treating a top-K similarity slice as a complete set.
 
-It also propagates corpus-backed name aliases to answer evidence and repairs a
-complete-set answer only when its declared/listed result contradicts the exact
-structured set.  No extra model call is introduced.
+It also propagates corpus-backed name aliases to answer evidence.  Exact sets
+remain evidence for the single Answer LLM call; an offline helper can diagnose
+count/list mismatches, but the online contract never replaces the model output.
 """
 
 from __future__ import annotations
@@ -934,33 +934,6 @@ def install_semantic_set_contract(chatbot_module: Any) -> None:
             values = original_search(self, plan, top_k, allowed_collections)
             return list(dict.fromkeys([*alias_chunks, *values]))
         chatbot_class._search_claims_for_plan = search_wrapped
-
-    # 5) Keep the single model call, but never expose a count/list that
-    # contradicts the exact complete structured set already in evidence.
-    original_generate = getattr(chatbot_class, "_generate_validated_answer", None)
-    if callable(original_generate):
-        @wraps(original_generate)
-        def generate_wrapped(self, prepared, question, session_id, *args, **kwargs):
-            answer, q_vec, metadata = original_generate(
-                self, prepared, question, session_id, *args, **kwargs
-            )
-            repaired, changed = _repair_complete_set_answer(
-                answer, prepared=prepared
-            )
-            if changed:
-                metadata = dict(metadata or {})
-                findings = list(metadata.get("answer_integrity_findings") or [])
-                findings.append("complete_set_count_or_list_mismatch_repaired")
-                metadata["answer_integrity_findings"] = findings
-                metadata["answer_check_issues"] = list(dict.fromkeys([
-                    *(metadata.get("answer_check_issues") or []),
-                    "complete_set_count_or_list_mismatch_repaired",
-                ]))
-                metadata["final_answer_origin"] = "deterministic_complete_set_repair"
-                metadata["generation_outcome"] = "deterministic_complete_set_repair"
-                answer = repaired
-            return answer, q_vec, metadata
-        chatbot_class._generate_validated_answer = generate_wrapped
 
     chatbot_module._semantic_set_contract_installed = True
 

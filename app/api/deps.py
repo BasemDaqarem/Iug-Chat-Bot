@@ -35,8 +35,9 @@ from app.rbac import Principal, Role
 # into the live QueryPlan. The set contract reconciles exact faculty programme
 # sets; the slot contract is the final language/state authority and preserves
 # only explicitly required history slots. The runtime contract then executes
-# set completeness, clarification, evidence gates, and outside-university
-# routing invariants. Diagnostics wrap the final effective result.
+# set completeness, semantic ambiguity, advisory evidence metadata, and
+# outside-university routing invariants. The Answer LLM remains the sole final
+# formatter for RAG/clarification turns. Diagnostics wrap the effective result.
 install_semantic_contract(chatbot_mod)
 install_semantic_plan_bridge(chatbot_mod)
 install_semantic_set_contract(chatbot_mod)

@@ -239,7 +239,9 @@ def _strip_discourse_prefix(value: str) -> str:
     return _DISCOURSE_MEDICINE_RE.sub("", value)
 
 
-def _claim_entity_terms(value: str | None) -> list[str]:
+def _claim_entity_terms(
+    value: str | None, *, role: str | None = None
+) -> list[str]:
     if not value:
         return []
     value = _strip_discourse_prefix(value)
@@ -250,7 +252,12 @@ def _claim_entity_terms(value: str | None) -> list[str]:
     # معلومات» about a programme the corpus documents in full.  Identity is
     # therefore the corpus's own name; an unrecognised entity is left exactly
     # as it was, and an empty vocabulary changes nothing.
-    recognised = name_vocabulary.installed().official_name_in(value)
+    vocabulary = name_vocabulary.installed()
+    recognised = (
+        vocabulary.official_name_in_as(value, role)
+        if role in {"faculty", "program"}
+        else vocabulary.official_name_in(value)
+    )
     if recognised:
         value = recognised
     terms = []
@@ -274,6 +281,26 @@ def _claim_entity_terms(value: str | None) -> list[str]:
             continue
         terms.append(normalized)
     return terms[:8]
+
+
+def _claim_entity_role(plan: QueryPlan, claim: Any) -> str | None:
+    """Bind a claim entity to the typed slot already selected in QueryPlan."""
+    value = str(getattr(claim, "entity", "") or "").strip()
+    entities = getattr(plan, "entities", {}) or {}
+    if not value or not isinstance(entities, dict):
+        return None
+    vocabulary = name_vocabulary.installed()
+    for role in ("program", "faculty"):
+        expected = str(entities.get(role) or "").strip()
+        if not expected:
+            continue
+        if normalize_arabic(value) == normalize_arabic(expected):
+            return role
+        left = vocabulary.resolve_as(value, role)
+        right = vocabulary.resolve_as(expected, role)
+        if left and right and left == right:
+            return role
+    return None
 
 
 def _has_exact_value(field_name: str, text: str) -> bool:
@@ -460,7 +487,9 @@ def build_evidence_map(
         entity_terms = list(dict.fromkeys(
             term
             for claim in plan.claims
-            for term in _claim_entity_terms(claim.entity)
+            for term in _claim_entity_terms(
+                claim.entity, role=_claim_entity_role(plan, claim)
+            )
         ))
     else:
         entity_terms = _entity_terms(plan)
@@ -475,7 +504,9 @@ def build_evidence_map(
         for claim in plan.claims:
             claim_terms = (
                 [] if claim.canonical_field == "privacy"
-                else _claim_entity_terms(claim.entity)
+                else _claim_entity_terms(
+                    claim.entity, role=_claim_entity_role(plan, claim)
+                )
             )
             # منحتان في بند واحد («امتياز وابن شهيد») سجلان منفصلان بطبيعة
             # البيانات — اشتراط اجتماع كل المصطلحات في مقطع واحد كان يجعل

@@ -269,3 +269,22 @@ def test_complete_set_search_keeps_other_compound_claim_evidence():
     assert any(chunk.startswith("[مجموعة مهيكلة كاملة|programs]") for chunk in chunks)
     assert "رسوم هندسة الحاسوب: 25 دينارًا" in chunks
     assert bot.original_calls == 1
+
+
+def test_online_complete_set_answer_remains_answer_llm_output():
+    class FakeBot:
+        def _generate_validated_answer(
+            self, prepared, question, session_id, *args, **kwargs
+        ):
+            return "صياغة Answer LLM كما هي", None, {
+                "final_answer_origin": "llm",
+                "llm_generation_count": 1,
+            }
+
+    module = SimpleNamespace(IUGChatbot=FakeBot)
+    original = FakeBot._generate_validated_answer
+    install_semantic_set_contract(module)
+
+    # Complete-set integrity remains observable offline, but the online
+    # contract must not replace the model's final response after generation.
+    assert module.IUGChatbot._generate_validated_answer is original

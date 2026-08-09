@@ -101,6 +101,9 @@ class NameVocabulary:
     )
     kind_by_canonical: dict[str, str] = field(default_factory=dict)
     spellings_by_canonical: dict[str, list[str]] = field(default_factory=dict)
+    spellings_by_kind_canonical: dict[str, dict[str, list[str]]] = field(
+        default_factory=dict
+    )
     host_institution: str | None = None
     _by_length: list[tuple[int, str, str]] = field(default_factory=list)
     _max_tokens: int = 1
@@ -191,6 +194,33 @@ class NameVocabulary:
         spellings = self.spellings_by_canonical.get(canonical) or []
         return spellings[0] if spellings else canonical
 
+    def official_name_as(self, surface: object, kind: str) -> str | None:
+        """The records' spelling for a surface within one entity kind."""
+        canonical = self.resolve_as(surface, kind)
+        if not canonical:
+            return None
+        spellings = (
+            self.spellings_by_kind_canonical.get(str(kind), {}).get(canonical)
+            or []
+        )
+        return spellings[0] if spellings else canonical
+
+    def official_name_in_as(self, text: object, kind: str) -> str | None:
+        """The longest typed name in a span, in its stored spelling.
+
+        Faculty and programme rows may deliberately share a short surface.
+        A typed caller must not inherit whichever spelling happened to be
+        observed first for the other kind.
+        """
+        canonical = self.longest_name_in_as(text, kind)
+        if not canonical:
+            return None
+        spellings = (
+            self.spellings_by_kind_canonical.get(str(kind), {}).get(canonical)
+            or []
+        )
+        return spellings[0] if spellings else canonical
+
     def spellings_of(self, canonical: object) -> list[str]:
         """Every spelling the records themselves use for one name.
 
@@ -199,6 +229,15 @@ class NameVocabulary:
         the other half.  A filter built from this list matches both.
         """
         return list(self.spellings_by_canonical.get(_key(canonical), ()))
+
+    def spellings_of_as(self, canonical: object, kind: str) -> list[str]:
+        """Every records-backed spelling for one canonical name and kind."""
+        resolved = self.resolve_as(canonical, kind) or _key(canonical)
+        return list(
+            self.spellings_by_kind_canonical.get(str(kind), {}).get(
+                resolved, ()
+            )
+        )
 
     def resolve(self, surface: object) -> str | None:
         """The official name for a surface form, or None when unrecognised."""
@@ -502,6 +541,10 @@ def build(
     }
     kind_by_canonical: dict[str, str] = {}
     spellings_by_canonical: dict[str, list[str]] = {}
+    spellings_by_kind_canonical: dict[str, dict[str, list[str]]] = {
+        "faculty": {},
+        "program": {},
+    }
     official: set[str] = set()
 
     def declare(name: object, kind: str) -> str | None:
@@ -530,6 +573,11 @@ def build(
         raw = str(name or "").strip()
         if raw and raw not in seen:
             seen.append(raw)
+        typed_seen = spellings_by_kind_canonical.setdefault(
+            kind, {}
+        ).setdefault(canonical, [])
+        if raw and raw not in typed_seen:
+            typed_seen.append(raw)
         return canonical
 
     def alias(surface: object, canonical: str, kind: str) -> None:
@@ -616,6 +664,7 @@ def build(
         canonical_by_kind_surface=canonical_by_kind_surface,
         kind_by_canonical=kind_by_canonical,
         spellings_by_canonical=spellings_by_canonical,
+        spellings_by_kind_canonical=spellings_by_kind_canonical,
         host_institution=_host_institution(prose),
         _by_length=by_length,
         _max_tokens=max(

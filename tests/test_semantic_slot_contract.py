@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from app import name_vocabulary
 from app.semantic_slot_contract import (
     _active_result_set_from_summary,
@@ -7,6 +9,15 @@ from app.semantic_slot_contract import (
     _role_hint,
     reconcile_semantic_slots,
 )
+
+
+@pytest.fixture(autouse=True)
+def _restore_name_vocabulary_after_test():
+    previous = name_vocabulary.installed()
+    try:
+        yield
+    finally:
+        name_vocabulary.install(previous)
 
 
 def _install_it_collision_vocabulary():
@@ -574,7 +585,13 @@ def test_comparison_claim_entities_are_not_collapsed_to_one_subject():
         name_vocabulary.install(previous)
 
 
-def test_filtered_active_result_set_survives_program_followup_without_fake_entity():
+@pytest.mark.parametrize(
+    "followup_question",
+    ["فيه تخصصات غيرهم؟", "كم عددهم؟"],
+)
+def test_filtered_active_result_set_survives_program_followup_without_fake_entity(
+    followup_question,
+):
     previous = name_vocabulary.installed()
     name_vocabulary.install(name_vocabulary.build([]))
     try:
@@ -614,7 +631,7 @@ def test_filtered_active_result_set_survives_program_followup_without_fake_entit
         }
         result = reconcile_semantic_slots(
             semantic,
-            question="فيه تخصصات غيرهم؟",
+            question=followup_question,
             recent_dialogue=recent_dialogue,
         )
         contract = result["semantic_slot_contract"]
@@ -631,5 +648,87 @@ def test_filtered_active_result_set_survives_program_followup_without_fake_entit
         assert _active_result_set_from_summary({
             "active_result_set": referenced,
         })["collection_semantics"] == "filtered_complete_set"
+    finally:
+        name_vocabulary.install(previous)
+
+
+def test_typed_official_names_keep_shared_faculty_program_surface_distinct():
+    vocabulary = name_vocabulary.build([
+        {
+            "scope": {"faculty": "كلية التمريض"},
+            "data": {"faculty_name": "كلية التمريض"},
+        },
+        {
+            "scope": {
+                "faculty": "كلية التمريض",
+                "program": "التمريض (عام)",
+            },
+            "data": {"program_name": "التمريض (عام)"},
+            "retrieval": {"aliases": ["التمريض"]},
+        },
+    ])
+
+    assert vocabulary.official_name_in_as(
+        "كم سعر الساعة في كلية التمريض؟", "faculty"
+    ) == "كلية التمريض"
+    assert vocabulary.official_name_in_as(
+        "كم سعر الساعة في تخصص التمريض؟", "program"
+    ) == "التمريض (عام)"
+
+
+def test_explicit_nursing_program_correction_projects_typed_official_entity():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([
+        {
+            "scope": {"faculty": "كلية التمريض"},
+            "data": {"faculty_name": "كلية التمريض"},
+        },
+        {
+            "scope": {
+                "faculty": "كلية التمريض",
+                "program": "التمريض (عام)",
+            },
+            "data": {"program_name": "التمريض (عام)"},
+            "retrieval": {"aliases": ["التمريض"]},
+        },
+    ]))
+    try:
+        semantic = {
+            "status": "applied",
+            "decision": "planned",
+            "scope": "university",
+            "answer_mode": "rag",
+            "context_mode": "correction",
+            "operation": "lookup",
+            "domains": ["fees"],
+            "requested_fields": ["fee"],
+            "entities": {"faculty": "كلية التمريض"},
+            "metadata_filters": {"faculty": "كلية التمريض"},
+            "claims": [{
+                "surface_text": "قصدي سعر الساعة في تخصص التمريض",
+                "canonical_field": "fee",
+                "entity": "كلية التمريض",
+                "answer_type": "money",
+                "refined_query": "رسوم كلية التمريض",
+                "confidence": 0.98,
+            }],
+        }
+
+        result = reconcile_semantic_slots(
+            semantic,
+            question="قصدي سعر الساعة في تخصص التمريض",
+        )
+
+        assert result["entities"] == {"program": "التمريض (عام)"}
+        assert result["metadata_filters"] == {"program": "التمريض (عام)"}
+        assert result["claims"][0]["entity"] == "التمريض (عام)"
+        assert "التمريض (عام)" in result["standalone_query"]
+        contract = result["semantic_slot_contract"]
+        assert contract["role_hint"] == "program"
+        assert contract["entity_role_resolution"] == {
+            "role": "program",
+            "source": "current_program_word",
+            "typed_official_name": "التمريض (عام)",
+        }
     finally:
         name_vocabulary.install(previous)

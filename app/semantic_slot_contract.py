@@ -171,8 +171,8 @@ def _semantic_entities(semantic: dict[str, Any]) -> dict[str, Any]:
 def _current_subject(question: str, *, role: str | None = None) -> str | None:
     vocabulary = name_vocabulary.installed()
     if role in {"faculty", "program"}:
-        canonical = vocabulary.longest_name_in_as(question, role)
-        return str(canonical).strip() if canonical else None
+        official = vocabulary.official_name_in_as(question, role)
+        return str(official).strip() if official else None
     canonical = vocabulary.longest_name_in(question)
     return str(canonical).strip() if canonical else None
 
@@ -836,6 +836,15 @@ def reconcile_semantic_slots(
         "subject": subject,
         "role_hint": role,
         "role_source": role_source,
+        "entity_role_resolution": (
+            {
+                "role": role,
+                "source": role_source,
+                "typed_official_name": observed_subject,
+            }
+            if observed_subject and role in {"faculty", "program"}
+            else None
+        ),
         "current_explicit_slots": explicit_slots,
         "slot_sources": slot_sources,
         "history_dependency": dependencies,

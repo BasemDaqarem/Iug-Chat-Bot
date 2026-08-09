@@ -3,10 +3,11 @@ from types import SimpleNamespace
 from app.admissions import AdmissionFact
 from app import config
 from app.chatbot import IUGChatbot, _merge_admission_evidence
+from app.conversation_frame import build_query_plan
 from app.semantic_runtime_contract import (
+    _evidence_advisory,
     _eligible_fact_rows,
     _filtered_eligible_program_set,
-    _needs_hard_evidence_gate,
     _parse_filtered_set,
     _prepare_set_completeness,
     _propagate_clarification,
@@ -145,7 +146,13 @@ def test_semantic_clarification_is_hard_query_plan_state():
     semantic = {
         "decision": "clarify",
         "needs_clarification": True,
-        "semantic_runtime_contract": {},
+        "claims": [],
+        "unresolved_clauses": ["غيرها"],
+        "semantic_runtime_contract": {
+            "ambiguity_resolution": {
+                "reason": "cross_scope_sense_disagreement"
+            }
+        },
     }
 
     _propagate_clarification(plan, frame, semantic)
@@ -158,6 +165,35 @@ def test_semantic_clarification_is_hard_query_plan_state():
     assert frame.reference is None
     assert frame.ambiguous is True
     assert semantic["semantic_runtime_contract"]["clarification_propagated"] is True
+
+
+def test_resolved_claim_is_not_wiped_by_unreconciled_clarification_flag():
+    claim = SimpleNamespace(canonical_field="fee", entity="الطب البشري")
+    plan = SimpleNamespace(
+        requires_clarification=False,
+        is_ambiguous=False,
+        claims=[claim],
+        entities={"program": "الطب البشري"},
+        semantic_metadata_filters={"program": "الطب البشري"},
+    )
+    frame = SimpleNamespace(reference="الطب البشري", ambiguous=False)
+    semantic = {
+        "decision": "clarify",
+        "needs_clarification": True,
+        "claims": [{"canonical_field": "fee", "entity": "الطب البشري"}],
+        "unresolved_clauses": [],
+        "semantic_runtime_contract": {},
+    }
+
+    _propagate_clarification(plan, frame, semantic)
+
+    assert plan.requires_clarification is False
+    assert plan.claims == [claim]
+    assert plan.entities == {"program": "الطب البشري"}
+    assert frame.reference == "الطب البشري"
+    assert semantic["semantic_runtime_contract"][
+        "clarification_not_propagated"
+    ]["reason"] == "resolved_claims_after_reconciliation"
 
 
 def test_advantage_followup_resolves_concept_not_fake_entity():
@@ -311,7 +347,7 @@ def test_iug_comparison_scope_cannot_randomly_flip_outside():
     assert result["semantic_runtime_contract"]["scope_stabilization"]["to"] == "university"
 
 
-def test_exact_contact_missing_evidence_hits_hard_gate():
+def test_exact_contact_missing_evidence_is_advisory_not_a_generation_gate():
     prepared = {
         "chunks": [],
         "retrieval_metadata": {
@@ -327,10 +363,14 @@ def test_exact_contact_missing_evidence_hits_hard_gate():
             },
         },
     }
-    assert _needs_hard_evidence_gate(prepared) is True
+    advisory = _evidence_advisory(prepared)
+    assert advisory["evidence_gate_mode"] == "advisory"
+    assert advisory["answer_generation_allowed"] is True
+    assert advisory["coverage_complete"] is False
+    assert advisory["requested_fact_fields"] == ["contact"]
 
 
-def test_exact_filtered_set_satisfies_hard_program_list_gate():
+def test_exact_filtered_set_is_verified_without_becoming_a_generation_gate():
     bot = SimpleNamespace(
         _uploaded=SimpleNamespace(
             _admissions=SimpleNamespace(facts=tuple(_admission_facts()))
@@ -356,10 +396,13 @@ def test_exact_filtered_set_satisfies_hard_program_list_gate():
             },
         },
     }
-    assert _needs_hard_evidence_gate(prepared) is False
+    advisory = _evidence_advisory(prepared)
+    assert advisory["answer_generation_allowed"] is True
+    assert advisory["set_completeness_verified"] is True
+    assert advisory["coverage_complete"] is True
 
 
-def test_exact_filtered_set_does_not_cover_missing_compound_fee_claim():
+def test_exact_filtered_set_does_not_hide_missing_compound_fee_advisory():
     bot = SimpleNamespace(
         _uploaded=SimpleNamespace(
             _admissions=SimpleNamespace(facts=tuple(_admission_facts()))
@@ -391,10 +434,14 @@ def test_exact_filtered_set_does_not_cover_missing_compound_fee_claim():
         },
     }
 
-    assert _needs_hard_evidence_gate(prepared) is True
+    advisory = _evidence_advisory(prepared)
+    assert advisory["answer_generation_allowed"] is True
+    assert advisory["set_completeness_verified"] is True
+    assert advisory["coverage_complete"] is False
+    assert advisory["missing_fact_fields"] == ["fee"]
 
 
-def test_hard_gate_checks_hard_claims_not_unrelated_general_coverage():
+def test_advisory_checks_fact_claims_not_unrelated_general_coverage():
     prepared = {
         "chunks": ["رسوم الساعة: 20 دينارًا"],
         "retrieval_metadata": {
@@ -426,10 +473,13 @@ def test_hard_gate_checks_hard_claims_not_unrelated_general_coverage():
         },
     }
 
-    assert _needs_hard_evidence_gate(prepared) is False
+    advisory = _evidence_advisory(prepared)
+    assert advisory["answer_generation_allowed"] is True
+    assert advisory["coverage_complete"] is True
+    assert advisory["missing_fact_fields"] == []
 
 
-def test_top_k_coverage_cannot_prove_a_complete_program_set():
+def test_top_k_coverage_cannot_claim_verified_set_but_still_allows_generation():
     prepared = {
         "chunks": ["top-k programme evidence"],
         "retrieval_metadata": {
@@ -456,7 +506,10 @@ def test_top_k_coverage_cannot_prove_a_complete_program_set():
         },
     }
 
-    assert _needs_hard_evidence_gate(prepared) is True
+    advisory = _evidence_advisory(prepared)
+    assert advisory["answer_generation_allowed"] is True
+    assert advisory["set_completeness_verified"] is False
+    assert advisory["coverage_complete"] is False
 
 
 def test_filtered_set_is_not_verified_without_authorized_catalog_facts():
@@ -546,14 +599,18 @@ def test_runtime_wrappers_keep_compound_evidence_and_do_not_overstate_trace():
     answer, _q_vec, metadata = bot._generate_validated_answer(
         prepared, "شو التخصصات ورسومها؟", "guest-test"
     )
-    assert "لن أخمّن" in answer
-    assert metadata["final_answer_origin"] == "deterministic_evidence_gate"
-    assert bot.original_generate_calls == 0
+    assert answer == "جواب النموذج"
+    assert metadata["final_answer_origin"] == "llm"
+    assert bot.original_generate_calls == 1
+    assert prepared["retrieval_metadata"]["evidence_gate_mode"] == "advisory"
+    assert prepared["retrieval_metadata"]["answer_generation_allowed"] is True
 
     trace = bot._build_trace_summary(prepared=prepared)
     assert trace["set_completeness"]["verified"] is True
     assert trace["evidence_coverage_complete"] is False
     assert trace["evidence_sufficient"] is False
+    assert trace["evidence_gate_mode"] == "advisory"
+    assert trace["answer_generation_allowed"] is True
 
 
 def test_legacy_admission_digest_preserves_verified_complete_set():
@@ -575,6 +632,215 @@ def test_legacy_admission_digest_preserves_verified_complete_set():
         "competitive textual support",
         "fee evidence",
     ]
+
+
+def test_filtered_complete_set_reaches_answer_llm_instead_of_canned_answer():
+    class FakeBot:
+        def __init__(self):
+            self.calls = 0
+
+        def _generate_validated_answer(
+            self, prepared, question, session_id, *args, **kwargs
+        ):
+            self.calls += 1
+            assert prepared["chunks"][0].startswith(
+                "[مجموعة قبول مهيكلة كاملة|eligible_programs]"
+            )
+            return "صياغة النموذج للمجموعة الكاملة", None, {
+                "final_answer_origin": "llm",
+                "llm_generation_count": 1,
+            }
+
+    module = SimpleNamespace(IUGChatbot=FakeBot)
+    install_semantic_runtime_contract(module)
+    bot = module.IUGChatbot()
+    prepared = {
+        "chunks": [
+            "[مجموعة قبول مهيكلة كاملة|eligible_programs]\n"
+            "المعدل: 91%\nالفرع: علمي\nالمرحلة: bachelor\n"
+            "عدد البرامج الفريدة: 1\nالبرامج:\n"
+            "- كلية التمريض | التمريض (عام) | الحد الأدنى: 80%"
+        ],
+        "retrieval_metadata": {
+            "query_plan": {
+                "claims": [{"canonical_field": "programs"}],
+                "expected_answer_type": "list",
+                "is_list_question": True,
+            },
+            "evidence_map": {"coverage_complete": False, "sufficient": False},
+        },
+    }
+
+    answer, _vector, metadata = bot._generate_validated_answer(
+        prepared, "شو التخصصات المناسبة؟", "guest-test"
+    )
+
+    assert answer == "صياغة النموذج للمجموعة الكاملة"
+    assert metadata["final_answer_origin"] == "llm"
+    assert metadata["llm_generation_count"] == 1
+    assert bot.calls == 1
+
+
+def test_clarification_state_reaches_answer_llm_instead_of_canned_answer():
+    class FakeBot:
+        def __init__(self):
+            self.calls = 0
+
+        def _generate_validated_answer(
+            self, prepared, question, session_id, *args, **kwargs
+        ):
+            self.calls += 1
+            return "هل توضح ماذا تقصد بالساعة؟", None, {
+                "final_answer_origin": "llm",
+                "llm_generation_count": 1,
+            }
+
+    module = SimpleNamespace(IUGChatbot=FakeBot)
+    install_semantic_runtime_contract(module)
+    bot = module.IUGChatbot()
+    prepared = {
+        "chunks": [],
+        "retrieval_metadata": {
+            "query_plan": {
+                "requires_clarification": True,
+                "claims": [],
+                "expected_answer_type": "text",
+            },
+            "evidence_map": {"coverage_complete": False, "sufficient": False},
+        },
+    }
+
+    answer, _vector, metadata = bot._generate_validated_answer(
+        prepared, "كم الساعة؟", "guest-test"
+    )
+
+    assert answer == "هل توضح ماذا تقصد بالساعة؟"
+    assert metadata["final_answer_origin"] == "llm"
+    assert metadata["llm_generation_count"] == 1
+    assert bot.calls == 1
+
+
+def test_short_unanchored_cross_scope_disagreement_becomes_semantic_ambiguity():
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "outside_university",
+        "answer_mode": "direct",
+        "context_mode": "independent",
+        "operation": "explain",
+        "domains": ["general"],
+        "requested_fields": ["general"],
+        "entities": {},
+        "claims": [{"canonical_field": "general", "entity": None}],
+        "needs_clarification": False,
+        "confidence": 0.94,
+        "confidence_by_dimension": {
+            "scope": 0.96,
+            "domain": 0.94,
+            "context": 0.92,
+        },
+    }
+    _frame, deterministic_plan = build_query_plan("كم الساعة؟", [])
+    deterministic = deterministic_plan.as_metadata()
+    assert deterministic["domains"] == ["fees"]
+    assert deterministic["claims"][0]["canonical_field"] == "general"
+
+    result = reconcile_runtime_semantics(
+        semantic,
+        question="كم الساعة؟",
+        deterministic_plan=deterministic,
+        recent_dialogue=[],
+    )
+
+    assert result["decision"] == "clarify"
+    assert result["scope"] == "ambiguous"
+    assert result["answer_mode"] == "clarify"
+    assert result["context_mode"] == "ambiguous"
+    assert result["needs_clarification"] is True
+    assert result["direct_answer"] is None
+    ambiguity = result["semantic_runtime_contract"]["ambiguity_resolution"]
+    assert ambiguity["reason"] == "cross_scope_sense_disagreement"
+    assert ambiguity["deterministic_fact_fields"] == ["fee"]
+    assert ambiguity["current_academic_anchor"] is False
+    assert ambiguity["history_dependency"] is False
+
+
+def test_explicit_nursing_fee_correction_is_not_reclassified_as_ambiguity():
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "correction",
+        "operation": "lookup",
+        "domains": ["fees"],
+        "requested_fields": ["fee"],
+        "entities": {"program": "التمريض"},
+        "claims": [{"canonical_field": "fee", "entity": "التمريض"}],
+        "needs_clarification": False,
+        "confidence": 0.96,
+        "confidence_by_dimension": {
+            "scope": 0.98,
+            "domain": 0.98,
+            "context": 0.95,
+        },
+    }
+
+    result = reconcile_runtime_semantics(
+        semantic,
+        question="قصدي سعر الساعة في تخصص التمريض",
+        deterministic_plan={
+            "context_mode": "correction",
+            "domains": ["fees"],
+            "claims": [{"canonical_field": "fee", "entity": "التمريض"}],
+        },
+        recent_dialogue=[{"role": "user", "text": "كم الساعة؟"}],
+    )
+
+    assert result["decision"] == "planned"
+    assert result["scope"] == "university"
+    assert result["needs_clarification"] is False
+    assert "ambiguity_resolution" not in result["semantic_runtime_contract"]
+
+
+def test_trace_exposes_safe_ambiguity_and_entity_role_metadata():
+    class FakeBot:
+        def _build_trace_summary(self, *args, **kwargs):
+            return {}
+
+    module = SimpleNamespace(IUGChatbot=FakeBot)
+    install_semantic_runtime_contract(module)
+    prepared = {
+        "chunks": [],
+        "retrieval_metadata": {
+            "semantic_planner": {
+                "semantic_slot_contract": {
+                    "entity_role_resolution": {
+                        "role": "program",
+                        "source": "current_program_word",
+                        "typed_official_name": "اسم لا ينبغي أن يظهر",
+                    }
+                },
+                "semantic_runtime_contract": {
+                    "ambiguity_resolution": {
+                        "reason": "cross_scope_sense_disagreement",
+                    }
+                },
+            }
+        },
+    }
+
+    trace = module.IUGChatbot()._build_trace_summary(prepared=prepared)
+
+    assert trace["semantic_ambiguity_reason"] == (
+        "cross_scope_sense_disagreement"
+    )
+    assert trace["entity_role_resolution"] == {
+        "role": "program",
+        "source": "current_program_word",
+        "resolved": True,
+    }
+    assert "اسم لا ينبغي أن يظهر" not in str(trace)
 
 
 def test_trace_redacts_nested_query_claim_and_coverage_text(monkeypatch):
