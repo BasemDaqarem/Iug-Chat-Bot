@@ -18,6 +18,7 @@ from app.api.errors import (
     TooManyRequestsError,
     UnauthorizedError,
 )
+from app.advantage_continuity_contract import install_advantage_continuity_contract
 from app.chatbot import IUGChatbot
 from app.clarification_continuity_contract import install_clarification_continuity_contract
 from app.conversation_history_contract import install_conversation_history_contract
@@ -45,10 +46,13 @@ from app.rbac import Principal, Role
 # operation, then stored conversation state is copied verbatim without a second
 # answer LLM. Stage-3 reliability enforces incomplete-set and degree/field
 # evidence invariants. Clarification continuity resumes validated pending scalar
-# requests. Semantic clarification calibration is installed after it and only
-# repairs validated references / broad registration scope; it never lowers the
-# global confidence threshold or changes result-set operations. None of these
-# contracts adds an LLM call. Diagnostics wrap the final effective result.
+# requests. Semantic clarification calibration repairs validated references and
+# broad registration scope. Advantage continuity runs after those general
+# repairs and only for the validated IUG advantages concept: it calibrates the
+# already-planned turn without lowering the global threshold and tracks
+# retrieved evidence fingerprints so "more" follow-ups do not contradict or
+# recycle the same evidence window. None of these contracts adds an LLM call.
+# Diagnostics wrap the final effective result.
 install_semantic_contract(chatbot_mod)
 install_semantic_plan_bridge(chatbot_mod)
 install_semantic_set_contract(chatbot_mod)
@@ -58,6 +62,7 @@ install_conversation_history_contract(chatbot_mod)
 install_stage3_reliability_contract(chatbot_mod)
 install_clarification_continuity_contract(chatbot_mod)
 install_semantic_clarification_calibration(chatbot_mod)
+install_advantage_continuity_contract(chatbot_mod)
 install_semantic_planner_diagnostics(chatbot_mod)
 
 _chat_limiter = RateLimiter(config.RATE_LIMIT_CHAT_PER_MIN)
