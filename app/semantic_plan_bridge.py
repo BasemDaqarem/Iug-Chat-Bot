@@ -264,6 +264,147 @@ def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[st
     return diagnostics
 
 
+def _finalize_comparison_projection(
+    plan: Any,
+    frame: Any,
+    semantic: dict[str, Any],
+) -> bool:
+    """Make the validated semantic matrix the final QueryPlan identity owner.
+
+    Earlier plan-building code may legitimately create the claim objects, but
+    singular stale-slot cleanup must not null or duplicate their identities.
+    This runs only after the wrapped plan builder has fully returned.
+    """
+    if str(semantic.get("operation") or "") != "compare":
+        return False
+    if semantic.get("needs_clarification") or str(semantic.get("decision") or "") == "clarify":
+        return False
+
+    entities = [
+        str(value).strip()
+        for value in (semantic.get("comparison_entities") or [])[:6]
+        if str(value or "").strip()
+    ]
+    fields = _comparison_fields(semantic)
+    if len(entities) < 2 or not fields:
+        return False
+
+    question = str(getattr(plan, "original_question", "") or "")
+    # Re-close the matrix after all nested semantic/slot wrappers. This also
+    # repairs a duplicated side if a singular post-processor copied it twice.
+    _complete_comparison_claim_matrix(
+        semantic,
+        entities=entities,
+        question=question,
+    )
+
+    semantic_claims = [
+        item for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+    ]
+    desired: list[dict[str, Any]] = []
+    for field_name in fields:
+        for entity in entities:
+            matched = next((
+                item for item in semantic_claims
+                if str(item.get("canonical_field") or "") == field_name
+                and item.get("entity")
+                and _same_entity(item.get("entity"), entity)
+            ), None)
+            if matched is not None:
+                desired.append(matched)
+
+    if len(desired) != len(fields) * len(entities):
+        return False
+
+    plan_claims = list(getattr(plan, "claims", None) or [])
+    if len(plan_claims) < len(desired):
+        return False
+
+    unused_plan = set(range(len(plan_claims)))
+    projected_claims = []
+    for semantic_claim in desired:
+        field_name = str(semantic_claim.get("canonical_field") or "")
+        entity = str(semantic_claim.get("entity") or "").strip()
+        candidates = [
+            index for index in sorted(unused_plan)
+            if str(getattr(plan_claims[index], "canonical_field", "") or "") == field_name
+        ]
+        exact = next((
+            index for index in candidates
+            if getattr(plan_claims[index], "entity", None)
+            and _same_entity(getattr(plan_claims[index], "entity", None), entity)
+        ), None)
+        index = exact if exact is not None else (candidates[0] if candidates else None)
+        if index is None:
+            return False
+
+        unused_plan.discard(index)
+        claim = plan_claims[index]
+        claim.entity = entity
+        if hasattr(claim, "retrieval_query"):
+            claim.retrieval_query = _append_subject(
+                semantic_claim.get("refined_query")
+                or getattr(claim, "retrieval_query", "")
+                or semantic.get("standalone_query")
+                or question,
+                entity,
+                limit=600,
+            )
+        if hasattr(claim, "resolution_source"):
+            claim.resolution_source = "semantic_comparison_bridge"
+        projected_claims.append(claim)
+
+    # A comparison has no single program/faculty identity. Preserve unrelated
+    # dimensions such as topic/scalars, but remove singular academic pollution.
+    plan_entities = getattr(plan, "entities", None)
+    if isinstance(plan_entities, dict):
+        cleaned = dict(plan_entities)
+        for key in _TEXTUAL_ENTITY_KEYS:
+            cleaned.pop(key, None)
+        plan.entities = cleaned
+
+    filters = getattr(plan, "semantic_metadata_filters", None)
+    if isinstance(filters, dict):
+        cleaned_filters = dict(filters)
+        cleaned_filters.pop("faculty", None)
+        cleaned_filters.pop("program", None)
+        plan.semantic_metadata_filters = cleaned_filters
+
+    # Only matrix claims belong to a compare QueryPlan. The wrapped builder
+    # supplies their concrete class/ids; the bridge only fixes final identity.
+    plan.claims = projected_claims
+
+    context_mode = str(semantic.get("context_mode") or "").strip()
+    if context_mode in _REFERENCE_CONTEXTS:
+        if hasattr(plan, "context_mode"):
+            plan.context_mode = context_mode
+        if hasattr(plan, "is_followup"):
+            plan.is_followup = True
+        if frame is not None and hasattr(frame, "context_mode"):
+            frame.context_mode = context_mode
+    if hasattr(plan, "is_compound"):
+        plan.is_compound = len(projected_claims) > 1
+    if hasattr(plan, "requires_clarification"):
+        plan.requires_clarification = False
+
+    diagnostics = semantic.get("comparison_projection_diagnostics")
+    if isinstance(diagnostics, dict):
+        diagnostics["final_projection_applied"] = True
+        diagnostics["final_projection_source"] = "effective_semantic_matrix"
+        diagnostics["final_plan_claim_entity_count"] = sum(
+            1 for claim in projected_claims
+            if str(getattr(claim, "entity", "") or "").strip()
+        )
+        unique_entities: list[str] = []
+        for claim in projected_claims:
+            value = str(getattr(claim, "entity", "") or "").strip()
+            if value and not any(_same_entity(value, old) for old in unique_entities):
+                unique_entities.append(value)
+        diagnostics["final_plan_unique_entity_count"] = len(unique_entities)
+    return True
+
+
 def _project_subject(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
     if str(semantic.get("operation") or "") == "compare":
         return
@@ -446,6 +587,10 @@ def install_semantic_plan_bridge(chatbot_module: Any) -> None:
         )
 
         if diagnostics is not None:
+            diagnostics["plan_claim_count_after_original"] = len(
+                getattr(plan, "claims", None) or []
+            )
+            _finalize_comparison_projection(plan, frame, semantic)
             diagnostics["plan_claim_count_after"] = len(
                 getattr(plan, "claims", None) or []
             )
@@ -461,6 +606,7 @@ __all__ = [
     "install_semantic_plan_bridge",
     "_explicit_comparison_entities",
     "_prepare_comparison_semantic",
+    "_finalize_comparison_projection",
     "_project_comparison",
     "_project_subject",
     "_attach_comparison_summary",
