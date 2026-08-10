@@ -1,0 +1,5 @@
+trace_id,phase,operation,referenced_set_bound,authoritative_count,total_ms,retrieval_ms,generation_ms,embedding_provider_calls,reranker_calls,llm_calls,classification
+1584a5a84221438395f377d7e921757c,baseline,exhaustiveness,true,79,5361,1843,3224,2,0,2,correct_binding_with_avoidable_embeddings
+43fb58d57d6643c0accf488f7495aebb,baseline,count,true,79,3624,2719,513,1,0,2,answer_generation_contradiction
+4af59fa63c724a77bedbcb7082ac9a61,baseline,count,false,,6381,4782,1305,4,1,2,result_set_binding_failure
+5ab617dc22124b41b94f834fd2f86104,baseline,count,false,,3860,2938,624,2,0,2,result_set_binding_and_operation_failure

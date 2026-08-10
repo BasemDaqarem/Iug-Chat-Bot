@@ -1,0 +1,8 @@
+trace_id,scenario,timestamp_utc,retrieval_ms,generation_ms,total_ms,llm_call_count,generation_count,reranker_status,semantic_verifier_status,evaluator_version,result_set_count,completeness_verified,result_source
+d968d14a84c640bfb695fe5784791596,pre_fix_count_followup,2026-08-09T23:58:57.435092178Z,2097,1484,3866,2,1,not_requested,disabled_online,structured-admission-constraints-v2,46,false,validated_active_reference
+6e1bc2a805da46e1bc31d4c70f217638,pre_fix_misclassified_exhaustiveness,2026-08-09T23:59:02.618571872Z,2488,2141,4841,2,1,not_requested,disabled_online,structured-admission-constraints-v2,46,false,validated_active_reference
+1f4c19d5839646158bc1d9d22fa5aa02,post_fix_literary_discovery,2026-08-10T00:07:29.399100317Z,7384,1463,9140,2,1,not_requested,disabled_online,structured-admission-constraints-v2,46,false,shared_eligibility_evaluator
+d1b65ed33cad46b2a5e97d09b2d4ef21,post_fix_count_reuse,2026-08-10T00:07:33.447700240Z,2265,618,3176,2,1,not_requested,disabled_online,structured-admission-constraints-v2,46,false,validated_active_reference
+39e435e1741440f3aeb3f67bcb43dd7b,post_fix_exhaustiveness_reuse,2026-08-10T00:07:37.258392802Z,2540,618,3455,2,1,not_requested,disabled_online,structured-admission-constraints-v2,46,false,validated_active_reference
+0cb5aa5c88ad423fa77876e44e588a57,engineering_literary_rate_100,2026-08-10T00:11:42.384170613Z,3617,739,4661,2,1,not_requested,disabled_online,structured-admission-constraints-v2,15,true,shared_constraint_evaluator
+15c2d74fc9a44ff19d7fbb5eb06e9e7d,medicine_literary_rate_100,2026-08-10T00:11:49.073523145Z,4351,1438,6085,2,1,not_requested,disabled_online,structured-admission-constraints-v2,1,true,shared_constraint_evaluator

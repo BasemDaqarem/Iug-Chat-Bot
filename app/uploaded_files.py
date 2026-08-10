@@ -14,7 +14,14 @@ from typing import List, Optional
 import numpy as np
 
 from app import config, index_store, kb_v2, name_vocabulary
-from app.admissions import AdmissionCatalog, AdmissionResolution
+from app.admissions import (
+    AdmissionCatalog,
+    AdmissionResolution,
+    EligibilityEvaluation,
+    EligibilityResultSet,
+    evaluate_eligible_programs,
+    evaluate_eligibility,
+)
 from app.chunking import (
     ChunkRecord,
     build_contextual_uploaded_chunk_records,
@@ -100,6 +107,36 @@ def _entity_names_record(entity: object, metadata: dict) -> bool:
     )
 
 
+def _program_roster_from_records(records: list[dict]) -> tuple[dict, ...]:
+    """Build a content-derived programme roster for one source generation."""
+    vocabulary = name_vocabulary.build(records)
+    rows: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for faculty, by_degree in vocabulary.programs_by_faculty_degree.items():
+        faculty_name = (
+            vocabulary.official_name_as(faculty, "faculty") or faculty
+        )
+        for degree_level, programs in by_degree.items():
+            for program in programs:
+                program_name = (
+                    vocabulary.official_name_as(program, "program") or program
+                )
+                key = (
+                    normalize_arabic(faculty_name),
+                    normalize_arabic(program_name),
+                    normalize_arabic(degree_level),
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                rows.append({
+                    "faculty": faculty_name,
+                    "program": program_name,
+                    "degree_level": degree_level,
+                })
+    return tuple(rows)
+
+
 class UploadedFilesStore:
 
     def __init__(self):
@@ -115,6 +152,7 @@ class UploadedFilesStore:
         self._v2_meta: dict[str, list[dict]] = {}
         self._v2_level_by_chunk: dict[str, dict[str, str]] = {}
         self._v2_canonical_by_chunk: dict[str, dict[str, str]] = {}
+        self._program_rosters: dict[str, tuple[dict, ...]] = {}
         self._planning_catalog_cache: tuple[dict, ...] | None = None
         self._admissions = AdmissionCatalog()
         self._state_lock = RLock()
@@ -283,6 +321,7 @@ class UploadedFilesStore:
             "search_texts": search_texts,
             "lexical_texts": lexical_texts,
             "v2_meta": v2_meta,
+            "program_roster": _program_roster_from_records(docs),
         }
 
     def _record_generation_failure(
@@ -321,6 +360,7 @@ class UploadedFilesStore:
             self._v2_meta.pop(collection_name, None)
             self._v2_level_by_chunk.pop(collection_name, None)
             self._v2_canonical_by_chunk.pop(collection_name, None)
+            self._program_rosters.pop(collection_name, None)
             self._planning_catalog_cache = None
             self._load_errors.pop(collection_name, None)
             self._refresh_errors.pop(collection_name, None)
@@ -384,6 +424,11 @@ class UploadedFilesStore:
                 self._v2_meta.pop(collection_name, None)
                 self._v2_level_by_chunk.pop(collection_name, None)
                 self._v2_canonical_by_chunk.pop(collection_name, None)
+            program_roster = tuple(generation.get("program_roster") or ())
+            if program_roster:
+                self._program_rosters[collection_name] = program_roster
+            else:
+                self._program_rosters.pop(collection_name, None)
             self._planning_catalog_cache = None
             self._load_errors.pop(collection_name, None)
             self._refresh_errors.pop(collection_name, None)
@@ -461,6 +506,7 @@ class UploadedFilesStore:
             self._v2_meta.pop(collection_name, None)
             self._v2_level_by_chunk.pop(collection_name, None)
             self._v2_canonical_by_chunk.pop(collection_name, None)
+            self._program_rosters.pop(collection_name, None)
             self._planning_catalog_cache = None
             self._load_errors.pop(collection_name, None)
             self._refresh_errors.pop(collection_name, None)
@@ -909,6 +955,10 @@ class UploadedFilesStore:
         """
         with self._state_lock:
             facts = list(self._admissions.facts)
+        # This digest is a table of numeric cutoffs.  Branch-only admission
+        # constraints are evaluated by the structured eligibility path and do
+        # not belong in a percentage table.
+        facts = [fact for fact in facts if fact.min_percentage is not None]
         if allowed_collections is not None:
             facts = [f for f in facts if f.source in allowed_collections]
         if branch:
@@ -977,6 +1027,78 @@ class UploadedFilesStore:
         except Exception as exc:
             log.warning("⚠️  Structured admission lookup failed: %s", exc)
             return None
+
+    def evaluate_admission_eligibility(
+        self,
+        *,
+        target: str,
+        target_kind: str,
+        rate: float | None,
+        branch: str | None,
+        degree: str | None,
+        question: str,
+        allowed_collections: Optional[set[str]] = None,
+        provenance: dict | None = None,
+    ) -> Optional[EligibilityEvaluation]:
+        """Evaluate a named target over the authorized structured catalog."""
+        with self._state_lock:
+            facts = tuple(self._admissions.facts)
+        return evaluate_eligibility(
+            facts,
+            target=target,
+            target_kind=target_kind,
+            rate=rate,
+            branch=branch,
+            degree=degree,
+            question=question,
+            allowed_collections=allowed_collections,
+            provenance=provenance,
+        )
+
+    def evaluate_admission_discovery(
+        self,
+        *,
+        rate: float | None,
+        branch: str | None,
+        degree: str | None,
+        question: str = "",
+        allowed_collections: Optional[set[str]] = None,
+        provenance: dict | None = None,
+    ) -> Optional[EligibilityResultSet]:
+        """Enumerate authorized programs through the shared eligibility kernel."""
+        with self._state_lock:
+            facts = tuple(self._admissions.facts)
+            permitted = (
+                set(self._program_rosters)
+                if allowed_collections is None else set(allowed_collections)
+            )
+            roster = tuple(
+                dict(entry)
+                for collection, entries in self._program_rosters.items()
+                if collection in permitted
+                for entry in entries
+            )
+        return evaluate_eligible_programs(
+            facts,
+            rate=rate,
+            branch=branch,
+            degree=degree,
+            question=question,
+            allowed_collections=allowed_collections,
+            provenance=provenance,
+            program_roster=roster or None,
+        )
+
+    def admission_eligibility_textual_support(
+        self,
+        evaluation: EligibilityEvaluation,
+        *,
+        max_chunks: int = 2,
+    ) -> List[str]:
+        return self.admission_textual_support(
+            AdmissionResolution("", evaluation.facts),
+            max_chunks=max_chunks,
+        )
 
     def admission_textual_support(
         self,

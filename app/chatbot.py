@@ -6,6 +6,7 @@ this class only orchestrates.
 """
 
 import hashlib
+import hmac
 import json
 import re
 import time
@@ -216,6 +217,155 @@ def _allow_unbounded_admission_textual_support(
     unfiltered admission-table questions still need their narrative evidence.
     """
     return targeted_digest or rate is None
+
+
+_VERIFIED_COMPLETE_SET_PREFIXES = (
+    "[مجموعة أهلية مهيكلة|eligible_programs]",
+    "[مجموعة قبول مهيكلة كاملة|eligible_programs]",
+    "[مجموعة مهيكلة كاملة|programs]",
+)
+
+
+def _verified_result_set_exhaustiveness_instruction(
+    plan, evidence_chunks: list[str],
+) -> str | None:
+    """Tell the Answer LLM how to phrase a verified has-more follow-up."""
+    active = getattr(plan, "referenced_result_set", None)
+    if not isinstance(active, dict) or active.get("operation") != "exhaustiveness":
+        return None
+    structured = getattr(plan, "verified_result_set", None)
+    structured_state = bool(
+        isinstance(structured, dict)
+        and structured.get("kind") == "eligible_programs"
+    )
+    structured_complete = bool(
+        structured_state and structured.get("completeness_verified")
+    )
+    legacy_complete = any(
+        str(chunk).startswith("[مجموعة قبول مهيكلة كاملة|eligible_programs]")
+        for chunk in evidence_chunks
+    )
+    if structured_state and not structured_complete:
+        member_count = structured.get("unique_count")
+        if not isinstance(member_count, int):
+            members = structured.get("members")
+            member_count = len(members) if isinstance(members, list) else 0
+        indeterminate_count = structured.get("indeterminate_program_count")
+        if not isinstance(indeterminate_count, int):
+            indeterminate_count = 0
+        unevaluated_count = structured.get("unevaluated_program_count")
+        if not isinstance(unevaluated_count, int):
+            unevaluated_count = 0
+        return (
+            "السائل يسأل هل توجد تخصصات أخرى خارج مجموعة الأهلية السابقة. "
+            "حالة المجموعة المهيكلة نفسها غير مكتملة، لذلك لا يجوز الجزم بنعم أو لا، "
+            "ولا يجوز إعادة تعداد البرامج أو إضافة برامج من المقاطع السردية. "
+            f"أجب مباشرة بأن المجموعة تحتوي على {member_count} تخصصًا مؤكّد الأهلية، "
+            "لكن لا يمكن التحقق من وجود تخصصات مطابقة أخرى أو نفيها لأن اكتمال القواعد "
+            f"غير متحقق: {indeterminate_count} برنامجًا غير محسوم و"
+            f"{unevaluated_count} برنامجًا بلا قاعدة مهيكلة كافية. "
+            "لا تصف المجموعة بأنها كاملة، ولا تغيّر القيود، ولا تحوّل السؤال إلى طلب عدّ أو قائمة."
+        )
+    if not structured_complete and not legacy_complete:
+        return None
+    return (
+        "السائل يسأل هل توجد تخصصات أخرى خارج مجموعة الأهلية السابقة. "
+        "الدليل المهيكل في هذا الدور مجموعة كاملة ومتحقق منها تحت القيود "
+        "نفسها؛ أجب مباشرة بأنه لا توجد تخصصات أخرى مطابقة خارجها. لا تعِد "
+        "سرد القائمة، ولا تضف أسماء من مقاطع سردية، ولا تغيّر القيود. "
+        "اكتفِ بالنفي المباشر ويمكنك ذكر العدد الموثق؛ لا تذكر حدود قبول "
+        "تفصيلية ولا أمثلة أو تعليلاً جديداً لم يطلبه السائل."
+    )
+
+
+def _merge_admission_evidence(
+    previous_chunks: list[str],
+    digest_chunk: str,
+    textual_support: list[str],
+    fee_evidence: list[str],
+    other_evidence: list[str],
+    *,
+    preserve_claim_evidence: bool = False,
+) -> list[str]:
+    """Replace legacy admission evidence without erasing exact set results.
+
+    Exact structured enumeration runs before this legacy digest block.  Its
+    sentinel must stay ahead of lower-priority narrative evidence so count and
+    list generation continue to use the same verified result set.
+    """
+    complete_sets = [
+        chunk for chunk in previous_chunks
+        if str(chunk).startswith(_VERIFIED_COMPLETE_SET_PREFIXES)
+    ]
+    preserved_claim_evidence = (
+        previous_chunks if preserve_claim_evidence else []
+    )
+    return list(dict.fromkeys([
+        *complete_sets,
+        digest_chunk,
+        *preserved_claim_evidence,
+        *textual_support,
+        *fee_evidence,
+        *other_evidence,
+    ]))
+
+
+_TRACE_FREE_TEXT_KEYS = {
+    "question", "original_question", "standalone_query",
+    "retrieval_question", "retrieval_query", "refined_query",
+    "surface_text", "entity", "reference", "active_topic", "subject",
+    "observed_current_subject", "resolved_entity", "clarification_question",
+    "context_used", "direct_answer",
+}
+_TRACE_FREE_TEXT_COLLECTION_KEYS = {
+    "comparison_entities", "entity_candidates", "unresolved_clauses",
+    "rejected_history_academic_anchor", "entity_terms",
+    "unevaluated_programs", "indeterminate_programs", "members",
+}
+_TRACE_SENSITIVE_MAPPING_KEYS = {
+    "entities", "metadata_filters", "filters", "current_explicit_slots",
+    "active_academic_constraints", "semantic_metadata_filters",
+    "context_only_entities",
+}
+
+
+def _trace_pseudonym(value: object, *, purpose: str, length: int = 64) -> str:
+    digest = hmac.new(
+        config.JWT_SECRET.encode("utf-8"),
+        f"rag-trace:{purpose}\x00{value}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    return digest[:length]
+
+
+def _redact_trace_payload(value, replacement: str):
+    """Recursively redact free text while retaining diagnostic structure."""
+    if isinstance(value, dict):
+        result = {}
+        for raw_key, item in value.items():
+            key = str(raw_key)
+            if key in _TRACE_FREE_TEXT_KEYS:
+                result[raw_key] = (
+                    replacement if item not in (None, "", [], {}) else item
+                )
+            elif key in _TRACE_FREE_TEXT_COLLECTION_KEYS:
+                result[raw_key] = (
+                    [replacement] if item else item
+                )
+            elif key in _TRACE_SENSITIVE_MAPPING_KEYS and isinstance(item, dict):
+                result[raw_key] = {
+                    child_key: replacement
+                    for child_key, child_value in item.items()
+                    if child_value not in (None, "")
+                }
+            else:
+                result[raw_key] = _redact_trace_payload(item, replacement)
+        return result
+    if isinstance(value, list):
+        return [_redact_trace_payload(item, replacement) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_trace_payload(item, replacement) for item in value)
+    return value
 
 
 class IUGChatbot:
@@ -1084,7 +1234,7 @@ class IUGChatbot:
         # two authoritative scholarship rows even though lexical/vector
         # retrieval had them.  Category matching remains a ranking concern.
         non_exclusionary_entity_fields = {
-            "fee", "people", "contact", "scholarships",
+            "fee", "people", "contact", "link", "scholarships",
             "scholarship_rate", "scholarship_retention",
         }
         filter_entity = (
@@ -1093,6 +1243,19 @@ class IUGChatbot:
             else cleaned_entity or raw_entity
         )
         deterministic_record_types = record_types_by_field.get(field_name, [])
+        # A link can belong to the named programme (for example a study
+        # plan), or to the institution-wide action the user asked for (for
+        # example the new-student application portal).  Keep entity/degree in
+        # the semantic claim and retrieval query, but do not turn either into
+        # a pre-ranking exclusion: doing so hid the authoritative admissions
+        # portal from compound programme questions.
+        filter_degree_level = None if field_name == "link" else (
+            entities.get("degree_level")
+            or (
+                scope.get("degree_level")
+                if isinstance(scope, dict) else None
+            )
+        )
         # Only code-owned field mappings are exclusionary.  The semantic
         # planner is intentionally advisory: its preferred record types and
         # metadata are applied as soft ordering hints in
@@ -1100,13 +1263,7 @@ class IUGChatbot:
         # return a non-empty but wrong slice, so the ordinary empty-result
         # fallback never gets a chance to recover the authoritative record.
         result = {
-            "degree_level": (
-                entities.get("degree_level")
-                or (
-                    scope.get("degree_level")
-                    if isinstance(scope, dict) else None
-                )
-            ),
+            "degree_level": filter_degree_level,
             "record_types": deterministic_record_types,
             # Reuse HEAD's cleanup for non-fee claims; fee claims deliberately
             # defer entity binding to HEAD's anti-starvation path above.
@@ -1826,18 +1983,30 @@ class IUGChatbot:
         conversation_question = str(
             retrieval_metadata.get("conversation_question") or question
         )
-        user_message, q_vec, history_turn_ids = self._build_user_message(
-            conversation_question,
-            session_id,
-            client_history,
-            user_constraints_only=bool(
-                retrieval_metadata.get("admission_intent")
-            ),
-            context_mode=(
-                retrieval_metadata.get("query_plan", {})
-                .get("context_mode", "independent")
-            ),
-        )
+        structured_answer = prepared.get("structured_answer")
+        if (
+            isinstance(structured_answer, dict)
+            and structured_answer.get("authoritative") is True
+        ):
+            # The structured collection is the only discourse authority for
+            # this operation. Previous assistant prose is neither evidence nor
+            # prompt context, and no answer-pipeline embedding is needed.
+            user_message = "السؤال الحالي:\n" + conversation_question
+            q_vec = None
+            history_turn_ids = []
+        else:
+            user_message, q_vec, history_turn_ids = self._build_user_message(
+                conversation_question,
+                session_id,
+                client_history,
+                user_constraints_only=bool(
+                    retrieval_metadata.get("admission_intent")
+                ),
+                context_mode=(
+                    retrieval_metadata.get("query_plan", {})
+                    .get("context_mode", "independent")
+                ),
+            )
         user_message = self._anchor_active_constraints(user_message, prepared)
         prompt_sha256 = hashlib.sha256(
             (prepared["system"] + "\x00" + user_message).encode("utf-8")
@@ -2204,7 +2373,7 @@ class IUGChatbot:
         privacy_trace = query_plan.get("intent") == "privacy"
         standalone_query = query_plan.get("standalone_query")
         standalone_query_hash = (
-            hashlib.sha256(str(standalone_query).encode("utf-8")).hexdigest()
+            _trace_pseudonym(standalone_query, purpose="standalone-query")
             if standalone_query else None
         )
         if standalone_query and (
@@ -2220,6 +2389,11 @@ class IUGChatbot:
                     query_plan[key] = standalone_query
             if privacy_trace:
                 query_plan["entities"] = {}
+        if privacy_trace or not config.TRACE_INCLUDE_QUERY_TEXT:
+            query_plan = _redact_trace_payload(
+                query_plan,
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            )
         scope_value = (
             "*" if allowed_collections is None
             else "\x00".join(sorted(allowed_collections))
@@ -2235,15 +2409,15 @@ class IUGChatbot:
             "index_version": prepared_metadata.get(
                 "index_version", self.index_version
             ),
-            "session_id_hash": hashlib.sha256(
-                str(session_id).encode("utf-8")
-            ).hexdigest()[:16],
-            "question_hash": hashlib.sha256(
-                question.encode("utf-8")
-            ).hexdigest(),
-            "access_scope_hash": hashlib.sha256(
-                scope_value.encode("utf-8")
-            ).hexdigest()[:16],
+            "session_id_hash": _trace_pseudonym(
+                session_id, purpose="session", length=16
+            ),
+            "question_hash": _trace_pseudonym(
+                question, purpose="question"
+            ),
+            "access_scope_hash": _trace_pseudonym(
+                scope_value, purpose="access-scope", length=16
+            ),
             "context_mode": query_plan.get("context_mode"),
             "standalone_query": standalone_query,
             "standalone_query_hash": standalone_query_hash,
@@ -2253,7 +2427,16 @@ class IUGChatbot:
             "candidate_ids_after_rerank": after_rerank,
             "selected_evidence_ids": evidence_ids,
             "structured_fields": contract.get("resolved_fields", []),
-            "claim_coverage": contract.get("claim_coverage", {}),
+            "eligibility_evaluation": _redact_trace_payload(
+                prepared_metadata.get("eligibility_evaluation"),
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            ) if prepared_metadata.get("eligibility_evaluation") else None,
+            "claim_coverage": _redact_trace_payload(
+                contract.get("claim_coverage", {}),
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            ) if (privacy_trace or not config.TRACE_INCLUDE_QUERY_TEXT) else contract.get(
+                "claim_coverage", {}
+            ),
             "evidence_coverage_complete": contract.get(
                 "coverage_complete", contract.get("sufficient", False)
             ),
@@ -2279,10 +2462,16 @@ class IUGChatbot:
             "semantic_planner_mode": prepared_metadata.get(
                 "semantic_planner_mode"
             ),
-            "semantic_planner_comparison": prepared_metadata.get(
+            "semantic_planner_comparison": _redact_trace_payload(
+                prepared_metadata.get("semantic_planner_comparison", {}),
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            ) if (privacy_trace or not config.TRACE_INCLUDE_QUERY_TEXT) else prepared_metadata.get(
                 "semantic_planner_comparison", {}
             ),
-            "direct_answer_route": prepared_metadata.get(
+            "direct_answer_route": _redact_trace_payload(
+                prepared_metadata.get("direct_answer", {}),
+                "[redacted:privacy]" if privacy_trace else "[redacted:config]",
+            ) if (privacy_trace or not config.TRACE_INCLUDE_QUERY_TEXT) else prepared_metadata.get(
                 "direct_answer", {}
             ),
             "answer_validation": {
@@ -2304,6 +2493,9 @@ class IUGChatbot:
                 ),
                 "advisory_only": validation.get(
                     "answer_integrity_advisory_only", True
+                ),
+                "structured_answer_integrity": validation.get(
+                    "structured_answer_integrity"
                 ),
             },
             "retry_reason": retry_reasons or None,
@@ -2462,7 +2654,7 @@ class IUGChatbot:
                 prepared_metadata = (
                     (prepared or {}).get("retrieval_metadata", {})
                 )
-                details.setdefault("retrieval_metadata", {
+                safe_retrieval_metadata = {
                     key: prepared_metadata.get(key)
                     for key in (
                         "registration_stage",
@@ -2479,7 +2671,20 @@ class IUGChatbot:
                         "rerank_status",
                     )
                     if key in prepared_metadata
-                })
+                }
+                if (
+                    plan_intent := (
+                        (prepared_metadata.get("query_plan") or {}).get("intent")
+                        if isinstance(prepared_metadata.get("query_plan"), dict)
+                        else None
+                    )
+                ) == "privacy" or not config.TRACE_INCLUDE_QUERY_TEXT:
+                    safe_retrieval_metadata = _redact_trace_payload(
+                        safe_retrieval_metadata,
+                        "[redacted:privacy]"
+                        if plan_intent == "privacy" else "[redacted:config]",
+                    )
+                details.setdefault("retrieval_metadata", safe_retrieval_metadata)
             raise
 
         events = retrieval.end_trace(trace_token)
@@ -2572,6 +2777,14 @@ class IUGChatbot:
             "last_error": mongo_diagnostics.get("last_error"),
         })
         history = client_history if client_history is not None else self.get_history(session_id)
+        turn_plan_access_scope = (
+            "*" if allowed_collections is None
+            else "\x00".join(sorted(str(item) for item in allowed_collections))
+        )
+        if private_context:
+            turn_plan_access_scope += "\x00private-session:" + str(session_id)
+        if client_history is not None:
+            turn_plan_access_scope += "\x00conversation-chain:" + str(session_id)
         # الدورُ المصحِّح يضيّق موضوعه ولا يعيد تسميته: «جامعة الزهر» بعد
         # «جامعة الأزهر» ألفٌ ساقطة لا جهةٌ أخرى، وقراءتها اسماً جديداً تُسقط
         # الموضوع كلَّه فيصير الجواب «لا توجد معلومات» عن سؤالٍ سبق أن أُجيب.
@@ -2681,7 +2894,11 @@ class IUGChatbot:
                 stored_summary = turn.get("planning")
                 if not isinstance(stored_summary, dict) or not stored_summary:
                     stored_summary = recall_turn_plan(
-                        turn_plan_key(previous_user_text, user_text),
+                        turn_plan_key(
+                            previous_user_text,
+                            user_text,
+                            turn_plan_access_scope,
+                        ),
                         now=now_ts,
                         ttl_seconds=turn_plan_ttl,
                     )
@@ -2785,6 +3002,7 @@ class IUGChatbot:
                     turn_plan_key(
                         recent_user_turns[-1] if recent_user_turns else "",
                         question,
+                        turn_plan_access_scope,
                     ),
                     summary,
                     now=now_ts,
@@ -2937,7 +3155,10 @@ class IUGChatbot:
             )
         structured_chunks: list[str] = []
         structured_source: str | None = None
+        result_set_operation_satisfied = False
+        result_set_operation_metadata: dict | None = None
         admission_textual_support_count = 0
+        eligibility_evaluation = None
 
         trusted_answer = self._trusted_direct_answer(question)
         if trusted_answer:
@@ -2954,6 +3175,40 @@ class IUGChatbot:
             has_authoritative_evidence=bool(authoritative),
             safety_directive=bool(safety_directive),
         )
+        result_set_resolver = getattr(
+            self, "_resolve_bound_result_set_operation", None
+        )
+        if (
+            callable(result_set_resolver)
+            and not safety_directive
+            and not conversation_only
+        ):
+            resolution = result_set_resolver(plan, allowed_collections)
+            if isinstance(resolution, dict) and resolution.get("satisfied"):
+                evidence = str(resolution.get("evidence") or "").strip()
+                if evidence:
+                    authoritative.append(evidence)
+                    structured_chunks.append(evidence)
+                structured_source = str(
+                    resolution.get("source")
+                    or "structured_result_set_llm"
+                )
+                result_set_operation_satisfied = True
+                result_set_operation_metadata = {
+                    key: resolution.get(key)
+                    for key in (
+                        "satisfied", "source", "operation",
+                        "clarification_required", "reason",
+                    )
+                    if key in resolution
+                }
+                agent_plan = plan_rag_actions(
+                    plan,
+                    frame,
+                    domain_route,
+                    has_authoritative_evidence=True,
+                    safety_directive=False,
+                )
         structured_admission_claim = any(
             claim.canonical_field in {
                 "admission_cutoff", "branch", "programs"
@@ -2967,35 +3222,51 @@ class IUGChatbot:
             and not conversation_only
             and not list_scope_followup
             and not plan.requires_clarification
+            and not result_set_operation_satisfied
         ):
-            structured_query = " ".join(
-                claim.retrieval_query
-                for claim in plan.claims
-                if claim.canonical_field in {
-                    "admission_cutoff", "branch", "programs"
-                }
-            ).strip() or plan.standalone_query
-            admission = self._uploaded.resolve_admission(
-                structured_query, allowed_collections
-            )
-            if admission is not None:
-                authoritative.append(
-                    "[نتيجة قبول منظمة محسوبة من حقائق الجامعة؛ لا تعِد حسابها من نص مجاور]\n"
-                    + admission.answer
+            plan_entities = plan.entities if isinstance(plan.entities, dict) else {}
+            target_kind = next((
+                kind for kind in ("program", "faculty")
+                if str(plan_entities.get(kind) or "").strip()
+            ), None)
+            scalar_provenance = semantic_planner.get("scalar_provenance")
+            if not isinstance(scalar_provenance, dict):
+                scalar_provenance = (
+                    semantic_planner.get("semantic_slot_contract") or {}
+                ).get("scalar_provenance")
+            if (
+                str(semantic_planner.get("operation") or "") == "eligibility"
+                and target_kind is not None
+            ):
+                eligibility_evaluation = (
+                    self._uploaded.evaluate_admission_eligibility(
+                        target=str(plan_entities[target_kind]),
+                        target_kind=target_kind,
+                        rate=frame.rate,
+                        branch=frame.branch,
+                        degree=frame.degree_level,
+                        question=conversation_question,
+                        allowed_collections=(
+                            None if allowed_collections is None
+                            else set(allowed_collections)
+                        ),
+                        provenance=(
+                            scalar_provenance
+                            if isinstance(scalar_provenance, dict) else None
+                        ),
+                    )
                 )
-                structured_chunks.extend(admission.top_chunks)
-                # A structured percentage can be only a preliminary gate for
-                # a competitive programme.  Keep the exact resolved record's
-                # bounded narrative (aptitude test, competition, etc.) even
-                # when the agent correctly skips a redundant broad search.
+            if eligibility_evaluation is not None:
+                authoritative.append(eligibility_evaluation.prompt_block())
+                structured_chunks.extend(eligibility_evaluation.top_chunks)
                 structured_support = (
-                    self._uploaded.admission_textual_support(admission)
+                    self._uploaded.admission_eligibility_textual_support(
+                        eligibility_evaluation
+                    )
                 )
                 structured_chunks.extend(structured_support)
                 admission_textual_support_count = len(structured_support)
-                structured_source = "structured_admission_llm"
-                # Exact structured evidence may let the bounded agent skip a
-                # redundant general search for a single-field question.
+                structured_source = "structured_eligibility_llm"
                 agent_plan = plan_rag_actions(
                     plan,
                     frame,
@@ -3003,6 +3274,42 @@ class IUGChatbot:
                     has_authoritative_evidence=True,
                     safety_directive=False,
                 )
+            else:
+                structured_query = " ".join(
+                    claim.retrieval_query
+                    for claim in plan.claims
+                    if claim.canonical_field in {
+                        "admission_cutoff", "branch", "programs"
+                    }
+                ).strip() or plan.standalone_query
+                admission = self._uploaded.resolve_admission(
+                    structured_query, allowed_collections
+                )
+                if admission is not None:
+                    authoritative.append(
+                        "[نتيجة قبول منظمة محسوبة من حقائق الجامعة؛ لا تعِد حسابها من نص مجاور]\n"
+                        + admission.answer
+                    )
+                    structured_chunks.extend(admission.top_chunks)
+                    # A structured percentage can be only a preliminary gate for
+                    # a competitive programme.  Keep the exact resolved record's
+                    # bounded narrative (aptitude test, competition, etc.) even
+                    # when the agent correctly skips a redundant broad search.
+                    structured_support = (
+                        self._uploaded.admission_textual_support(admission)
+                    )
+                    structured_chunks.extend(structured_support)
+                    admission_textual_support_count = len(structured_support)
+                    structured_source = "structured_admission_llm"
+                    # Exact structured evidence may let the bounded agent skip a
+                    # redundant general search for a single-field question.
+                    agent_plan = plan_rag_actions(
+                        plan,
+                        frame,
+                        domain_route,
+                        has_authoritative_evidence=True,
+                        safety_directive=False,
+                    )
 
         # Final-answer caching is a product-level prohibition.  Only safe
         # embedding/index caches remain; retrieval itself is executed anew.
@@ -3047,6 +3354,7 @@ class IUGChatbot:
             config.RERANK_ENABLED
             and agent_plan.use_reranker
             and not complete_list_requested
+            and not result_set_operation_satisfied
         )
 
         generic_engineering_fee = self._is_generic_engineering_hourly_fee(search_question)
@@ -3074,7 +3382,8 @@ class IUGChatbot:
         # whether to answer or to ask.  Retrieval is skipped only when there is
         # genuinely nothing to search with.
         skip_general_retrieval = (
-            conversation_only
+            result_set_operation_satisfied
+            or conversation_only
             or
             not agent_plan.use_hybrid_retrieval
             or (
@@ -3156,7 +3465,7 @@ class IUGChatbot:
             # نية القبول: بنية السؤال الذاتية أولاً، والوراثة من السياق فقط
             # للمتابعات القصيرة/الإحالات وللأسئلة ذات الموضوع الأكاديمي
             # (المنطق موثق ومختبر في query_rewrite.inherits_admission_intent).
-            if admission_intent:
+            if admission_intent and not result_set_operation_satisfied:
                 names = {f["collection"] for f in self._uploaded.list_files()}
                 if allowed_collections is not None:
                     names &= set(allowed_collections)
@@ -3396,11 +3705,17 @@ class IUGChatbot:
                                     for marker in _fee_markers
                                 )
                             ]
-                    relevant_chunks = (
-                        [digest_chunk]
-                        + list(dict.fromkeys(textual_support))
-                        + list(dict.fromkeys(focused_fee_evidence))
-                        + other_evidence
+                    relevant_chunks = _merge_admission_evidence(
+                        relevant_chunks,
+                        digest_chunk,
+                        textual_support,
+                        focused_fee_evidence,
+                        other_evidence,
+                        # Semantic planning owns compoundness.  Do not let
+                        # the narrower punctuation/interrogative heuristic
+                        # erase link/requirements claim batches merely because
+                        # their fields were coordinated in one Arabic clause.
+                        preserve_claim_evidence=plan.is_compound,
                     )
                 elif focused:
                     # When a large admission collection is bounded to a
@@ -3578,7 +3893,11 @@ class IUGChatbot:
             relevant_chunks = trimmed
 
         parent_expansion_added = 0
-        if agent_plan.use_parent_expansion and relevant_chunks:
+        if (
+            agent_plan.use_parent_expansion
+            and relevant_chunks
+            and not result_set_operation_satisfied
+        ):
             relevant_chunks, parent_expansion_added = (
                 self._uploaded.expand_parent_chunks(
                     relevant_chunks,
@@ -3892,6 +4211,17 @@ class IUGChatbot:
             max_chars=context_budget,
         )
         dynamic_instructions: list[str] = []
+        if eligibility_evaluation is not None:
+            dynamic_instructions.append(
+                eligibility_evaluation.generation_instruction()
+            )
+        exhaustiveness_instruction = (
+            _verified_result_set_exhaustiveness_instruction(
+                plan, validation_chunks
+            )
+        )
+        if exhaustiveness_instruction:
+            dynamic_instructions.append(exhaustiveness_instruction)
         scholarship_name_only = bool(
             any(
                 claim.canonical_field == "scholarships"
@@ -4038,16 +4368,12 @@ class IUGChatbot:
                 "السؤال ما زال يحتمل أكثر من مرجع؛ اطلب تحديداً قصيراً بدل اختيار موضوع عشوائي."
             )
         if plan.requires_clarification:
-            if normalize_arabic(question).startswith("كم ساع"):
-                dynamic_instructions.append(
-                    "صغ سؤال توضيح واحداً فقط: هل تقصد سعر الساعة الدراسية "
-                    "أم عدد الساعات المعتمدة في الخطة؟ لا تعرض رقماً قبل التحديد."
-                )
-            else:
-                dynamic_instructions.append(
-                    "توقف عن الاسترجاع لهذا الدور وصغ سؤال توضيح واحداً فقط؛ "
-                    "لا تفترض أن «المفتاح» يعني مفتاح القبول بلا سياق أكاديمي."
-                )
+            dynamic_instructions.append(
+                "هناك غموض دلالي غير محسوم في هذا الدور. صغ سؤال توضيح "
+                "واحداً قصيراً انطلاقاً من كلمات المستخدم نفسها؛ لا تختَر "
+                "معنى جامعياً أو عاماً من عندك، ولا تعرض حقيقة أو رقماً قبل "
+                "أن يحدد المستخدم المقصود."
+            )
         if reranker_failed:
             dynamic_instructions.append(
                 "تعذرت إعادة الترتيب واستخدم النظام RRF الموسع؛ لا تدّعِ أن "
@@ -4348,6 +4674,46 @@ class IUGChatbot:
         agent_metadata["retrieval_attempts_used"] = (
             0 if skip_general_retrieval else 1 + int(bool(coverage_retry_query))
         )
+        verified_result_set = dict(
+            getattr(plan, "verified_result_set", {}) or {}
+        )
+        verified_result_set_trace = None
+        if verified_result_set:
+            verified_result_set_trace = {
+                "kind": verified_result_set.get("kind"),
+                "field": verified_result_set.get("field"),
+                "state_authority": verified_result_set.get(
+                    "state_authority"
+                ),
+                "source": verified_result_set.get("source"),
+                "evaluator_version": verified_result_set.get(
+                    "evaluator_version"
+                ),
+                "strategy": verified_result_set.get("strategy"),
+                "member_count": verified_result_set.get("unique_count"),
+                "completeness_verified": bool(
+                    verified_result_set.get("completeness_verified")
+                ),
+                "authorized_program_count": verified_result_set.get(
+                    "authorized_program_count"
+                ),
+                "evaluated_program_count": verified_result_set.get(
+                    "evaluated_program_count"
+                ),
+                "unevaluated_program_count": verified_result_set.get(
+                    "unevaluated_program_count", 0
+                ),
+                "indeterminate_program_count": verified_result_set.get(
+                    "indeterminate_program_count", 0
+                ),
+                "filters": dict(verified_result_set.get("filters") or {}),
+                "filter_fields": sorted(
+                    str(key)
+                    for key in dict(
+                        verified_result_set.get("filters") or {}
+                    )
+                ),
+            }
         semantic_trace_metadata = planner_trace_metadata(
             semantic_planner,
             redact_sensitive=bool(
@@ -4363,6 +4729,14 @@ class IUGChatbot:
             "admission_faculties": list(admission_faculties),
             "admission_textual_support_count": (
                 admission_textual_support_count
+            ),
+            "eligibility_evaluation": (
+                eligibility_evaluation.as_trace_metadata()
+                if eligibility_evaluation is not None else None
+            ),
+            "verified_result_set": verified_result_set_trace,
+            "structured_result_set_operation": (
+                result_set_operation_metadata
             ),
             "coverage_requested": coverage_requested,
             "target_k": target_k,
@@ -4484,6 +4858,7 @@ class IUGChatbot:
             "retrieval_metadata": retrieval_metadata,
             "generation_max_tokens": generation_max_tokens,
             "planning_summary": dict(semantic_turn_summary),
+            "verified_result_set": verified_result_set,
         }
 
     def chat_as_student(self, question: str, student_id: str) -> dict:

@@ -27,7 +27,12 @@ from app.api.deps import (
     rate_limited_student,
 )
 from app.api.errors import NotFoundError
-from app.api.schemas import ChatResponse, ErrorResponse, StudentChatRequest
+from app.api.schemas import (
+    ChatResponse,
+    ErrorResponse,
+    StudentChatRequest,
+    guest_history_for_prompt,
+)
 from app.chatbot import IUGChatbot
 from app.rbac import Principal, Role
 
@@ -143,27 +148,30 @@ def chat_guest(
     body: StudentChatRequest,
     bot: IUGChatbot = Depends(get_bot),
 ) -> ChatResponse:
-    principal = Principal.guest(f"guest:{uuid4().hex}")
+    conversation_id = body.conversation_id or uuid4().hex
+    principal = Principal.guest(f"guest-chain:{conversation_id}")
     if not hasattr(bot, "chat_as_principal"):
-        return ChatResponse(**bot.chat(body.question, principal.subject))
+        result = bot.chat(body.question, principal.subject)
+        return ChatResponse(**{**result, "conversation_id": conversation_id})
     available = {item["collection"] for item in bot.get_uploaded_files_list()}
     allowed = file_catalog.allowed_collections(principal, available)
     # الزوار بلا جلسات مخزّنة (قرار أمني) — متصفح الزائر يرسل آخر أدواره
     # ليفهم البوت المتابعات؛ تُستخدم لهذا الطلب فقط ولا تُخزَّن أبداً.
-    client_history = None
+    # An empty list is intentional: it identifies the stateless guest path to
+    # the planner even on the first turn, so its cache is conversation-scoped.
+    client_history = []
     if body.history:
         now = time.time()
         # قصّ أجوبة السجل الطويلة قبل طيّها في البرومت: 5 أدوار بأجوبة كاملة
-        # (حتى 6000 حرف للدور) تُضخّم السياق فتتفكك أمانة الإجابة في
+        # (وقد تتجاوز 6000 حرف في القوائم الكاملة) تُضخّم السياق فتتفكك
+        # أمانة الإجابة في
         # المحادثات الطويلة (ثبت من ترانسكريبت حي) — أول الجواب يحمل جوهره.
-        client_history = [
-            {"user": t.user[:500], "assistant": t.assistant[:1200], "at": now}
-            for t in body.history
-        ]
-    return ChatResponse(**bot.chat_as_principal(
+        client_history = guest_history_for_prompt(body.history, now=now)
+    result = bot.chat_as_principal(
         body.question, principal, allowed_collections=allowed,
         client_history=client_history,
-    ))
+    )
+    return ChatResponse(**{**result, "conversation_id": conversation_id})
 
 
 @router.post(

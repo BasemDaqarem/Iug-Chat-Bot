@@ -1,0 +1,57 @@
+{
+  "case_id": "phase2_eligibility_unification_cleanup",
+  "created_at": "2026-08-10T03:13:11+03:00",
+  "branch": "agent/semantic-authority-diagnostics-copy",
+  "repository": "BasemDaqarem/Final-Iug-Chat-Bot",
+  "code_commits": [
+    "11356bec5d3682544302e50fde0b41ed81a8b7d8",
+    "45de00d6cb1e9bdb2b1c829d7465a578a28014e4"
+  ],
+  "sources": [
+    {
+      "kind": "phase_cleanup_prompt",
+      "path": "C:\\Users\\Mahmoud\\.codex\\attachments\\08b7258e-91fb-401d-aa32-caba3c488828\\pasted-text.txt"
+    },
+    {
+      "kind": "render_live_deployment",
+      "service_id": "srv-d9r21g710e5c73ah1irg",
+      "workspace_id": "tea-d8g3bfm47okc73eufacg",
+      "deploy_id": "dep-d9shb4gu01pc73e73hv0",
+      "commit": "45de00d6cb1e9bdb2b1c829d7465a578a28014e4",
+      "status": "live"
+    },
+    {
+      "kind": "render_pre_fix_trace_ids",
+      "trace_ids": [
+        "d968d14a84c640bfb695fe5784791596",
+        "6e1bc2a805da46e1bc31d4c70f217638"
+      ]
+    },
+    {
+      "kind": "render_post_fix_trace_ids",
+      "trace_ids": [
+        "1f4c19d5839646158bc1d9d22fa5aa02",
+        "d1b65ed33cad46b2a5e97d09b2d4ef21",
+        "39e435e1741440f3aeb3f67bcb43dd7b",
+        "0cb5aa5c88ad423fa77876e44e588a57",
+        "15c2d74fc9a44ff19d7fbb5eb06e9e7d"
+      ]
+    }
+  ],
+  "runtime": {
+    "url": "https://final-iug-chat-bot.onrender.com",
+    "pipeline_version": "stable-single-pass-rag-v10",
+    "eligibility_evaluator_version": "structured-admission-constraints-v2",
+    "index_version": "df202d5024f53346747419b1dfc901567199e2693af127a1c8b9833f147363e4",
+    "health_status": "ready",
+    "dense_index_collections_ready": 13,
+    "dense_index_chunks_ready": 642
+  },
+  "privacy": {
+    "raw_questions_committed": false,
+    "raw_answers_committed": false,
+    "verified_member_lists_committed": false,
+    "trace_members_redacted": true,
+    "stored_fields": "trace IDs, structural assertions, counts, timing, deployment metadata, and non-secret hashes"
+  }
+}

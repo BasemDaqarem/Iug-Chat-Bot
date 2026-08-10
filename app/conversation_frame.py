@@ -222,9 +222,44 @@ class QueryPlan:
     preferred_record_types: list[str] = field(default_factory=list)
     semantic_metadata_filters: dict[str, Any] = field(default_factory=dict)
     program_granularity: str = "unspecified"
+    referenced_result_set: dict[str, Any] = field(default_factory=dict)
+    # Safe discourse/state diagnostics transported with QueryPlan.  This never
+    # contains raw set members; the full validated collection remains in the
+    # structured runtime state below.
+    result_set_diagnostics: dict[str, Any] = field(default_factory=dict)
+    # Populated only after the structured admission evaluator runs.  It is a
+    # runtime transport object, not part of language-planning authority.
+    verified_result_set: dict[str, Any] = field(default_factory=dict)
 
     def as_metadata(self) -> dict[str, Any]:
-        return asdict(self)
+        value = asdict(self)
+        # Members can be large and are reported separately in redacted result-
+        # set diagnostics.  They must not inflate or influence QueryPlan.
+        value.pop("verified_result_set", None)
+        referenced = value.get("referenced_result_set")
+        if isinstance(referenced, dict) and referenced:
+            safe_keys = {
+                "field", "kind", "state_authority", "filters",
+                "unique_count", "completeness_verified", "strategy",
+                "collection_semantics", "source", "source_turn",
+                "operation", "evaluator_version", "index_version",
+                "access_scope_hash", "requires_recompute",
+                "invalidated_by_current_constraints",
+                "authorized_program_count", "evaluated_program_count",
+                "conclusive_program_count", "unevaluated_program_count",
+                "indeterminate_program_count",
+            }
+            safe_reference = {
+                key: item for key, item in referenced.items()
+                if key in safe_keys
+            }
+            members = referenced.get("members")
+            safe_reference["member_count"] = (
+                len(members) if isinstance(members, list)
+                else referenced.get("unique_count")
+            )
+            value["referenced_result_set"] = safe_reference
+        return value
 
 
 def _fresh_user_turns(history: list) -> list[str]:
