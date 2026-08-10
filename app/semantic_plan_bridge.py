@@ -8,14 +8,17 @@ projects only contract-validated identity.
 
 For comparisons the bridge does not implement a second QueryPlan builder. It
 only restores corpus-backed current-turn sides that went missing from the
-semantic structure, completes the semantic field × entity matrix, then lets the
-existing ``_apply_semantic_plan`` execute it. No LLM call or answer text is
-added here.
+semantic structure and completes the semantic field × entity matrix. That
+structural completion now happens immediately after the semantic contract, so
+later semantic-closure code sees the same complete comparison that the live
+QueryPlan will execute. The existing ``_apply_semantic_plan`` remains the sole
+QueryPlan builder. No LLM call or answer text is added here.
 """
 
 from __future__ import annotations
 
 from functools import wraps
+from types import SimpleNamespace
 from typing import Any
 
 from app import name_vocabulary
@@ -206,9 +209,21 @@ def _complete_comparison_claim_matrix(
         semantic["claims"] = expanded
 
 
+def _raw_model_comparison_count(semantic: dict[str, Any]) -> int | None:
+    model_reading = semantic.get("model_reading")
+    if isinstance(model_reading, dict):
+        value = model_reading.get("comparison_entity_count")
+        if isinstance(value, int):
+            return value
+    value = semantic.get("raw_model_comparison_entity_count")
+    return value if isinstance(value, int) else None
+
+
 def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[str, Any] | None:
-    """Repair only the structure of an already-accepted semantic comparison."""
+    """Repair only the structure of a semantic comparison before closure/use."""
     if str(semantic.get("operation") or "") != "compare":
+        return None
+    if semantic.get("needs_clarification") or str(semantic.get("decision") or "") == "clarify":
         return None
 
     existing_entities = [
@@ -234,20 +249,9 @@ def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[st
             question=question,
         )
 
-    raw_model_count = None
-    model_reading = semantic.get("model_reading")
-    if isinstance(model_reading, dict):
-        value = model_reading.get("comparison_entity_count")
-        if isinstance(value, int):
-            raw_model_count = value
-    if raw_model_count is None:
-        value = semantic.get("raw_model_comparison_entity_count")
-        if isinstance(value, int):
-            raw_model_count = value
-
     diagnostics = {
         "operation": "compare",
-        "raw_model_comparison_entity_count": raw_model_count,
+        "raw_model_comparison_entity_count": _raw_model_comparison_count(semantic),
         "semantic_entity_count_before_projection": before_count,
         "explicit_corpus_entity_count": explicit_count,
         "compatible_recovery_entity_count": len(candidates),
@@ -259,6 +263,7 @@ def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[st
         "recovery_source": (
             "current_explicit_corpus_validation" if recovered else "semantic"
         ),
+        "prepared_before_semantic_closure": True,
     }
     semantic["comparison_projection_diagnostics"] = diagnostics
     return diagnostics
@@ -370,12 +375,28 @@ def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool
 
 
 def install_semantic_plan_bridge(chatbot_module: Any) -> None:
-    """Install once on ``IUGChatbot._apply_semantic_plan``."""
+    """Install comparison preparation and the live QueryPlan projection once."""
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
     if chatbot_class is None:
         return
     if getattr(chatbot_class, "_semantic_plan_bridge_installed", False):
         return
+
+    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
+    if callable(original_planner):
+        @wraps(original_planner)
+        def planner_wrapped(*args, **kwargs):
+            semantic = original_planner(*args, **kwargs)
+            if isinstance(semantic, dict):
+                _prepare_comparison_semantic(
+                    SimpleNamespace(
+                        original_question=str(kwargs.get("question") or "")
+                    ),
+                    semantic,
+                )
+            return semantic
+        chatbot_module.run_semantic_planner = planner_wrapped
+
     original = getattr(chatbot_class, "_apply_semantic_plan", None)
     if not callable(original):
         return
@@ -384,7 +405,15 @@ def install_semantic_plan_bridge(chatbot_module: Any) -> None:
     def wrapped(plan, frame, semantic, *, min_confidence=0.82):
         diagnostics = None
         if isinstance(semantic, dict):
-            diagnostics = _prepare_comparison_semantic(plan, semantic)
+            existing = semantic.get("comparison_projection_diagnostics")
+            if isinstance(existing, dict) and str(semantic.get("operation") or "") == "compare":
+                diagnostics = existing
+                if diagnostics.get("raw_model_comparison_entity_count") is None:
+                    diagnostics["raw_model_comparison_entity_count"] = (
+                        _raw_model_comparison_count(semantic)
+                    )
+            else:
+                diagnostics = _prepare_comparison_semantic(plan, semantic)
             if diagnostics is not None:
                 diagnostics["plan_claim_count_before"] = len(
                     getattr(plan, "claims", None) or []
