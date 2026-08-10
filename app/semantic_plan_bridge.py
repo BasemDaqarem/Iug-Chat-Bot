@@ -1,18 +1,12 @@
-"""Bridge validated semantic subjects into the live deterministic QueryPlan.
+"""Bridge validated semantic comparison state into the live QueryPlan.
 
-``semantic_contract`` validates/canonicalizes the language model's subject.
-The legacy ``_apply_semantic_plan`` still re-grounds model entities against the
-literal current query and therefore can discard a valid canonical alias or keep
-a stale deterministic subject. This bridge runs around that legacy merge and
-projects only contract-validated identity.
+The semantic model owns comparison meaning and sides. Deterministic contracts
+may validate/canonicalize that reading, but a later singular slot projection
+must never collapse a valid multi-entity comparison. This bridge is therefore
+installed after slot reconciliation and is the final structural owner of the
+field × comparison-entity matrix before QueryPlan execution.
 
-For comparisons the bridge does not implement a second QueryPlan builder. It
-only restores corpus-backed current-turn sides that went missing from the
-semantic structure and completes the semantic field × entity matrix. That
-structural completion now happens immediately after the semantic contract, so
-later semantic-closure code sees the same complete comparison that the live
-QueryPlan will execute. The existing ``_apply_semantic_plan`` remains the sole
-QueryPlan builder. No LLM call or answer text is added here.
+It adds no LLM call and does not generate answer text.
 """
 
 from __future__ import annotations
@@ -79,7 +73,6 @@ def _entity_kind(value: Any) -> str | None:
 
 
 def _explicit_comparison_entities(question: str) -> list[str]:
-    """Compatibility view over the single corpus-identity resolver."""
     return [
         str(item["value"])
         for item in explicit_corpus_entities(question, limit=6)
@@ -90,12 +83,6 @@ def _recovery_candidates(
     question: str,
     existing_entities: list[str],
 ) -> tuple[list[str], int]:
-    """Exactly two compatible identities safe enough to fill a compare pair.
-
-    More than two same-kind names can represent a genuine three-way comparison
-    or merely contextual entities. Selecting their discourse roles would be
-    language interpretation, so deterministic recovery deliberately abstains.
-    """
     mentions = explicit_corpus_entities(question, limit=6)
     if not mentions:
         return [], 0
@@ -118,25 +105,27 @@ def _recovery_candidates(
         if len(mention_kinds) == 1 and len(mentions) == 2:
             return [str(item["value"]) for item in mentions], len(mentions)
 
-    # Mixed-kind comparison roles are language meaning. Do not guess them.
     return [], len(mentions)
 
 
 def _comparison_fields(semantic: dict[str, Any]) -> list[str]:
-    fields = [
+    requested = [
         str(value).strip()
         for value in (semantic.get("requested_fields") or [])
-        if str(value).strip() and str(value).strip() != "general"
+        if str(value).strip()
     ]
-    if not fields:
-        fields = [
-            str(item.get("canonical_field") or "").strip()
-            for item in (semantic.get("claims") or [])
-            if isinstance(item, dict)
-            and str(item.get("canonical_field") or "").strip()
-            and str(item.get("canonical_field") or "").strip() != "general"
-        ]
-    return list(dict.fromkeys(fields))
+    claim_fields = [
+        str(item.get("canonical_field") or "").strip()
+        for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+        and str(item.get("canonical_field") or "").strip()
+    ]
+    fields = list(dict.fromkeys(requested or claim_fields))
+    specific = [field for field in fields if field != "general"]
+    # `general` is a real comparison dimension when it is the only requested
+    # field (e.g. "فرق عام/نبذة/هدف كل تخصص"). It must become one claim per
+    # side instead of being discarded as if it were merely metadata noise.
+    return specific or (["general"] if "general" in fields else [])
 
 
 def _matrix_complete(
@@ -220,7 +209,6 @@ def _raw_model_comparison_count(semantic: dict[str, Any]) -> int | None:
 
 
 def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[str, Any] | None:
-    """Repair only the structure of a semantic comparison before closure/use."""
     if str(semantic.get("operation") or "") != "compare":
         return None
     if semantic.get("needs_clarification") or str(semantic.get("decision") or "") == "clarify":
@@ -249,9 +237,15 @@ def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[st
             question=question,
         )
 
-    diagnostics = {
+    previous = semantic.get("comparison_projection_diagnostics")
+    diagnostics = dict(previous) if isinstance(previous, dict) else {}
+    diagnostics.update({
         "operation": "compare",
-        "raw_model_comparison_entity_count": _raw_model_comparison_count(semantic),
+        "raw_model_comparison_entity_count": (
+            diagnostics.get("raw_model_comparison_entity_count")
+            if diagnostics.get("raw_model_comparison_entity_count") is not None
+            else _raw_model_comparison_count(semantic)
+        ),
         "semantic_entity_count_before_projection": before_count,
         "explicit_corpus_entity_count": explicit_count,
         "compatible_recovery_entity_count": len(candidates),
@@ -259,19 +253,18 @@ def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[st
         "requested_comparison_field_count": len(_comparison_fields(semantic)),
         "semantic_claim_count_before": semantic_claim_count_before,
         "semantic_claim_count_after": len(semantic.get("claims") or []),
-        "recovery_applied": recovered,
+        "recovery_applied": bool(diagnostics.get("recovery_applied") or recovered),
         "recovery_source": (
-            "current_explicit_corpus_validation" if recovered else "semantic"
+            "current_explicit_corpus_validation" if recovered
+            else diagnostics.get("recovery_source") or "semantic"
         ),
-        "prepared_before_semantic_closure": True,
-    }
+        "prepared_after_semantic_slot_contract": True,
+    })
     semantic["comparison_projection_diagnostics"] = diagnostics
     return diagnostics
 
 
 def _project_subject(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
-    # A compare decision owns multiple subjects; the singular bridge must never
-    # overwrite its field × entity claims with one academic subject.
     if str(semantic.get("operation") or "") == "compare":
         return
 
@@ -366,7 +359,6 @@ def _project_subject(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
 
 
 def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool:
-    """Testable compatibility entrypoint for comparison structural repair."""
     diagnostics = _prepare_comparison_semantic(plan, semantic)
     if diagnostics is None:
         return False
@@ -374,8 +366,36 @@ def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool
     return True
 
 
+def _attach_comparison_summary(summary: Any, semantic: Any) -> Any:
+    if not isinstance(summary, dict) or not isinstance(semantic, dict):
+        return summary
+    if str(semantic.get("operation") or "") != "compare":
+        summary.pop("comparison_entities", None)
+        summary.pop("comparison_state", None)
+        return summary
+    entities = [
+        str(value).strip()
+        for value in (semantic.get("comparison_entities") or [])[:6]
+        if str(value or "").strip()
+    ]
+    if len(entities) < 2:
+        return summary
+    summary["comparison_entities"] = entities
+    summary["comparison_state"] = {
+        "entities": entities,
+        "requested_fields": list(semantic.get("requested_fields") or []),
+        "source": "semantic_comparison",
+    }
+    candidates = list(summary.get("entity_candidates") or [])
+    for entity in entities:
+        if entity not in candidates:
+            candidates.append(entity)
+    summary["entity_candidates"] = candidates
+    return summary
+
+
 def install_semantic_plan_bridge(chatbot_module: Any) -> None:
-    """Install comparison preparation and the live QueryPlan projection once."""
+    """Install after semantic_slot_contract so comparison state wins last."""
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
     if chatbot_class is None:
         return
@@ -397,6 +417,13 @@ def install_semantic_plan_bridge(chatbot_module: Any) -> None:
             return semantic
         chatbot_module.run_semantic_planner = planner_wrapped
 
+    original_summary = getattr(chatbot_module, "semantic_planning_summary", None)
+    if callable(original_summary):
+        @wraps(original_summary)
+        def summary_wrapped(semantic):
+            return _attach_comparison_summary(original_summary(semantic), semantic)
+        chatbot_module.semantic_planning_summary = summary_wrapped
+
     original = getattr(chatbot_class, "_apply_semantic_plan", None)
     if not callable(original):
         return
@@ -405,15 +432,7 @@ def install_semantic_plan_bridge(chatbot_module: Any) -> None:
     def wrapped(plan, frame, semantic, *, min_confidence=0.82):
         diagnostics = None
         if isinstance(semantic, dict):
-            existing = semantic.get("comparison_projection_diagnostics")
-            if isinstance(existing, dict) and str(semantic.get("operation") or "") == "compare":
-                diagnostics = existing
-                if diagnostics.get("raw_model_comparison_entity_count") is None:
-                    diagnostics["raw_model_comparison_entity_count"] = (
-                        _raw_model_comparison_count(semantic)
-                    )
-            else:
-                diagnostics = _prepare_comparison_semantic(plan, semantic)
+            diagnostics = _prepare_comparison_semantic(plan, semantic)
             if diagnostics is not None:
                 diagnostics["plan_claim_count_before"] = len(
                     getattr(plan, "claims", None) or []
@@ -444,4 +463,5 @@ __all__ = [
     "_prepare_comparison_semantic",
     "_project_comparison",
     "_project_subject",
+    "_attach_comparison_summary",
 ]
