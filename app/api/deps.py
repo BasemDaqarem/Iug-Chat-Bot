@@ -22,6 +22,7 @@ from app.chatbot import IUGChatbot
 from app.clarification_continuity_contract import install_clarification_continuity_contract
 from app.conversation_history_contract import install_conversation_history_contract
 from app.ratelimit import RateLimiter
+from app.semantic_clarification_calibration import install_semantic_clarification_calibration
 from app.semantic_contract import install_semantic_contract
 from app.semantic_diagnostics import install_semantic_planner_diagnostics
 from app.semantic_plan_bridge import install_semantic_plan_bridge
@@ -43,10 +44,11 @@ from app.rbac import Principal, Role
 # after those semantic/runtime contracts: Semantic selects the conversation
 # operation, then stored conversation state is copied verbatim without a second
 # answer LLM. Stage-3 reliability enforces incomplete-set and degree/field
-# evidence invariants. Clarification continuity is installed last among the
-# behavioral contracts so a scalar answer resumes only the validated pending
-# request instead of re-deriving a wider request from dialogue history. None of
-# these contracts adds an LLM call. Diagnostics wrap the final effective result.
+# evidence invariants. Clarification continuity resumes validated pending scalar
+# requests. Semantic clarification calibration is installed after it and only
+# repairs validated references / broad registration scope; it never lowers the
+# global confidence threshold or changes result-set operations. None of these
+# contracts adds an LLM call. Diagnostics wrap the final effective result.
 install_semantic_contract(chatbot_mod)
 install_semantic_plan_bridge(chatbot_mod)
 install_semantic_set_contract(chatbot_mod)
@@ -55,6 +57,7 @@ install_semantic_runtime_contract(chatbot_mod)
 install_conversation_history_contract(chatbot_mod)
 install_stage3_reliability_contract(chatbot_mod)
 install_clarification_continuity_contract(chatbot_mod)
+install_semantic_clarification_calibration(chatbot_mod)
 install_semantic_planner_diagnostics(chatbot_mod)
 
 _chat_limiter = RateLimiter(config.RATE_LIMIT_CHAT_PER_MIN)
