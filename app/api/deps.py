@@ -19,6 +19,7 @@ from app.api.errors import (
     UnauthorizedError,
 )
 from app.chatbot import IUGChatbot
+from app.conversation_history_contract import install_conversation_history_contract
 from app.ratelimit import RateLimiter
 from app.semantic_contract import install_semantic_contract
 from app.semantic_diagnostics import install_semantic_planner_diagnostics
@@ -36,13 +37,16 @@ from app.rbac import Principal, Role
 # sets; the slot contract is the final language/state authority and preserves
 # only explicitly required history slots. The runtime contract then executes
 # set completeness, semantic ambiguity, advisory evidence metadata, and
-# outside-university routing invariants. The Answer LLM remains the sole final
-# formatter for RAG/clarification turns. Diagnostics wrap the effective result.
+# outside-university routing invariants. Exact transcript recall is installed
+# after those semantic/runtime contracts: Semantic selects the conversation
+# operation, then stored conversation state is copied verbatim without a second
+# answer LLM. Diagnostics wrap the final effective result.
 install_semantic_contract(chatbot_mod)
 install_semantic_plan_bridge(chatbot_mod)
 install_semantic_set_contract(chatbot_mod)
 install_semantic_slot_contract(chatbot_mod)
 install_semantic_runtime_contract(chatbot_mod)
+install_conversation_history_contract(chatbot_mod)
 install_semantic_planner_diagnostics(chatbot_mod)
 
 _chat_limiter = RateLimiter(config.RATE_LIMIT_CHAT_PER_MIN)
