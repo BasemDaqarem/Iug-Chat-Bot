@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from functools import wraps
 import hashlib
+import json
 import re
 import time
 from typing import Any
@@ -37,6 +38,8 @@ from app.text_norm import normalize_arabic, tokenize
 _FILTERED_HEADER = "[مجموعة أهلية مهيكلة|eligible_programs]"
 _LEGACY_FILTERED_HEADER = "[مجموعة قبول مهيكلة كاملة|eligible_programs]"
 _EXISTING_COMPLETE_HEADER = "[مجموعة مهيكلة كاملة|programs]"
+_STRUCTURED_RESULT_SET_OPERATIONS = {"count", "list", "exhaustiveness"}
+_STRUCTURED_ANSWER_MARKER = "[عقد جواب مهيكل سلطوي|result_set]"
 _FACT_SENSITIVE_FIELDS = {
     "admission_cutoff", "branch", "requirements", "documents", "fee",
     "procedures", "date", "link", "contact",
@@ -585,9 +588,61 @@ def _eligible_fact_rows(
     return rows
 
 
+def _plan_result_set_diagnostics(plan: Any) -> dict[str, Any]:
+    value = getattr(plan, "result_set_diagnostics", None)
+    if not isinstance(value, dict):
+        value = {}
+        if hasattr(plan, "result_set_diagnostics") or hasattr(plan, "__dict__"):
+            plan.result_set_diagnostics = value
+    return value
+
+
 def _set_plan_verified_result_set(plan: Any, state: dict[str, Any]) -> None:
     if hasattr(plan, "verified_result_set") or hasattr(plan, "__dict__"):
         plan.verified_result_set = dict(state)
+    referenced = getattr(plan, "referenced_result_set", None)
+    diagnostics = _plan_result_set_diagnostics(plan)
+    if not isinstance(referenced, dict) or not referenced:
+        return
+    operation = str(referenced.get("operation") or "")
+    reused = state.get("source") == "validated_active_reference"
+    recomputed = bool(
+        not reused
+        and (
+            referenced.get("requires_recompute")
+            or diagnostics.get("reference_binding_applied")
+        )
+    )
+    diagnostics.update({
+        "result_set_reused": reused,
+        "result_set_recomputed": recomputed,
+        "operation_on_result_set": (
+            operation if operation in _STRUCTURED_RESULT_SET_OPERATIONS else None
+        ),
+        "runtime_result_set_validated": True,
+        "runtime_result_set_source": state.get("source"),
+        "runtime_result_set_rejected_reason": None,
+    })
+
+
+def _result_set_member_value(
+    field: str, member: Any,
+) -> tuple[str, str | None]:
+    if isinstance(member, str):
+        return member.strip(), None
+    if not isinstance(member, dict):
+        return "", None
+    if field == "programs":
+        return (
+            str(member.get("program") or "").strip(),
+            str(member.get("faculty") or "").strip() or None,
+        )
+    if field == "faculties":
+        return str(member.get("faculty") or "").strip(), None
+    return (
+        str(member.get("name") or member.get("value") or "").strip(),
+        str(member.get("context") or "").strip() or None,
+    )
 
 
 def _render_eligibility_result_set(state: dict[str, Any]) -> str:
@@ -657,6 +712,31 @@ def _render_eligibility_result_set(state: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_validated_result_set(state: dict[str, Any]) -> str:
+    """Render any state that implements the validated-result-set protocol."""
+    if state.get("kind") == "eligible_programs":
+        return _render_eligibility_result_set(state)
+    field = str(state.get("field") or "items")
+    members = list(state.get("members") or [])
+    lines = [
+        f"[مجموعة نتائج مهيكلة موثقة|{state.get('kind') or 'result_set'}]",
+        f"الحقل: {field}",
+        f"عدد العناصر الفريدة: {len(members)}",
+        (
+            "اكتمال المجموعة: مكتملة ومتحقق منها."
+            if state.get("completeness_verified")
+            else "اكتمال المجموعة: غير مكتملة أو غير متحقق منها."
+        ),
+        "العناصر:",
+    ]
+    for member in members:
+        value, context = _result_set_member_value(field, member)
+        if not value:
+            continue
+        lines.append(f"- {value}" + (f" | {context}" if context else ""))
+    return "\n".join(lines)
+
+
 def _filtered_eligible_program_set(
     bot: Any, plan: Any, allowed_collections: set[str] | None
 ) -> str | None:
@@ -678,23 +758,52 @@ def _filtered_eligible_program_set(
     )
     if "programs" not in claim_fields and not cutoff_program_discovery:
         return None
-    reused = _verified_active_result_set_chunk(
-        bot, plan, allowed_collections
+    referenced = getattr(plan, "referenced_result_set", None)
+    if isinstance(referenced, dict) and referenced:
+        reused = _verified_active_result_set_chunk(
+            bot, plan, allowed_collections
+        )
+        if reused is not None:
+            return reused
+    diagnostics = _plan_result_set_diagnostics(plan)
+    if (
+        isinstance(referenced, dict) and referenced
+        and referenced.get("kind") != "eligible_programs"
+    ):
+        diagnostics["runtime_result_set_rejected_reason"] = (
+            "unsupported_bound_result_set_kind"
+        )
+        return None
+    invalidated = set(
+        diagnostics.get("result_set_invalidated_dimensions") or []
     )
-    if reused is not None:
-        return reused
+    if isinstance(referenced, dict) and "transfer_scope" in invalidated:
+        diagnostics["runtime_result_set_rejected_reason"] = (
+            "unsupported_transfer_scope_recompute"
+        )
+        return None
     rate = entities.get("rate")
     branch = entities.get("branch")
     degree = entities.get("degree_level") or "bachelor"
     if rate in (None, ""):
+        if isinstance(referenced, dict) and referenced:
+            diagnostics["runtime_result_set_rejected_reason"] = (
+                "missing_rate_for_eligibility_recompute"
+            )
         return None
     try:
         rate_value = float(rate)
     except (TypeError, ValueError):
+        diagnostics["runtime_result_set_rejected_reason"] = (
+            "invalid_rate_for_eligibility_recompute"
+        )
         return None
 
     store = getattr(bot, "_uploaded", None)
     if store is None:
+        diagnostics["runtime_result_set_rejected_reason"] = (
+            "structured_eligibility_store_unavailable"
+        )
         return None
     evaluator = getattr(store, "evaluate_admission_discovery", None)
     if callable(evaluator):
@@ -718,15 +827,22 @@ def _filtered_eligible_program_set(
         )
     if not isinstance(result, EligibilityResultSet):
         # An unavailable or unauthorized catalogue is not an empty result.
+        diagnostics["runtime_result_set_rejected_reason"] = (
+            "structured_eligibility_evaluator_unavailable"
+        )
         return None
     state = result.as_state()
+    state["index_version"] = str(getattr(bot, "index_version", "") or "")
+    state["access_scope_hash"] = _access_scope_fingerprint(
+        allowed_collections
+    )
     _set_plan_verified_result_set(plan, state)
 
     retrieval.record_trace({
         "scope": "complete_set_retrieval",
         "strategy": state["strategy"],
         "source": state["source"],
-        "evaluator_version": state["evaluator_version"],
+        "evaluator_version": state.get("evaluator_version"),
         "field": "programs",
         "rate": rate_value,
         "branch": branch,
@@ -738,6 +854,88 @@ def _filtered_eligible_program_set(
         "set_completeness_verified": state["completeness_verified"],
     })
     return _render_eligibility_result_set(state)
+
+
+def _execute_bound_result_set_operation(
+    bot: Any, plan: Any, allowed_collections: set[str] | None,
+) -> dict[str, Any] | None:
+    """Execute a bound collection operation without ordinary retrieval.
+
+    Binding is language-independent at this point: Semantic already selected
+    the operation and the slot contract supplied the candidate state.  This
+    dispatcher validates/reuses or recomputes that state.  An unavailable
+    structured executor produces a safe clarification envelope; Top-K is never
+    allowed to impersonate the missing collection.
+    """
+    referenced = getattr(plan, "referenced_result_set", None)
+    if not isinstance(referenced, dict) or not referenced:
+        return None
+    operation = str(referenced.get("operation") or "")
+    if operation not in _STRUCTURED_RESULT_SET_OPERATIONS:
+        return None
+    diagnostics = _plan_result_set_diagnostics(plan)
+    diagnostics["operation_on_result_set"] = operation
+    evidence = _verified_active_result_set_chunk(
+        bot, plan, allowed_collections
+    )
+    kind = str(referenced.get("kind") or "")
+    if evidence is None and kind == "eligible_programs":
+        evidence = _filtered_eligible_program_set(
+            bot, plan, allowed_collections
+        )
+    elif evidence is None and kind == "program_catalog":
+        # The catalog enumerator is another implementation of the same state
+        # protocol. Keeping recomputation behind a kind dispatcher makes set
+        # operations reusable without duplicating membership algorithms here.
+        from app.semantic_set_contract import _complete_program_set
+        evidence = _complete_program_set(bot, plan, allowed_collections)
+        recomputed = getattr(plan, "verified_result_set", None)
+        if evidence is not None and isinstance(recomputed, dict):
+            recomputed = dict(recomputed)
+            recomputed["index_version"] = str(
+                getattr(bot, "index_version", "") or ""
+            )
+            recomputed["access_scope_hash"] = _access_scope_fingerprint(
+                allowed_collections
+            )
+            _set_plan_verified_result_set(plan, recomputed)
+    if evidence is not None:
+        return {
+            "satisfied": True,
+            "evidence": evidence,
+            "source": "structured_result_set_llm",
+            "operation": operation,
+            "clarification_required": False,
+        }
+
+    reason = str(
+        diagnostics.get("runtime_result_set_rejected_reason")
+        or "structured_result_set_unavailable"
+    )
+    diagnostics.update({
+        "runtime_result_set_validated": False,
+        "runtime_result_set_rejected_reason": reason,
+        "result_set_reused": False,
+        "result_set_recomputed": False,
+    })
+    if hasattr(plan, "requires_clarification"):
+        plan.requires_clarification = True
+    if hasattr(plan, "is_ambiguous"):
+        plan.is_ambiguous = True
+    return {
+        "satisfied": True,
+        "evidence": (
+            "[حالة مجموعة مهيكلة غير متاحة|result_set]\n"
+            "تعذر التحقق من المجموعة المهيكلة المشار إليها في هذا الدور. "
+            "لا تستخدم نتائج Top-K أو المقاطع المسترجعة لتخمين عددها أو "
+            "أعضائها أو اكتمالها؛ اطلب من المستخدم إعادة إنشاء المجموعة "
+            "بقيوده الحالية."
+        ),
+        "source": "structured_result_set_clarification_llm",
+        "operation": operation,
+        "clarification_required": True,
+        "reason": reason,
+    }
 
 
 def _parse_filtered_set(chunks: Any) -> dict[str, Any] | None:
@@ -801,6 +999,7 @@ def _parse_filtered_set(chunks: Any) -> dict[str, Any] | None:
             })
         return {
             "kind": "eligible_programs",
+            "field": "programs",
             "rate": rate,
             "branch": "" if branch == "غير محدد" else branch,
             "degree": "" if degree == "غير محدد" else degree,
@@ -839,8 +1038,11 @@ def _parse_existing_complete_set(chunks: Any) -> dict[str, Any] | None:
         if declared is not None and declared == len(rows):
             return {
                 "kind": "programs",
+                "field": "programs",
                 "count": declared,
                 "rows": rows,
+                "members": [{"program": value} for value in rows],
+                "completeness_verified": True,
                 "strategy": "structured_metadata_enumeration",
             }
     return None
@@ -850,14 +1052,25 @@ def _structured_result_set(prepared: Any) -> dict[str, Any] | None:
     if not isinstance(prepared, dict):
         return None
     value = prepared.get("verified_result_set")
-    if not isinstance(value, dict) or value.get("kind") != "eligible_programs":
+    if not isinstance(value, dict):
+        return None
+    kind = str(value.get("kind") or "")
+    field = str(value.get("field") or "")
+    if not kind or not field:
+        return None
+    if kind == "eligible_programs":
+        if value.get("evaluator_version") != ELIGIBILITY_EVALUATOR_VERSION:
+            return None
+        if value.get("state_authority") != "canonical_structured_evaluator":
+            return None
+    elif value.get("state_authority") != "validated_structured_result_set":
         return None
     members = value.get("members")
     count = value.get("unique_count", value.get("count"))
     if not isinstance(members, list) or not isinstance(count, int):
         return None
     if count != len(members) or any(
-        not isinstance(member, dict) or not str(member.get("program") or "").strip()
+        not _result_set_member_value(field, member)[0]
         for member in members
     ):
         return None
@@ -866,15 +1079,16 @@ def _structured_result_set(prepared: Any) -> dict[str, Any] | None:
         **value,
         "count": count,
         "unique_count": count,
-        "members": [dict(member) for member in members],
+        "members": [
+            dict(member) if isinstance(member, dict) else str(member)
+            for member in members
+        ],
         "rate": filters.get("rate"),
         "branch": filters.get("branch") or "",
         "degree": filters.get("degree_level") or "",
         "completeness_verified": bool(value.get("completeness_verified")),
-        "source": value.get("source") or "shared_eligibility_evaluator",
-        "evaluator_version": (
-            value.get("evaluator_version") or ELIGIBILITY_EVALUATOR_VERSION
-        ),
+        "source": value.get("source") or "validated_structured_result_set",
+        "evaluator_version": value.get("evaluator_version"),
     }
 
 
@@ -899,6 +1113,310 @@ def _verified_set(prepared: Any) -> dict[str, Any] | None:
             exact.setdefault("source", "legacy_rendered_state_fallback")
             return exact
     return None
+
+
+def _structured_answer_contract(prepared: Any) -> dict[str, Any] | None:
+    """Build an authoritative mechanical answer over structured state only."""
+    if not isinstance(prepared, dict):
+        return None
+    existing = prepared.get("structured_answer")
+    if isinstance(existing, dict) and existing.get("authoritative") is True:
+        return existing
+    exact = _structured_result_set(prepared)
+    if not exact:
+        return None
+    plan = _query_plan(prepared)
+    referenced = plan.get("referenced_result_set")
+    if not isinstance(referenced, dict) or not referenced:
+        return None
+    operation = str(referenced.get("operation") or "")
+    if operation not in _STRUCTURED_RESULT_SET_OPERATIONS:
+        return None
+    members = [
+        dict(member) if isinstance(member, dict) else str(member)
+        for member in exact.get("members") or []
+    ]
+    field = str(exact.get("field") or "programs")
+    values = []
+    member_records = []
+    for member in members:
+        value, context = _result_set_member_value(field, member)
+        if not value:
+            return None
+        values.append(value)
+        member_records.append({"value": value, "context": context})
+    if len(values) != exact.get("count"):
+        return None
+    diagnostics = plan.get("result_set_diagnostics")
+    diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
+    fingerprint_payload = {
+        "kind": exact.get("kind"),
+        "field": field,
+        "filters": dict(exact.get("filters") or {}),
+        "members": member_records,
+        "index_version": exact.get("index_version"),
+        "access_scope_hash": exact.get("access_scope_hash"),
+    }
+    contract = {
+        "version": "structured-result-answer-v1",
+        "source": (
+            "recomputed_result_set"
+            if diagnostics.get("result_set_recomputed")
+            else "active_result_set"
+        ),
+        "operation": operation,
+        "expected_answer_type": (
+            "number" if operation == "count"
+            else "list" if operation == "list" else "boolean"
+        ),
+        "authoritative": True,
+        "result_set_kind": exact.get("kind"),
+        "field": field,
+        "unique_count": int(exact["count"]),
+        "completeness_verified": bool(exact.get("completeness_verified")),
+        "collection_semantics": referenced.get("collection_semantics"),
+        "source_turn": referenced.get("source_turn"),
+        "filters": dict(exact.get("filters") or {}),
+        "values": values,
+        "member_records": member_records,
+        "indeterminate_count": int(
+            exact.get("indeterminate_program_count") or 0
+        ),
+        "unevaluated_count": int(
+            exact.get("unevaluated_program_count") or 0
+        ),
+        "result_set_sha256": hashlib.sha256(
+            json.dumps(
+                fingerprint_payload, ensure_ascii=False, sort_keys=True
+            ).encode("utf-8")
+        ).hexdigest(),
+    }
+    if operation == "count":
+        contract["value"] = int(exact["count"])
+    prepared["structured_answer"] = contract
+    return contract
+
+
+def _structured_answer_trace(
+    contract: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(contract, dict):
+        return None
+    operation = str(contract.get("operation") or "")
+    result = {
+        "version": contract.get("version"),
+        "source": contract.get("source"),
+        "operation": operation,
+        "expected_answer_type": contract.get("expected_answer_type"),
+        "authoritative": bool(contract.get("authoritative")),
+        "result_set_kind": contract.get("result_set_kind"),
+        "field": contract.get("field"),
+        "unique_count": contract.get("unique_count"),
+        "completeness_verified": bool(
+            contract.get("completeness_verified")
+        ),
+        "collection_semantics": contract.get("collection_semantics"),
+        "result_set_source_turn": contract.get("source_turn"),
+        "result_set_sha256": contract.get("result_set_sha256"),
+        "values_count": len(contract.get("values") or []),
+    }
+    if operation == "count":
+        result["value"] = contract.get("value")
+    return result
+
+
+def _structured_answer_instruction(contract: dict[str, Any]) -> str:
+    operation = str(contract.get("operation") or "")
+    payload = {
+        "operation": operation,
+        "expected_answer_type": contract.get("expected_answer_type"),
+        "authoritative": True,
+        "unique_count": contract.get("unique_count"),
+        "completeness_verified": contract.get("completeness_verified"),
+        "collection_semantics": contract.get("collection_semantics"),
+    }
+    if operation == "count":
+        payload["value"] = contract.get("value")
+    elif operation == "list":
+        payload["values"] = list(contract.get("member_records") or [])
+    else:
+        payload["indeterminate_count"] = contract.get("indeterminate_count", 0)
+        payload["unevaluated_count"] = contract.get("unevaluated_count", 0)
+    return (
+        f"{_STRUCTURED_ANSWER_MARKER}\n"
+        + json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        + "\nهذا العقد ناتج من حالة مجموعة مهيكلة متحققة، وهو السلطة الوحيدة "
+        "على جواب العملية الحالية. صغ قيمه بالعربية مباشرة، ولا تعِد اكتشاف "
+        "المجموعة من المقاطع أو من نص إجابة سابقة، ولا تغيّر العدد أو الأعضاء "
+        "أو حالة الاكتمال."
+    )
+
+
+def _attach_structured_answer_contract(
+    prepared: Any,
+) -> dict[str, Any] | None:
+    contract = _structured_answer_contract(prepared)
+    if not contract or not isinstance(prepared, dict):
+        return None
+    instruction = _structured_answer_instruction(contract)
+    system = str(prepared.get("system") or "")
+    if _STRUCTURED_ANSWER_MARKER not in system:
+        prepared["system"] = system + "\n\n" + instruction
+    metadata = prepared.get("retrieval_metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+        prepared["retrieval_metadata"] = metadata
+    metadata["structured_answer"] = _structured_answer_trace(contract)
+    return contract
+
+
+_STRUCTURED_UNKNOWN_MARKERS = tuple(
+    _norm(value) for value in (
+        "غير محدد", "غير مذكور", "غير معروف", "لا أعرف",
+        "لا يمكن تحديد العدد", "لا تتوفر معلومات عن العدد",
+    )
+)
+_STRUCTURED_COMPLETE_MARKERS = tuple(
+    _norm(value) for value in (
+        "لا توجد", "لا يوجد", "ما في", "المجموعة مكتملة",
+        "هذه كل", "هؤلاء كل", "جميع البرامج", "فقط هذه",
+    )
+)
+_STRUCTURED_INCOMPLETE_MARKERS = tuple(
+    _norm(value) for value in (
+        "لا يمكن التحقق", "غير مكتملة", "غير مكتمل",
+        "غير متحقق", "غير محسوم", "لا يمكن نفي",
+    )
+)
+
+
+def _structured_answer_mismatches(
+    answer: str, contract: dict[str, Any],
+) -> list[str]:
+    operation = str(contract.get("operation") or "")
+    normalized = _norm(answer).casefold()
+    reasons = []
+    if operation == "count":
+        value = int(contract.get("value") or 0)
+        numbers = {
+            int(item) for item in re.findall(
+                r"(?<!\d)\d+(?!\d)", str(answer).translate(_DIGIT_TRANS)
+            )
+        }
+        # Be contradiction-based when the model verbalizes a number in words:
+        # an absent digit is not itself proof of a bad answer.  Any explicit
+        # numeric claim must still equal the authoritative value, and the
+        # unknown markers below remain a deterministic mismatch.
+        if numbers and value not in numbers:
+            reasons.append("authoritative_count_changed")
+        if any(marker in normalized for marker in _STRUCTURED_UNKNOWN_MARKERS):
+            reasons.append("authoritative_count_reported_unknown")
+    elif operation == "list":
+        normalized_values = [
+            _norm(value).casefold()
+            for value in (contract.get("values") or [])
+        ]
+        missing = [
+            value for value, normalized_value in zip(
+                contract.get("values") or [], normalized_values
+            )
+            if normalized_value not in normalized
+        ]
+        if missing:
+            reasons.append("authoritative_members_missing_or_replaced")
+        bullet_items = [
+            _norm(line.lstrip()[2:]).casefold()
+            for line in str(answer).splitlines()
+            if line.lstrip().startswith(("- ", "• "))
+        ]
+        if any(
+            item and not any(value in item for value in normalized_values)
+            for item in bullet_items
+        ):
+            reasons.append("non_authoritative_list_members_added")
+        if any(marker in normalized for marker in _STRUCTURED_UNKNOWN_MARKERS):
+            reasons.append("authoritative_members_reported_unknown")
+    elif operation == "exhaustiveness":
+        complete = bool(contract.get("completeness_verified"))
+        if complete:
+            if any(
+                marker in normalized for marker in _STRUCTURED_UNKNOWN_MARKERS
+            ):
+                reasons.append("verified_completeness_reported_unknown")
+            if any(
+                marker in normalized
+                for marker in _STRUCTURED_INCOMPLETE_MARKERS
+            ):
+                reasons.append("verified_completeness_contradicted")
+        elif any(
+            marker in normalized for marker in _STRUCTURED_COMPLETE_MARKERS
+        ):
+            reasons.append("unverified_completeness_overstated")
+    return list(dict.fromkeys(reasons))
+
+
+def _deterministic_structured_answer(contract: dict[str, Any]) -> str:
+    operation = str(contract.get("operation") or "")
+    count = int(contract.get("unique_count") or 0)
+    field = str(contract.get("field") or "")
+    label = "البرامج" if field == "programs" else "العناصر"
+    if operation == "count":
+        qualifier = (
+            "" if contract.get("completeness_verified") else " المؤكدة"
+        )
+        return f"عدد {label}{qualifier} في المجموعة الموثقة هو {count}."
+    if operation == "list":
+        records = list(contract.get("member_records") or [])
+        if not records:
+            return f"لا توجد {label} في المجموعة الموثقة."
+        lines = [f"{label} في المجموعة الموثقة ({count}):"]
+        for record in records:
+            value = str(record.get("value") or "").strip()
+            context = str(record.get("context") or "").strip()
+            lines.append(
+                f"- {value}" + (f" — {context}" if context else "")
+            )
+        return "\n".join(lines)
+    if contract.get("completeness_verified"):
+        return (
+            f"لا توجد {label} مطابقة إضافية خارج المجموعة الموثقة؛ "
+            f"المجموعة مكتملة وتضم {count}."
+        )
+    return (
+        f"لا يمكن التحقق من وجود {label} مطابقة أخرى أو نفيها لأن "
+        "اكتمال المجموعة غير متحقق. تحتوي الحالة على "
+        f"{count} مؤكدة، و{int(contract.get('indeterminate_count') or 0)} "
+        "غير محسومة، و"
+        f"{int(contract.get('unevaluated_count') or 0)} بلا قاعدة كافية."
+    )
+
+
+def _enforce_structured_answer_integrity(
+    answer: str, contract: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any]]:
+    if not isinstance(contract, dict) or not contract.get("authoritative"):
+        return answer, {
+            "checked": False,
+            "matched": None,
+            "mismatch_reasons": [],
+            "handling": "not_applicable",
+        }
+    mismatches = _structured_answer_mismatches(answer, contract)
+    if not mismatches:
+        return answer, {
+            "checked": True,
+            "matched": True,
+            "operation": contract.get("operation"),
+            "mismatch_reasons": [],
+            "handling": "accepted_llm_verbalization",
+        }
+    return _deterministic_structured_answer(contract), {
+        "checked": True,
+        "matched": False,
+        "operation": contract.get("operation"),
+        "mismatch_reasons": mismatches,
+        "handling": "deterministic_structured_answer_fallback",
+    }
 
 
 def _access_scope_value(
@@ -931,9 +1449,11 @@ def _enrich_prepared_active_result_set(
     index_version: str,
     allowed_collections: set[str] | None,
 ) -> dict[str, Any] | None:
-    """Persist structured eligibility state without parsing rendered Arabic."""
-    exact = _verified_set(prepared)
-    if not isinstance(exact, dict) or exact.get("kind") != "eligible_programs":
+    """Persist validated structured state without parsing rendered Arabic."""
+    # Only a protocol-valid structured transport may become discourse state.
+    # Rendered prompt text remains a diagnostics-only legacy fallback.
+    exact = _structured_result_set(prepared)
+    if not isinstance(exact, dict):
         return None
     members = exact.get("members")
     if not isinstance(members, list) or len(members) != exact.get("count"):
@@ -942,50 +1462,41 @@ def _enrich_prepared_active_result_set(
     if not isinstance(summary, dict):
         summary = {}
     active = summary.get("active_result_set")
-    active = dict(active) if isinstance(active, dict) else {}
-    filters = dict(active.get("filters") or {})
-    for key, value in {
-        "rate": exact.get("rate"),
-        "branch": exact.get("branch"),
-        "degree_level": exact.get("degree"),
-    }.items():
-        if value not in (None, ""):
-            filters[key] = value
-        else:
-            filters.pop(key, None)
+    existing = dict(active) if isinstance(active, dict) else {}
+    filters = dict(exact.get("filters") or {})
     completeness_verified = bool(exact.get("completeness_verified"))
-    active.update({
-        "field": "programs",
-        "kind": "eligible_programs",
+    plan_metadata = _query_plan(prepared)
+    referenced = plan_metadata.get("referenced_result_set")
+    source_turn = (
+        referenced.get("source_turn")
+        if isinstance(referenced, dict) else None
+    )
+    active = {
+        **existing,
+        **exact,
         "filters": filters,
-        "members": [dict(member) for member in members],
+        "members": [
+            dict(member) if isinstance(member, dict) else str(member)
+            for member in members
+        ],
         "unique_count": int(exact["count"]),
         "completeness_verified": completeness_verified,
         "strategy": exact.get("strategy"),
-        "collection_semantics": (
-            "filtered_complete_set"
-            if completeness_verified else "filtered_partial_set"
+        "collection_semantics": exact.get("collection_semantics") or (
+            (
+                "filtered_complete_set"
+                if completeness_verified else "filtered_partial_set"
+            )
+            if exact.get("kind") == "eligible_programs"
+            else "complete_set" if completeness_verified else "partial_set"
         ),
-        "source": exact.get("source") or "shared_eligibility_evaluator",
-        "evaluator_version": exact.get("evaluator_version"),
-        "authorized_program_count": exact.get("authorized_program_count"),
-        "evaluated_program_count": exact.get("evaluated_program_count"),
-        "conclusive_program_count": exact.get("conclusive_program_count"),
-        "unevaluated_program_count": exact.get(
-            "unevaluated_program_count", 0
-        ),
-        "unevaluated_programs": list(
-            exact.get("unevaluated_programs") or []
-        ),
-        "indeterminate_program_count": exact.get(
-            "indeterminate_program_count", 0
-        ),
-        "indeterminate_programs": list(
-            exact.get("indeterminate_programs") or []
-        ),
+        "source": exact.get("source") or "validated_structured_result_set",
         "index_version": str(index_version or ""),
         "access_scope_hash": _access_scope_fingerprint(allowed_collections),
-    })
+    }
+    active.pop("count", None)
+    if source_turn:
+        active["source_turn"] = source_turn
     for key in ("invalidated_by_current_constraints", "requires_recompute"):
         active.pop(key, None)
     summary["active_result_set"] = active
@@ -996,24 +1507,24 @@ def _enrich_prepared_active_result_set(
 def _same_result_set_filters(
     stored: dict[str, Any], current: dict[str, Any]
 ) -> bool:
-    stored_rate = stored.get("rate")
-    current_rate = current.get("rate")
-    if stored_rate not in (None, "") or current_rate not in (None, ""):
-        try:
-            if float(stored_rate) != float(current_rate):
+    for key, stored_value in stored.items():
+        if stored_value in (None, ""):
+            continue
+        current_value = current.get(key)
+        if current_value in (None, ""):
+            return False
+        if key == "rate":
+            try:
+                if float(stored_value) != float(current_value):
+                    return False
+            except (TypeError, ValueError):
                 return False
-        except (TypeError, ValueError):
-            return False
-    stored_branch = str(stored.get("branch") or "")
-    current_branch = str(current.get("branch") or "")
-    if normalize_arabic(stored_branch) != normalize_arabic(current_branch):
-        return False
-    stored_degree = str(stored.get("degree_level") or "")
-    current_degree = str(current.get("degree_level") or "")
-    if stored_degree or current_degree:
-        if not stored_degree or not current_degree:
-            return False
-        if not _degree_matches(stored_degree, current_degree):
+        elif key == "degree_level":
+            if not _degree_matches(str(stored_value), str(current_value)):
+                return False
+        elif normalize_arabic(str(stored_value)) != normalize_arabic(
+            str(current_value)
+        ):
             return False
     return True
 
@@ -1024,36 +1535,72 @@ def _verified_active_result_set_chunk(
     allowed_collections: set[str] | None,
 ) -> str | None:
     active = getattr(plan, "referenced_result_set", None)
+    diagnostics = _plan_result_set_diagnostics(plan)
+
+    def reject(reason: str, *dimensions: str) -> None:
+        diagnostics.update({
+            "runtime_result_set_validated": False,
+            "runtime_result_set_rejected_reason": reason,
+            "result_set_reused": False,
+        })
+        if dimensions:
+            existing = list(
+                diagnostics.get("result_set_invalidated_dimensions") or []
+            )
+            diagnostics["result_set_invalidated_dimensions"] = list(
+                dict.fromkeys([*existing, *dimensions])
+            )
+
     if not isinstance(active, dict):
+        reject("missing_bound_result_set")
         return None
-    if (
-        active.get("kind") != "eligible_programs"
-        or active.get("requires_recompute")
-    ):
+    if active.get("requires_recompute"):
+        reject("constraint_recompute_required")
+        return None
+    kind = str(active.get("kind") or "")
+    field = str(active.get("field") or "")
+    if not kind or not field:
+        reject("missing_result_set_identity")
+        return None
+    if kind == "eligible_programs":
+        if active.get("evaluator_version") != ELIGIBILITY_EVALUATOR_VERSION:
+            reject("noncanonical_eligibility_evaluator")
+            return None
+        expected_authority = "canonical_structured_evaluator"
+    else:
+        expected_authority = "validated_structured_result_set"
+    if active.get("state_authority") != expected_authority:
+        reject("noncanonical_result_set_authority")
         return None
     current_version = str(getattr(bot, "index_version", "") or "")
     if not current_version or active.get("index_version") != current_version:
+        reject("index_version_changed", "index_version")
         return None
     if active.get("access_scope_hash") != _access_scope_fingerprint(
         allowed_collections
     ):
+        reject("access_scope_changed", "access_scope")
         return None
     entities = getattr(plan, "entities", {}) or {}
     if not isinstance(entities, dict) or not _same_result_set_filters(
         dict(active.get("filters") or {}), entities
     ):
+        reject("result_set_filter_mismatch", "filters")
         return None
     members = active.get("members")
     count = active.get("unique_count")
     if not isinstance(members, list) or not isinstance(count, int):
+        reject("missing_result_set_members_or_count")
         return None
     if count != len(members):
+        reject("result_set_count_member_mismatch")
+        return None
+    if not isinstance(active.get("completeness_verified"), bool):
+        reject("missing_result_set_completeness")
         return None
     for member in members:
-        if not isinstance(member, dict):
-            return None
-        program = str(member.get("program") or "").strip()
-        if not program:
+        if not _result_set_member_value(field, member)[0]:
+            reject("invalid_result_set_member")
             return None
     filters = dict(active.get("filters") or {})
     rate = filters.get("rate")
@@ -1062,26 +1609,29 @@ def _verified_active_result_set_chunk(
     completeness_verified = bool(active.get("completeness_verified"))
     state = {
         **active,
-        "field": "programs",
-        "kind": "eligible_programs",
         "filters": filters,
-        "members": [dict(member) for member in members],
+        "members": [
+            dict(member) if isinstance(member, dict) else str(member)
+            for member in members
+        ],
         "unique_count": count,
         "count": count,
         "completeness_verified": completeness_verified,
-        "strategy": "shared_eligibility_evaluator_active_set_reuse",
-        "source": "validated_active_reference",
-        "evaluator_version": (
-            active.get("evaluator_version") or ELIGIBILITY_EVALUATOR_VERSION
+        "strategy": (
+            "shared_eligibility_evaluator_active_set_reuse"
+            if kind == "eligible_programs"
+            else f"{active.get('strategy') or kind}_active_set_reuse"
         ),
+        "source": "validated_active_reference",
     }
     _set_plan_verified_result_set(plan, state)
     retrieval.record_trace({
         "scope": "complete_set_retrieval",
         "strategy": state["strategy"],
         "source": state["source"],
-        "evaluator_version": state["evaluator_version"],
-        "field": "programs",
+        "evaluator_version": state.get("evaluator_version"),
+        "kind": kind,
+        "field": field,
         "rate": rate,
         "branch": branch,
         "degree_level": degree,
@@ -1089,7 +1639,7 @@ def _verified_active_result_set_chunk(
         "set_completeness_verified": completeness_verified,
         "reused_verified_set": True,
     })
-    return _render_eligibility_result_set(state)
+    return _render_validated_result_set(state)
 
 
 def _object_claim_fields(plan: Any) -> set[str]:
@@ -1156,10 +1706,12 @@ def _evidence_advisory(prepared: Any) -> dict[str, Any]:
     exact = _verified_set(prepared)
     set_verified = bool(
         exact
-        and exact.get("kind") in {"programs", "eligible_programs"}
+        and exact.get("field") in {"programs", "faculties"}
         and exact.get("completeness_verified", True)
     )
-    covered_by_set = {"programs"} if set_verified else set()
+    covered_by_set = (
+        {str(exact.get("field"))} if set_verified else set()
+    )
     resolved = _resolved_fact_fields(contract, requested) | (
         requested & covered_by_set
     )
@@ -1356,6 +1908,17 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
 
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
     if chatbot_class is not None:
+        if not hasattr(chatbot_class, "_resolve_bound_result_set_operation"):
+            def resolve_bound_result_set_operation(
+                self, plan, allowed_collections=None,
+            ):
+                return _execute_bound_result_set_operation(
+                    self, plan, allowed_collections
+                )
+            chatbot_class._resolve_bound_result_set_operation = (
+                resolve_bound_result_set_operation
+            )
+
         original_apply = getattr(chatbot_class, "_apply_semantic_plan", None)
         if callable(original_apply):
             @wraps(original_apply)
@@ -1370,10 +1933,19 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                         slot_contract.get("referenced_result_set")
                         if isinstance(slot_contract, dict) else None
                     )
+                    diagnostics = (
+                        slot_contract.get("result_set_binding")
+                        if isinstance(slot_contract, dict) else None
+                    )
                     if hasattr(plan, "referenced_result_set"):
                         plan.referenced_result_set = (
                             dict(referenced)
                             if isinstance(referenced, dict) else {}
+                        )
+                    if hasattr(plan, "result_set_diagnostics"):
+                        plan.result_set_diagnostics = (
+                            dict(diagnostics)
+                            if isinstance(diagnostics, dict) else {}
                         )
                 return applied
             chatbot_class._apply_semantic_plan = staticmethod(apply_wrapped)
@@ -1395,6 +1967,7 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                     index_version=str(getattr(self, "index_version", "")),
                     allowed_collections=allowed_collections,
                 )
+                _attach_structured_answer_contract(prepared)
                 if not active:
                     return prepared
                 history = kwargs.get("client_history")
@@ -1460,9 +2033,42 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                 self, prepared, question, session_id, *args, **kwargs
             ):
                 _attach_evidence_advisory(prepared)
-                return original_generate(
+                contract = _attach_structured_answer_contract(prepared)
+                answer, q_vec, metadata = original_generate(
                     self, prepared, question, session_id, *args, **kwargs
                 )
+                final_answer, integrity = _enforce_structured_answer_integrity(
+                    answer, contract
+                )
+                if not isinstance(metadata, dict):
+                    metadata = {}
+                metadata["structured_answer_integrity"] = dict(integrity)
+                if integrity.get("checked"):
+                    metadata["answer_integrity_advisory_only"] = False
+                    if not integrity.get("matched"):
+                        reasons = list(integrity.get("mismatch_reasons") or [])
+                        metadata["answer_check_issues"] = list(dict.fromkeys([
+                            *list(metadata.get("answer_check_issues") or []),
+                            *reasons,
+                        ]))
+                        metadata["final_answer_origin"] = (
+                            "deterministic_structured_answer_fallback"
+                        )
+                        metadata["generation_outcome"] = (
+                            "structured_answer_mismatch_fallback"
+                        )
+                        metadata["verification_outcome"] = (
+                            "structured_answer_integrity_repaired"
+                        )
+                retrieval.record_trace({
+                    "scope": "structured_answer_integrity",
+                    **dict(integrity),
+                    "result_set_sha256": (
+                        contract.get("result_set_sha256")
+                        if isinstance(contract, dict) else None
+                    ),
+                })
+                return final_answer, q_vec, metadata
             chatbot_class._generate_validated_answer = generate_wrapped
 
         original_trace = getattr(chatbot_class, "_build_trace_summary", None)
@@ -1491,6 +2097,45 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                 verified_result = metadata.get("verified_result_set")
                 if isinstance(verified_result, dict):
                     summary["verified_result_set"] = dict(verified_result)
+                structured_answer = metadata.get("structured_answer")
+                if isinstance(structured_answer, dict):
+                    summary["structured_answer"] = dict(structured_answer)
+                validation = kwargs.get("validation_metadata")
+                integrity = (
+                    validation.get("structured_answer_integrity")
+                    if isinstance(validation, dict) else None
+                )
+                if isinstance(integrity, dict):
+                    summary["structured_answer_integrity"] = dict(integrity)
+                plan_metadata = metadata.get("query_plan")
+                diagnostics = (
+                    plan_metadata.get("result_set_diagnostics")
+                    if isinstance(plan_metadata, dict) else None
+                )
+                if isinstance(diagnostics, dict):
+                    safe_diagnostics = {
+                        key: diagnostics.get(key)
+                        for key in (
+                            "active_result_set_available",
+                            "active_result_set_kind",
+                            "semantic_result_set_reference",
+                            "semantic_reference_confidence",
+                            "reference_binding_attempted",
+                            "reference_binding_applied",
+                            "reference_binding_reason",
+                            "reference_binding_rejected_reason",
+                            "result_set_source_turn",
+                            "result_set_reused",
+                            "result_set_recomputed",
+                            "result_set_invalidated_dimensions",
+                            "operation_on_result_set",
+                            "runtime_result_set_validated",
+                            "runtime_result_set_source",
+                            "runtime_result_set_rejected_reason",
+                        )
+                    }
+                    summary["result_set_diagnostics"] = safe_diagnostics
+                    summary.update(safe_diagnostics)
                 semantic = metadata.get("semantic_planner")
                 if isinstance(semantic, dict):
                     slot_contract = semantic.get("semantic_slot_contract")
@@ -1543,6 +2188,12 @@ __all__ = [
     "_parse_filtered_set",
     "_prepare_set_completeness",
     "_verified_set",
+    "_structured_answer_contract",
+    "_attach_structured_answer_contract",
+    "_structured_answer_mismatches",
+    "_deterministic_structured_answer",
+    "_enforce_structured_answer_integrity",
+    "_execute_bound_result_set_operation",
     "_enrich_prepared_active_result_set",
     "_access_scope_fingerprint",
     "_evidence_advisory",

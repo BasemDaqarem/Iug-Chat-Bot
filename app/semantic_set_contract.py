@@ -12,8 +12,9 @@ three deterministic invariants that are not language-generation tasks:
   metadata instead of treating a top-K similarity slice as a complete set.
 
 It also propagates corpus-backed name aliases to answer evidence.  Exact sets
-remain evidence for the single Answer LLM call; an offline helper can diagnose
-count/list mismatches, but the online contract never replaces the model output.
+remain evidence for the single Answer LLM call; the runtime result-set contract
+may deterministically replace only a mechanically contradictory count/list/set
+answer, without adding a verifier or retry model call.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from functools import wraps
 import re
 from typing import Any, Iterable
 
-from app import name_vocabulary, query_rewrite, retrieval
+from app import config, name_vocabulary, query_rewrite, retrieval
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -308,6 +309,44 @@ def _apply_referenced_set(
     question: str,
     recent_dialogue: Any,
 ) -> None:
+    fields = {
+        str(value) for value in (semantic.get("requested_fields") or [])
+        if str(value)
+    }
+    fields.update(
+        str(item.get("canonical_field") or "")
+        for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+    )
+    claim_scores = [
+        float(item.get("confidence") or 0.0)
+        for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+        and isinstance(item.get("confidence"), (int, float))
+    ]
+    try:
+        confidence = float(
+            semantic.get("reference_confidence")
+            or semantic.get("confidence")
+            or (min(claim_scores) if claim_scores else 0.0)
+        )
+    except (TypeError, ValueError):
+        confidence = 0.0
+    coherent_semantic_reference = bool(
+        str(semantic.get("context_mode") or "") in {
+            "followup", "correction", "assistant_reference",
+        }
+        and str(semantic.get("operation") or "") in {
+            "count", "list", "exhaustiveness",
+        }
+        and fields & _SET_FIELDS
+        and confidence >= config.SEMANTIC_PLANNER_MIN_CONFIDENCE
+    )
+    if coherent_semantic_reference:
+        # The newer slot/result-set contract consumes this normalized Semantic
+        # decision and validates the structured referent. This legacy lexical
+        # bridge must not reinterpret a coherent high-confidence operation.
+        return
     if not _is_set_reference(question):
         return
     referenced = _latest_referenced_set(recent_dialogue)
@@ -646,6 +685,33 @@ def _complete_program_set(
 
     if not entries:
         return None
+
+    state = {
+        "field": "programs",
+        "kind": "program_catalog",
+        "state_authority": "validated_structured_result_set",
+        "entity": faculty,
+        "entity_kind": "faculty",
+        "filters": {
+            "faculty": faculty,
+            "degree_level": degree,
+        },
+        "members": [
+            {
+                "faculty": faculty,
+                "program": program,
+                "sources": [source],
+            }
+            for program, source, _chunk in entries
+        ],
+        "unique_count": len(entries),
+        "completeness_verified": True,
+        "collection_semantics": "complete_set",
+        "strategy": "structured_metadata_enumeration",
+        "source": "structured_metadata_catalog",
+    }
+    if hasattr(plan, "verified_result_set") or hasattr(plan, "__dict__"):
+        plan.verified_result_set = state
 
     degree_label = {
         "bachelor": "بكالوريوس",

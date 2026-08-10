@@ -1983,18 +1983,30 @@ class IUGChatbot:
         conversation_question = str(
             retrieval_metadata.get("conversation_question") or question
         )
-        user_message, q_vec, history_turn_ids = self._build_user_message(
-            conversation_question,
-            session_id,
-            client_history,
-            user_constraints_only=bool(
-                retrieval_metadata.get("admission_intent")
-            ),
-            context_mode=(
-                retrieval_metadata.get("query_plan", {})
-                .get("context_mode", "independent")
-            ),
-        )
+        structured_answer = prepared.get("structured_answer")
+        if (
+            isinstance(structured_answer, dict)
+            and structured_answer.get("authoritative") is True
+        ):
+            # The structured collection is the only discourse authority for
+            # this operation. Previous assistant prose is neither evidence nor
+            # prompt context, and no answer-pipeline embedding is needed.
+            user_message = "السؤال الحالي:\n" + conversation_question
+            q_vec = None
+            history_turn_ids = []
+        else:
+            user_message, q_vec, history_turn_ids = self._build_user_message(
+                conversation_question,
+                session_id,
+                client_history,
+                user_constraints_only=bool(
+                    retrieval_metadata.get("admission_intent")
+                ),
+                context_mode=(
+                    retrieval_metadata.get("query_plan", {})
+                    .get("context_mode", "independent")
+                ),
+            )
         user_message = self._anchor_active_constraints(user_message, prepared)
         prompt_sha256 = hashlib.sha256(
             (prepared["system"] + "\x00" + user_message).encode("utf-8")
@@ -2481,6 +2493,9 @@ class IUGChatbot:
                 ),
                 "advisory_only": validation.get(
                     "answer_integrity_advisory_only", True
+                ),
+                "structured_answer_integrity": validation.get(
+                    "structured_answer_integrity"
                 ),
             },
             "retry_reason": retry_reasons or None,
@@ -3140,6 +3155,8 @@ class IUGChatbot:
             )
         structured_chunks: list[str] = []
         structured_source: str | None = None
+        result_set_operation_satisfied = False
+        result_set_operation_metadata: dict | None = None
         admission_textual_support_count = 0
         eligibility_evaluation = None
 
@@ -3158,6 +3175,40 @@ class IUGChatbot:
             has_authoritative_evidence=bool(authoritative),
             safety_directive=bool(safety_directive),
         )
+        result_set_resolver = getattr(
+            self, "_resolve_bound_result_set_operation", None
+        )
+        if (
+            callable(result_set_resolver)
+            and not safety_directive
+            and not conversation_only
+        ):
+            resolution = result_set_resolver(plan, allowed_collections)
+            if isinstance(resolution, dict) and resolution.get("satisfied"):
+                evidence = str(resolution.get("evidence") or "").strip()
+                if evidence:
+                    authoritative.append(evidence)
+                    structured_chunks.append(evidence)
+                structured_source = str(
+                    resolution.get("source")
+                    or "structured_result_set_llm"
+                )
+                result_set_operation_satisfied = True
+                result_set_operation_metadata = {
+                    key: resolution.get(key)
+                    for key in (
+                        "satisfied", "source", "operation",
+                        "clarification_required", "reason",
+                    )
+                    if key in resolution
+                }
+                agent_plan = plan_rag_actions(
+                    plan,
+                    frame,
+                    domain_route,
+                    has_authoritative_evidence=True,
+                    safety_directive=False,
+                )
         structured_admission_claim = any(
             claim.canonical_field in {
                 "admission_cutoff", "branch", "programs"
@@ -3171,6 +3222,7 @@ class IUGChatbot:
             and not conversation_only
             and not list_scope_followup
             and not plan.requires_clarification
+            and not result_set_operation_satisfied
         ):
             plan_entities = plan.entities if isinstance(plan.entities, dict) else {}
             target_kind = next((
@@ -3302,6 +3354,7 @@ class IUGChatbot:
             config.RERANK_ENABLED
             and agent_plan.use_reranker
             and not complete_list_requested
+            and not result_set_operation_satisfied
         )
 
         generic_engineering_fee = self._is_generic_engineering_hourly_fee(search_question)
@@ -3329,7 +3382,8 @@ class IUGChatbot:
         # whether to answer or to ask.  Retrieval is skipped only when there is
         # genuinely nothing to search with.
         skip_general_retrieval = (
-            conversation_only
+            result_set_operation_satisfied
+            or conversation_only
             or
             not agent_plan.use_hybrid_retrieval
             or (
@@ -3411,7 +3465,7 @@ class IUGChatbot:
             # نية القبول: بنية السؤال الذاتية أولاً، والوراثة من السياق فقط
             # للمتابعات القصيرة/الإحالات وللأسئلة ذات الموضوع الأكاديمي
             # (المنطق موثق ومختبر في query_rewrite.inherits_admission_intent).
-            if admission_intent:
+            if admission_intent and not result_set_operation_satisfied:
                 names = {f["collection"] for f in self._uploaded.list_files()}
                 if allowed_collections is not None:
                     names &= set(allowed_collections)
@@ -3839,7 +3893,11 @@ class IUGChatbot:
             relevant_chunks = trimmed
 
         parent_expansion_added = 0
-        if agent_plan.use_parent_expansion and relevant_chunks:
+        if (
+            agent_plan.use_parent_expansion
+            and relevant_chunks
+            and not result_set_operation_satisfied
+        ):
             relevant_chunks, parent_expansion_added = (
                 self._uploaded.expand_parent_chunks(
                     relevant_chunks,
@@ -4622,6 +4680,11 @@ class IUGChatbot:
         verified_result_set_trace = None
         if verified_result_set:
             verified_result_set_trace = {
+                "kind": verified_result_set.get("kind"),
+                "field": verified_result_set.get("field"),
+                "state_authority": verified_result_set.get(
+                    "state_authority"
+                ),
                 "source": verified_result_set.get("source"),
                 "evaluator_version": verified_result_set.get(
                     "evaluator_version"
@@ -4672,6 +4735,9 @@ class IUGChatbot:
                 if eligibility_evaluation is not None else None
             ),
             "verified_result_set": verified_result_set_trace,
+            "structured_result_set_operation": (
+                result_set_operation_metadata
+            ),
             "coverage_requested": coverage_requested,
             "target_k": target_k,
             "fetch_k": fetch_k,

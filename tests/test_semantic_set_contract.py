@@ -162,6 +162,12 @@ def test_complete_program_set_enumerates_all_structured_rows_not_top_k():
     assert "هندسة الذكاء الاصطناعي" in chunk
     assert "الهندسة المعمارية / تصميم داخلي" in chunk
     assert chunk.count("\n- ") == 15
+    assert plan.verified_result_set["kind"] == "program_catalog"
+    assert plan.verified_result_set["state_authority"] == (
+        "validated_structured_result_set"
+    )
+    assert plan.verified_result_set["unique_count"] == 15
+    assert len(plan.verified_result_set["members"]) == 15
 
 
 def test_complete_set_answer_repairs_wrong_count_and_partial_list():

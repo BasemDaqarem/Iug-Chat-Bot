@@ -316,6 +316,7 @@ class EligibilityResultSet:
         return {
             "field": "programs",
             "kind": "eligible_programs",
+            "state_authority": "canonical_structured_evaluator",
             "filters": dict(self.filters),
             "members": [member(item) for item in self.members],
             "unique_count": self.unique_count,

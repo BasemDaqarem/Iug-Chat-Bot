@@ -25,6 +25,7 @@ import re
 from typing import Any
 
 from app import config, name_vocabulary, query_rewrite
+from app.admissions import ELIGIBILITY_EVALUATOR_VERSION
 from app.conversation_frame import (
     CANONICAL_DOMAINS,
     ClaimRequirement,
@@ -100,6 +101,10 @@ _RESULT_SET_EXHAUSTIVENESS_TOKENS = {
 }
 _RESULT_SET_DEMONSTRATIVE_TOKENS = {"هذول", "هدول", "هؤلاء"}
 _RESULT_SET_EXCLUSIVITY_TOKENS = {"بس", "فقط"}
+_RESULT_SET_OPERATIONS = {"count", "list", "exhaustiveness"}
+_RESULT_SET_REFERENCE_CONTEXTS = {
+    "followup", "correction", "assistant_reference",
+}
 _BRANCH_ALIASES = (
     ("علمي", "علمي"),
     ("صناعي", "صناعي"),
@@ -1113,27 +1118,82 @@ def _active_result_set_from_summary(summary: Any) -> dict[str, Any] | None:
     return None
 
 
-def _validated_active_result_set(active: Any) -> bool:
-    """Return whether exact set state is structurally authoritative.
+def _active_result_set_validation(active: Any) -> tuple[bool, str | None]:
+    """Validate structured collection state without interpreting language.
 
-    A planning hint such as ``field=programs`` is useful context, but it is not
-    proof of a count or exhaustive collection. Only the evaluator-produced
-    member payload can authorize the narrow lexical fallback below.
+    Eligibility membership is authoritative only when it carries the canonical
+    evaluator version.  Future collection kinds may join this protocol by
+    emitting ``state_authority=validated_structured_result_set``; they still
+    have to satisfy the common member/count/completeness invariants.
     """
-    if not isinstance(active, dict) or active.get("kind") != "eligible_programs":
-        return False
+    if not isinstance(active, dict):
+        return False, "missing_structured_result_set"
+    field = str(active.get("field") or "").strip()
+    kind = str(active.get("kind") or "").strip()
     members = active.get("members")
     count = active.get("unique_count")
     completeness = active.get("completeness_verified")
-    return bool(
-        isinstance(members, list)
-        and isinstance(count, int)
-        and count == len(members)
-        and isinstance(completeness, bool)
-        and all(
-            isinstance(member, dict)
-            and str(member.get("program") or "").strip()
+    if not field or not kind:
+        return False, "missing_result_set_identity"
+    if not isinstance(members, list):
+        return False, "missing_result_set_members"
+    if not isinstance(count, int) or count != len(members):
+        return False, "result_set_count_member_mismatch"
+    if not isinstance(completeness, bool):
+        return False, "missing_result_set_completeness"
+    if kind == "eligible_programs":
+        if field != "programs":
+            return False, "eligible_result_set_field_mismatch"
+        if active.get("evaluator_version") != ELIGIBILITY_EVALUATOR_VERSION:
+            return False, "noncanonical_eligibility_evaluator"
+        if active.get("state_authority") != "canonical_structured_evaluator":
+            return False, "noncanonical_result_set_authority"
+        if any(
+            not isinstance(member, dict)
+            or not str(member.get("program") or "").strip()
             for member in members
+        ):
+            return False, "invalid_eligibility_member"
+        return True, None
+    if active.get("state_authority") != "validated_structured_result_set":
+        return False, "unsupported_result_set_authority"
+    if any(not isinstance(member, (dict, str)) for member in members):
+        return False, "invalid_result_set_member"
+    return True, None
+
+
+def _validated_active_result_set(active: Any) -> bool:
+    return _active_result_set_validation(active)[0]
+
+
+def _summary_continues_result_set(summary: Any) -> bool:
+    """Use prior structured Semantic state as the discourse barrier.
+
+    This deliberately does not inspect the wording of the prior user turn.  A
+    follow-up whose own state says it operates on a collection may bridge an
+    older active set even if a previous buggy turn failed to copy the payload.
+    An independent or unrelated structured turn remains a hard barrier.
+    """
+    if not isinstance(summary, dict) or not summary:
+        return False
+    context_mode = str(summary.get("context_mode") or "")
+    operation = str(summary.get("operation") or "")
+    reference_target = str(summary.get("reference_target") or "")
+    fields = {
+        str(value) for value in (summary.get("requested_fields") or [])
+        if str(value)
+    }
+    fields.update(
+        str(item.get("canonical_field") or "")
+        for item in (summary.get("claims") or [])
+        if isinstance(item, dict) and str(item.get("canonical_field") or "")
+    )
+    return bool(
+        context_mode in _RESULT_SET_REFERENCE_CONTEXTS
+        and fields & {"programs", "faculties"}
+        and (
+            reference_target == "result_set"
+            or operation in _RESULT_SET_OPERATIONS
         )
     )
 
@@ -1142,14 +1202,73 @@ def _latest_active_result_set(recent_dialogue: Any) -> dict[str, Any] | None:
     for item in reversed(recent_dialogue or []):
         if not isinstance(item, dict) or item.get("role") != "user":
             continue
-        active = _active_result_set_from_summary(item.get("planning_summary") or {})
+        summary = item.get("planning_summary") or {}
+        active = _active_result_set_from_summary(summary)
         if active:
             active.setdefault("source_turn", "previous_user_turn")
             return active
-        text = _bounded(item.get("text"), 500)
-        if text and not _is_result_set_reference(text):
+        if not _summary_continues_result_set(summary):
             break
     return None
+
+
+def _semantic_reference_confidence(semantic: dict[str, Any]) -> float:
+    claim_scores = []
+    for item in semantic.get("claims") or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            claim_scores.append(float(item.get("confidence") or 0.0))
+        except (TypeError, ValueError):
+            continue
+    raw_confidence = (
+        semantic.get("reference_confidence")
+        if semantic.get("reference_target") == "result_set"
+        else None
+    )
+    if raw_confidence in (None, ""):
+        raw_confidence = semantic.get("confidence")
+    if raw_confidence in (None, ""):
+        raw_confidence = min(claim_scores) if claim_scores else 0.0
+    try:
+        overall = float(raw_confidence)
+    except (TypeError, ValueError):
+        overall = 0.0
+    dimensions = semantic.get("confidence_by_dimension")
+    if isinstance(dimensions, dict):
+        scores = [overall]
+        for key in ("context", "request"):
+            try:
+                scores.append(float(dimensions.get(key, overall)))
+            except (TypeError, ValueError):
+                scores.append(0.0)
+        overall = min(scores)
+    return max(0.0, min(1.0, overall))
+
+
+def _semantic_result_set_reference(
+    semantic: dict[str, Any], active: dict[str, Any] | None,
+) -> tuple[bool, float]:
+    confidence = _semantic_reference_confidence(semantic)
+    operation = str(semantic.get("operation") or "")
+    context_mode = str(semantic.get("context_mode") or "")
+    fields = _requested_fields(semantic, include_general=True)
+    active_field = str((active or {}).get("field") or "")
+    field_matches = bool(
+        active_field and active_field in fields
+        or fields & {"programs", "faculties"}
+    )
+    explicit_target = semantic.get("reference_target") == "result_set"
+    coherent_reference = bool(
+        operation in _RESULT_SET_OPERATIONS
+        and context_mode in _RESULT_SET_REFERENCE_CONTEXTS
+        and field_matches
+    )
+    return bool(
+        coherent_reference
+        and confidence >= _semantic_threshold()
+        and (explicit_target or context_mode in _RESULT_SET_REFERENCE_CONTEXTS)
+    ), confidence
 
 
 def _result_set_operation(
@@ -1160,11 +1279,10 @@ def _result_set_operation(
 ) -> str:
     """Resolve a set operation without turning tokens into a semantic parser.
 
-    A coherent Semantic operation remains authoritative by default.  The two
-    bounded token shapes below may correct it only after the referenced set's
-    structured members/count/completeness have been validated.  This matters
-    when the model calls ``في غيرهم؟`` a count request: the verified state
-    proves the referent, while the bounded phrase proves the set operation.
+    A coherent high-confidence Semantic operation never reaches this helper.
+    These bounded token shapes are a high-precision fallback only when no
+    coherent Semantic collection reference was available; validated state
+    proves the referent before the fallback may run.
     """
     tokens = set(tokenize(_norm(question)))
     if validated_active_set:
@@ -1220,26 +1338,91 @@ def _apply_referenced_result_set(
     explicit_slots: dict[str, Any],
 ) -> dict[str, Any] | None:
     active = _latest_active_result_set(recent_dialogue)
+    semantic_reference, reference_confidence = (
+        _semantic_result_set_reference(semantic, active)
+    )
+    lexical_reference = _is_result_set_reference(question)
+    validation_ok, validation_reason = _active_result_set_validation(active)
+    diagnostics = {
+        "active_result_set_available": isinstance(active, dict),
+        "active_result_set_kind": (
+            str(active.get("kind") or "") or None
+            if isinstance(active, dict) else None
+        ),
+        "semantic_result_set_reference": semantic_reference,
+        "semantic_reference_confidence": reference_confidence,
+        "lexical_reference_signal": lexical_reference,
+        "reference_binding_attempted": bool(
+            isinstance(active, dict) and (semantic_reference or lexical_reference)
+        ),
+        "reference_binding_applied": False,
+        "reference_binding_reason": None,
+        "reference_binding_rejected_reason": None,
+        "result_set_source_turn": (
+            active.get("source_turn") if isinstance(active, dict) else None
+        ),
+        "result_set_reused": False,
+        "result_set_recomputed": False,
+        "result_set_invalidated_dimensions": [],
+        "operation_on_result_set": None,
+    }
+
+    def reject(reason: str) -> None:
+        diagnostics["reference_binding_rejected_reason"] = reason
+        semantic["_result_set_binding_diagnostics"] = diagnostics
+
+    def clarify_invalid_reference(reason: str) -> None:
+        reject(reason)
+        semantic["needs_clarification"] = True
+        semantic["decision"] = "clarify"
+
     if not active:
+        if semantic_reference or lexical_reference:
+            diagnostics["reference_binding_attempted"] = True
+            clarify_invalid_reference("no_active_result_set")
+        else:
+            semantic["_result_set_binding_diagnostics"] = diagnostics
         return None
     semantic_operation = str(semantic.get("operation") or "")
-    semantic_reference = bool(
-        semantic_operation in {"count", "exhaustiveness"}
-        and str(semantic.get("context_mode") or "") in {
-            "followup", "correction", "assistant_reference",
-        }
-        and _requested_fields(semantic, include_general=True)
-        & {"programs", "faculties"}
+    if not validation_ok:
+        clarify_invalid_reference(
+            validation_reason or "invalid_active_result_set"
+        )
+        return None
+    if not semantic_reference and not lexical_reference:
+        reject("no_semantic_or_lexical_result_set_reference")
+        return None
+    semantic_contract = semantic.get("semantic_contract")
+    current_subject = bool(
+        isinstance(semantic_contract, dict)
+        and (
+            semantic_contract.get("action") == "current_canonical"
+            or semantic_contract.get("model_grounding_source") == "current"
+        )
     )
-    if not semantic_reference:
-        if not _validated_active_result_set(active):
-            return None
-        if not _is_result_set_reference(question):
-            return None
-    operation = _result_set_operation(
-        question,
-        semantic_operation or "list",
-        validated_active_set=_validated_active_result_set(active),
+    if current_subject:
+        semantic_entities = _semantic_entities(semantic)
+        active_entity = str(active.get("entity") or "").strip()
+        active_kind = str(active.get("entity_kind") or "").strip()
+        for role in ("faculty", "program"):
+            value = str(semantic_entities.get(role) or "").strip()
+            if not value:
+                continue
+            if not (
+                active_entity and active_kind == role
+                and _same_academic_entity(active_entity, value)
+            ):
+                diagnostics["result_set_invalidated_dimensions"] = [role]
+                reject("explicit_current_subject_replacement")
+                return None
+    operation = (
+        semantic_operation
+        if semantic_reference
+        else _result_set_operation(
+            question,
+            semantic_operation or "list",
+            validated_active_set=True,
+        )
     )
     current_fields = _requested_fields(semantic, include_general=True)
     specific_fields = current_fields - {"general"}
@@ -1269,15 +1452,17 @@ def _apply_referenced_result_set(
         and not specific_fields <= {"programs", "faculties"}
         and not contextual_cutoff_noise
     ):
+        reject("incompatible_current_requested_fields")
         return None
     field = str(active.get("field") or "")
     if field not in {"programs", "faculties"}:
+        reject("unsupported_result_set_field")
         return None
     filters = dict(active.get("filters") or {})
     changed_constraints = []
     explicit_filter_updates = {
         key: value for key, value in explicit_slots.items()
-        if key in {"rate", "branch", "degree_level"}
+        if key in {"rate", "branch", "degree_level", "transfer_scope"}
         and value not in (None, "")
     }
     for key, value in explicit_filter_updates.items():
@@ -1292,6 +1477,10 @@ def _apply_referenced_result_set(
         for key in (
             "members", "unique_count", "completeness_verified", "strategy",
             "index_version", "access_scope_hash",
+            "authorized_program_count", "evaluated_program_count",
+            "conclusive_program_count", "unevaluated_program_count",
+            "unevaluated_programs", "indeterminate_program_count",
+            "indeterminate_programs", "provenance",
         ):
             active.pop(key, None)
         active["requires_recompute"] = True
@@ -1300,6 +1489,11 @@ def _apply_referenced_result_set(
         ))
     entity = str(active.get("entity") or "").strip() or None
     entity_kind = str(active.get("entity_kind") or "").strip() or None
+    override_reason = (
+        "semantic_reference_to_validated_result_set"
+        if semantic_reference
+        else "explicit_reference_to_active_result_set"
+    )
     state_projection = {
         "context_mode": "followup",
         "operation": operation,
@@ -1319,7 +1513,7 @@ def _apply_referenced_result_set(
                 before=old_value,
                 after=value,
                 source="validated_active_reference",
-                reason="explicit_reference_to_active_result_set",
+                reason=override_reason,
                 applied=True,
             )
         semantic[key] = value
@@ -1330,7 +1524,7 @@ def _apply_referenced_result_set(
         entities.pop(key, None)
     if entity and entity_kind in {"faculty", "program"}:
         entities[entity_kind] = entity
-    for key in ("rate", "branch", "degree_level"):
+    for key in ("rate", "branch", "degree_level", "transfer_scope"):
         if filters.get(key) not in (None, ""):
             entities[key] = filters[key]
     semantic["entities"] = entities
@@ -1347,6 +1541,20 @@ def _apply_referenced_result_set(
         "confidence": 1.0,
     }]
     semantic["standalone_query"] = query
+    diagnostics.update({
+        "reference_binding_applied": True,
+        "reference_binding_reason": (
+            "high_confidence_semantic_result_set_reference"
+            if semantic_reference
+            else "high_precision_lexical_result_set_fallback"
+        ),
+        "reference_binding_rejected_reason": None,
+        "result_set_invalidated_dimensions": list(dict.fromkeys(
+            changed_constraints
+        )),
+        "operation_on_result_set": operation,
+    })
+    semantic["_result_set_binding_diagnostics"] = diagnostics
     return {
         **active,
         "source": "history_active_result_set",
@@ -1549,6 +1757,9 @@ def reconcile_semantic_slots(
         semantic, question=question, recent_dialogue=recent_dialogue or [],
         explicit_slots=explicit_slots,
     )
+    result_set_binding = semantic.pop(
+        "_result_set_binding_diagnostics", {}
+    )
     semantic_entities = _semantic_entities(semantic)
     semantic_roles = [
         key for key in ("faculty", "program")
@@ -1672,6 +1883,8 @@ def reconcile_semantic_slots(
         "self_contained": self_contained,
         "field_authority": field_authority,
         "operation_correction": operation_correction,
+        "result_set_binding": dict(result_set_binding),
+        **dict(result_set_binding),
     })
     clarification_requested = bool(
         semantic.get("needs_clarification")
@@ -2058,6 +2271,9 @@ def install_semantic_slot_contract(chatbot_module: Any) -> None:
             ):
                 summary.pop("active_result_set", None)
                 summary.pop("active_set", None)
+            binding = contract.get("result_set_binding")
+            if isinstance(binding, dict):
+                summary["result_set_diagnostics"] = dict(binding)
             return summary
         chatbot_module.semantic_planning_summary = summary_wrapped
     original_merge = getattr(chatbot_module, "merge_planning_summary", None)
@@ -2073,6 +2289,13 @@ def install_semantic_slot_contract(chatbot_module: Any) -> None:
                 active = source.get("active_result_set")
                 if isinstance(active, dict):
                     merged["active_result_set"] = dict(active)
+                    break
+            for source in (semantic, deterministic):
+                if not isinstance(source, dict):
+                    continue
+                diagnostics = source.get("result_set_diagnostics")
+                if isinstance(diagnostics, dict):
+                    merged["result_set_diagnostics"] = dict(diagnostics)
                     break
             return merged
         chatbot_module.merge_planning_summary = merge_wrapped

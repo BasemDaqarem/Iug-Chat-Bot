@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import name_vocabulary
+from app.admissions import ELIGIBILITY_EVALUATOR_VERSION
 from app.semantic_slot_contract import (
     _active_result_set_from_summary,
     _clear_stale_plan_slots,
@@ -437,6 +438,8 @@ def test_explicit_current_rate_replaces_referenced_result_set_rate(question):
                     "active_result_set": {
                         "field": "programs",
                         "kind": "eligible_programs",
+                        "state_authority": "canonical_structured_evaluator",
+                        "evaluator_version": ELIGIBILITY_EVALUATOR_VERSION,
                         "entity": None,
                         "entity_kind": None,
                 "filters": {
@@ -501,6 +504,8 @@ def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
         "planning_summary": {
             "active_result_set": {
                 "field": "programs",
+                "state_authority": "canonical_structured_evaluator",
+                "evaluator_version": ELIGIBILITY_EVALUATOR_VERSION,
                 "filters": {
                     "rate": 75.0,
                     "branch": "علمي",
@@ -693,6 +698,8 @@ def test_filtered_active_result_set_survives_program_followup_without_fake_entit
                 "active_result_set": {
                     "field": "programs",
                     "kind": "eligible_programs",
+                    "state_authority": "canonical_structured_evaluator",
+                    "evaluator_version": ELIGIBILITY_EVALUATOR_VERSION,
                     "entity": None,
                     "entity_kind": None,
                     "filters": {
@@ -721,7 +728,12 @@ def test_filtered_active_result_set_survives_program_followup_without_fake_entit
             "status": "applied",
             "decision": "planned",
             "context_mode": "followup",
-            "operation": "list",
+            "operation": (
+                "exhaustiveness"
+                if "غيرهم" in followup_question else "count"
+            ),
+            "reference_target": "result_set",
+            "reference_confidence": 0.96,
             "domains": ["programs", "admissions"],
             "requested_fields": ["programs", "admission_cutoff"],
             "entities": {"program": "علمي بيناسبني"},
@@ -770,6 +782,8 @@ def test_has_more_followup_overrides_contextual_cutoff_field_noise():
         "planning_summary": {
             "active_result_set": {
                 "field": "programs",
+                "state_authority": "canonical_structured_evaluator",
+                "evaluator_version": ELIGIBILITY_EVALUATOR_VERSION,
                 "filters": {
                     "rate": 75.0,
                     "branch": "علمي",
@@ -869,7 +883,7 @@ def test_bounded_verified_set_exhaustiveness_phrases_share_one_operation(
     ) == "exhaustiveness"
 
 
-def test_bounded_verified_exhaustiveness_corrects_semantic_count_mismatch():
+def test_bounded_verified_exhaustiveness_uses_semantic_operation():
     recent_dialogue = [{
         "role": "user",
         "text": "ما البرامج المناسبة لمعدلي؟",
@@ -877,6 +891,8 @@ def test_bounded_verified_exhaustiveness_corrects_semantic_count_mismatch():
             "active_result_set": {
                 "field": "programs",
                 "kind": "eligible_programs",
+                "state_authority": "canonical_structured_evaluator",
+                "evaluator_version": ELIGIBILITY_EVALUATOR_VERSION,
                 "filters": {
                     "rate": 100.0,
                     "branch": "أدبي",
@@ -899,14 +915,16 @@ def test_bounded_verified_exhaustiveness_corrects_semantic_count_mismatch():
         "scope": "university",
         "answer_mode": "rag",
         "context_mode": "followup",
-        "operation": "count",
+        "operation": "exhaustiveness",
+        "reference_target": "result_set",
+        "reference_confidence": 0.98,
         "domains": ["programs"],
         "requested_fields": ["programs"],
         "entities": {},
         "claims": [{
             "canonical_field": "programs",
             "entity": None,
-            "answer_type": "count",
+            "answer_type": "boolean",
             "confidence": 0.98,
         }],
         "needs_clarification": False,
@@ -922,14 +940,9 @@ def test_bounded_verified_exhaustiveness_corrects_semantic_count_mismatch():
     assert result["operation"] == "exhaustiveness"
     assert result["expected_answer_type"] == "boolean"
     assert referenced["operation"] == "exhaustiveness"
-    assert any(
-        item.get("field") == "operation"
-        and item.get("source") == "validated_active_reference"
-        and item.get("from") == "count"
-        and item.get("to") == "exhaustiveness"
-        and item.get("applied")
-        for item in result.get("semantic_overrides") or []
-    )
+    binding = result["semantic_slot_contract"]["result_set_binding"]
+    assert binding["semantic_result_set_reference"] is True
+    assert binding["reference_binding_applied"] is True
 
 
 def test_coherent_semantic_set_operation_precedes_lexical_fallback():
@@ -940,6 +953,8 @@ def test_coherent_semantic_set_operation_precedes_lexical_fallback():
             "active_result_set": {
                 "field": "programs",
                 "kind": "eligible_programs",
+                "state_authority": "canonical_structured_evaluator",
+                "evaluator_version": ELIGIBILITY_EVALUATOR_VERSION,
                 "filters": {"rate": 91.0, "degree_level": "bachelor"},
                 "members": [{
                     "faculty": "كلية التمريض",

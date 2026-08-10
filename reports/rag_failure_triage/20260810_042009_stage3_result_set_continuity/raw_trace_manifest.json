@@ -1,0 +1,17 @@
+{
+  "report_id": "20260810_042009_stage3_result_set_continuity",
+  "source": "Render application logs",
+  "workspace_id": "tea-d8g3bfm47okc73eufacg",
+  "service_id": "srv-d9r21g710e5c73ah1irg",
+  "raw_payloads_committed": false,
+  "privacy_note": "Only trace IDs and normalized safe diagnostics are committed; raw questions, answers, sessions, and member lists are excluded.",
+  "baseline_traces": [
+    {"trace_id": "1584a5a84221438395f377d7e921757c", "role": "bound-set control and latency baseline"},
+    {"trace_id": "43fb58d57d6643c0accf488f7495aebb", "role": "structured count contradicted by Answer LLM"},
+    {"trace_id": "4af59fa63c724a77bedbcb7082ac9a61", "role": "result-set binding lost; Top-K fallback"},
+    {"trace_id": "5ab617dc22124b41b94f834fd2f86104", "role": "result-set binding and operation continuity lost"}
+  ],
+  "post_deploy_traces": [],
+  "post_deploy_verification_status": "skipped_at_user_request",
+  "retrieved_at": "2026-08-10T04:20:09+03:00"
+}

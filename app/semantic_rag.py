@@ -37,8 +37,9 @@ _ALLOWED_ENTITY_KEYS = {
 }
 _ALLOWED_OPERATIONS = {
     "lookup", "count", "list", "compare", "eligibility", "procedure",
-    "explain", "conversation",
+    "explain", "exhaustiveness", "conversation",
 }
+_ALLOWED_REFERENCE_TARGETS = {"none", "entity", "concept", "result_set"}
 _ALLOWED_PROGRAM_GRANULARITIES = {
     "main_programs", "including_tracks", "unspecified",
 }
@@ -789,6 +790,35 @@ def planner_trace_metadata(
     result["direct_answer_sha256"] = (
         hashlib.sha256(answer.encode("utf-8")).hexdigest() if answer else None
     )
+    slot_contract = result.get("semantic_slot_contract")
+    if isinstance(slot_contract, dict):
+        slot_contract = dict(slot_contract)
+        safe_keys = {
+            "field", "kind", "state_authority", "filters",
+            "unique_count", "completeness_verified", "strategy",
+            "collection_semantics", "source", "source_turn",
+            "operation", "evaluator_version", "index_version",
+            "access_scope_hash", "requires_recompute",
+            "invalidated_by_current_constraints",
+            "authorized_program_count", "evaluated_program_count",
+            "conclusive_program_count", "unevaluated_program_count",
+            "indeterminate_program_count",
+        }
+        for state_key in ("active_result_set", "referenced_result_set"):
+            state = slot_contract.get(state_key)
+            if not isinstance(state, dict):
+                continue
+            safe_state = {
+                key: item for key, item in state.items()
+                if key in safe_keys
+            }
+            members = state.get("members")
+            safe_state["member_count"] = (
+                len(members) if isinstance(members, list)
+                else state.get("unique_count")
+            )
+            slot_contract[state_key] = safe_state
+        result["semantic_slot_contract"] = slot_contract
     if redact_sensitive:
         result["entities"] = {}
         if result.get("standalone_query"):
@@ -868,6 +898,9 @@ def semantic_planning_summary(semantic: dict[str, Any]) -> dict[str, Any]:
         ]
     summary = {
         "context_mode": semantic.get("context_mode"),
+        "operation": semantic.get("operation"),
+        "reference_target": semantic.get("reference_target"),
+        "reference_confidence": semantic.get("reference_confidence"),
         "domains": list(semantic.get("domains") or []),
         "requested_fields": list(semantic.get("requested_fields") or []),
         "entity_candidates": list(dict.fromkeys(candidates)),
@@ -890,8 +923,11 @@ def merge_planning_summary(
     overlay = dict(semantic or {})
     if not overlay:
         return base
-    for key in ("context_mode", "domains", "requested_fields",
-                "entity_candidates", "claims"):
+    for key in (
+        "context_mode", "operation", "reference_target",
+        "reference_confidence", "domains", "requested_fields",
+        "entity_candidates", "claims",
+    ):
         value = overlay.get(key)
         if value:
             base[key] = value
@@ -1004,6 +1040,12 @@ def run_semantic_planner(
 حلل كل طلب في السؤال المركب إلى claim مستقل. حافظ على نية الطلب السابق عند
 التصحيح وغيّر الكيان أو القيد فقط. عبارة مثل «هذه الكلية» بعد ذكر كلية الهندسة
 تعني followup، وطلب «كم تخصص» يعني programs + operation=count.
+إذا أحال الدور الحالي دلالياً إلى مجموعة أو قائمة موثقة في planning_summary،
+فعيّن reference_target=result_set وحدد العملية من معنى الدور الحالي نفسه:
+طلب عدد عناصرها هو count، وطلب هوياتها أو أسمائها هو list، والسؤال هل توجد
+عناصر مطابقة خارجها هو exhaustiveness. لا ترث عملية الدور السابق إذا غيّر
+المستخدم نوع الطلب الآن، ولا تجعل نص جواب المساعد أو رقماً ورد فيه يحدد العملية.
+إذا لم توجد مجموعة موثقة قابلة للإحالة فلا تخترع مرجعاً؛ اختر clarify عند الحاجة.
 اقرأ الغرض الخطابي بعد تطبيع اختلافات الرسم العربية الشائعة، مثل أشكال الهمزة
 والياء والتاء المربوطة، ولا تجعل اختلاف الرسم وحده يبدّل intent أو operation.
 وجود فعل إجرائي داخل سؤال سببي أو تفضيلي أو مقارن لا يجعله procedure؛ اختر
@@ -1033,7 +1075,9 @@ planning_summary.entity_candidates وclaims.entity. إذا وجدت كياناً
     "request": 0.0
   },
   "context_mode": "independent|followup|correction|assistant_reference|ambiguous",
-  "operation": "lookup|count|list|compare|eligibility|procedure|explain|conversation",
+  "operation": "lookup|count|list|exhaustiveness|compare|eligibility|procedure|explain|conversation",
+  "reference_target": "none|entity|concept|result_set",
+  "reference_confidence": 0.0,
   "program_granularity": "main_programs|including_tracks|unspecified",
   "domains": ["fees|admissions|programs|scholarships|procedures|documents|contacts|people|deadlines|account_access|faculties|privacy|general"],
   "requested_fields": ["institution_type|fee|admission_cutoff|branch|requirements|link|contact|date|documents|faculties|programs|source|people|scholarships|scholarship_rate|scholarship_retention|procedures|account_access|general"],
@@ -1183,6 +1227,14 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
         operation = str(parsed.get("operation") or "lookup").strip()
         if operation not in _ALLOWED_OPERATIONS:
             operation = "lookup"
+        reference_target = str(
+            parsed.get("reference_target") or "none"
+        ).strip()
+        if reference_target not in _ALLOWED_REFERENCE_TARGETS:
+            reference_target = "none"
+        reference_confidence = _confidence(
+            parsed.get("reference_confidence", overall_confidence)
+        )
         program_granularity = str(
             parsed.get("program_granularity") or "unspecified"
         ).strip()
@@ -1780,6 +1832,8 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             "confidence_by_dimension": confidence_by_dimension,
             "context_mode": context_mode,
             "operation": operation,
+            "reference_target": reference_target,
+            "reference_confidence": reference_confidence,
             "program_granularity": program_granularity,
             "domains": domains,
             "requested_fields": requested_fields,
@@ -1827,6 +1881,8 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             },
             "context_mode": None,
             "operation": None,
+            "reference_target": "none",
+            "reference_confidence": 0.0,
             "program_granularity": "unspecified",
             "domains": [],
             "requested_fields": [],
