@@ -10,9 +10,11 @@ Two regressions are repaired here and nowhere else:
    clarification.  The global threshold is never lowered.
 2. Follow-ups asking for more advantages used to retrieve the same evidence
    window repeatedly and leave the Answer LLM to guess whether anything was
-   "new".  We persist evidence fingerprints, present only unseen retrieved
-   evidence in bounded batches, and deterministically prevent the contradictory
-   "nothing else" -> "more advantages" cycle for an unchanged retrieval window.
+   "new".  We persist evidence fingerprints and present only unseen retrieved
+   evidence in bounded batches.  When the current retrieval window has no new
+   evidence, the existing Answer LLM receives that structured state and phrases
+   the response naturally; there is no canned final-answer string and no extra
+   model call.
 
 Assistant prose is never state authority.  State is derived only from semantic
 concept metadata plus SHA-256 fingerprints of retrieved evidence.  No extra LLM
@@ -409,10 +411,13 @@ def _prepare_advantage_batch(
         )
     else:
         prepared["system"] += (
-            "\n\n[عقد استمرارية مميزات الجامعة] لم يظهر في نافذة الأدلة "
-            "المسترجعة لهذا الدور أي دليل جديد لم يُقدَّم سابقاً ضمن مفهوم "
-            "المميزات. لا تستنتج من ذلك أن الجامعة لا تملك أي مميزات أخرى "
-            "خارج الأدلة المسترجعة الحالية، ولا تعِد تدوير نفس المميزات."
+            "\n\n[عقد استمرارية مميزات الجامعة] حالة هذه الجولة المهيكلة: "
+            "لا يوجد ضمن نافذة الأدلة المسترجعة الحالية دليل جديد لم يُقدَّم "
+            "سابقاً في موضوع المميزات. صغ جوابك بشكل طبيعي ومناسب لعبارة "
+            "المستخدم الحالية وسياق الحوار؛ لا تستخدم جملة محفوظة أو قالباً "
+            "ثابتاً. وضّح حدود ما تستطيع تأكيده من الأدلة الحالية دون ادعاء "
+            "أن الجامعة لا تملك مميزات أخرى خارجها، ودون إعادة تدوير نفس "
+            "المميزات السابقة."
         )
 
     prepared["chunks"] = selected_chunks
@@ -516,14 +521,6 @@ def _commit_advantage_state(
     return state
 
 
-def _no_new_answer() -> str:
-    return (
-        "لا تظهر مميزات إضافية جديدة ضمن الأدلة المسترجعة المتاحة في هذه "
-        "الجولة؛ الأدلة التي ظهرت هنا سبق تقديمها ضمن نفس موضوع المميزات. "
-        "هذا لا يعني أنه لا توجد أي مميزات أخرى خارج الأدلة المسترجعة الحالية."
-    )
-
-
 def _safe_trace_state(state: Any) -> dict[str, Any] | None:
     if not isinstance(state, dict) or state.get("version") != _VERSION:
         return None
@@ -615,12 +612,11 @@ def install_advantage_continuity_contract(chatbot_module: Any) -> None:
                     if state.get("no_new_in_current_retrieval") and not state.get(
                         "current_batch_count"
                     ):
-                        answer = _no_new_answer()
-                        metadata["final_answer_origin"] = (
-                            "deterministic_advantage_evidence_continuity"
-                        )
+                        # The normal Answer LLM has already phrased this turn
+                        # from structured state.  Record the condition but do
+                        # not replace its wording with a canned fallback.
                         metadata["generation_outcome"] = (
-                            "advantage_no_new_evidence_fallback"
+                            "advantage_no_new_evidence_llm"
                         )
                         metadata["verification_outcome"] = (
                             "advantage_evidence_window_exhausted"
@@ -640,6 +636,7 @@ def install_advantage_continuity_contract(chatbot_module: Any) -> None:
                             state.get("no_new_in_current_retrieval")
                         ),
                         "assistant_prose_used": False,
+                        "canned_final_answer": False,
                     })
                 return answer, q_vec, metadata
             chatbot_class._generate_validated_answer = generate_wrapped
