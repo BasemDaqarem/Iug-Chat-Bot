@@ -9,9 +9,9 @@ only projects a subject that already passed the semantic contract.
 It does not call an LLM, choose evidence, or invent a subject.  Its authority is
 limited to replacing the plan's subject/reference and appending the validated
 canonical subject to deterministic retrieval queries.  For an accepted semantic
-comparison it also preserves every corpus-backed entity explicitly named in the
-current user turn, so a multi-entity decision cannot collapse back to one
-subject during projection.
+comparison it also preserves every compatible corpus-backed entity explicitly
+named in the current user turn, so a multi-entity decision cannot collapse back
+to one subject during projection.
 """
 
 from __future__ import annotations
@@ -21,7 +21,8 @@ from functools import wraps
 from typing import Any
 
 from app import name_vocabulary
-from app.text_norm import normalize_arabic, tokenize
+from app.entity_mentions import explicit_corpus_entities
+from app.text_norm import normalize_arabic
 
 
 _TEXTUAL_ENTITY_KEYS = ("faculty", "program", "department", "person_role")
@@ -30,8 +31,6 @@ _REFERENCE_CONTEXTS = {"followup", "correction", "assistant_reference"}
 _NON_IDENTITY_FIELDS = {
     "scholarships", "scholarship_rate", "scholarship_retention",
 }
-_COMPARISON_ARTICLE_CLITICS = ("وال", "فال", "بال", "كال", "لل")
-_COMPARISON_BARE_CLITICS = ("و", "ف", "ب", "ك", "ل")
 
 
 def _subject(semantic: Any) -> tuple[str, str] | None:
@@ -59,69 +58,12 @@ def _append_subject(query: Any, subject: str, *, limit: int = 1200) -> str:
     return f"{text} — {subject}"[:limit]
 
 
-def _comparison_head_forms(token: str) -> tuple[str, ...]:
-    """The current token plus corpus-matchable forms after one Arabic clitic."""
-    forms = [token]
-    for clitic in _COMPARISON_ARTICLE_CLITICS:
-        if token.startswith(clitic):
-            rest = token[len(clitic):]
-            if len(rest) >= 3:
-                forms.extend((f"ال{rest}", rest))
-            return tuple(dict.fromkeys(forms))
-    for clitic in _COMPARISON_BARE_CLITICS:
-        if token.startswith(clitic):
-            rest = token[len(clitic):]
-            if len(rest) >= 3:
-                forms.append(rest)
-            break
-    if token.startswith("ال") and len(token) > 4:
-        forms.append(token[2:])
-    return tuple(dict.fromkeys(forms))
-
-
 def _explicit_comparison_entities(question: str) -> list[str]:
-    """All non-overlapping corpus names explicitly present in this user turn.
-
-    This recognises identity only; it never decides that a question is a
-    comparison.  The semantic model must already have selected
-    ``operation=compare`` before a caller may use this list.  At each token
-    position the longest corpus-backed name wins, preventing a short faculty or
-    programme surface from shadowing a longer programme name that contains it.
-    """
-    vocabulary = name_vocabulary.installed()
-    mapping = getattr(vocabulary, "canonical_by_surface", {}) or {}
-    tokens = tokenize(question)
-    if not tokens or not mapping:
-        return []
-
-    max_tokens = max(1, int(getattr(vocabulary, "_max_tokens", 1) or 1))
-    found: list[str] = []
-    seen_canonical: set[str] = set()
-    start = 0
-    while start < len(tokens) and len(found) < 6:
-        matched: tuple[str, int] | None = None
-        stop = min(len(tokens), start + max_tokens)
-        for end in range(stop, start, -1):
-            tail = tokens[start + 1:end]
-            for head in _comparison_head_forms(tokens[start]):
-                phrase = " ".join([head, *tail])
-                canonical = mapping.get(phrase)
-                if canonical:
-                    matched = (canonical, end)
-                    break
-            if matched:
-                break
-        if not matched:
-            start += 1
-            continue
-
-        canonical, end = matched
-        if canonical not in seen_canonical:
-            official = vocabulary.official_name(canonical) or canonical
-            found.append(official)
-            seen_canonical.add(canonical)
-        start = end
-    return found
+    """Compatibility helper returning all corpus-backed current-turn names."""
+    return [
+        str(item["value"])
+        for item in explicit_corpus_entities(question, limit=6)
+    ]
 
 
 def _same_entity(left: Any, right: Any) -> bool:
@@ -135,6 +77,51 @@ def _same_entity(left: Any, right: Any) -> bool:
     if left_canonical and right_canonical:
         return left_canonical == right_canonical
     return normalize_arabic(left_text) == normalize_arabic(right_text)
+
+
+def _entity_kind(value: Any) -> str | None:
+    vocabulary = name_vocabulary.installed()
+    canonical = vocabulary.resolve(value)
+    return vocabulary.kind_of(canonical) if canonical else None
+
+
+def _recovery_candidates(
+    question: str,
+    existing_entities: list[str],
+) -> tuple[list[str], int]:
+    """Current-turn identities safe enough to repair a missing compare side.
+
+    When the semantic output already names one side, only corpus entities of
+    that same kind may fill a missing side. This prevents a containing faculty
+    named in prose from becoming a third comparison target beside two programs.
+    With zero semantic sides, recovery is allowed only when the current turn
+    contains at least two entities and all recognised entities share one known
+    kind. Mixed-kind comparisons remain semantic decisions and are never
+    guessed here.
+    """
+    mentions = explicit_corpus_entities(question, limit=6)
+    if not mentions:
+        return [], 0
+
+    existing_kinds = {
+        kind for kind in (_entity_kind(value) for value in existing_entities)
+        if kind
+    }
+    if len(existing_kinds) == 1:
+        wanted_kind = next(iter(existing_kinds))
+        compatible = [
+            str(item["value"])
+            for item in mentions
+            if item.get("kind") == wanted_kind
+        ]
+        return compatible, len(mentions)
+
+    if not existing_entities:
+        mention_kinds = {item.get("kind") for item in mentions if item.get("kind")}
+        if len(mention_kinds) == 1 and len(mentions) >= 2:
+            return [str(item["value"]) for item in mentions], len(mentions)
+
+    return [], len(mentions)
 
 
 def _comparison_fields(semantic: dict[str, Any], plan: Any) -> list[str]:
@@ -220,7 +207,7 @@ def _expand_plan_comparison_claims(
         if str(getattr(claim, "canonical_field", "") or "") not in comparison_fields
     ]
     expanded = []
-    next_id = 1
+    next_id = len(unrelated) + 1
     for field_name in fields:
         templates = [
             claim for claim in existing
@@ -267,16 +254,19 @@ def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool
         for value in (semantic.get("comparison_entities") or [])[:6]
         if str(value or "").strip()
     ]
+    semantic_entity_count_before = len(existing_entities)
     question = str(getattr(plan, "original_question", "") or "")
-    explicit_entities = _explicit_comparison_entities(question)
+    recovery_candidates, explicit_entity_count = _recovery_candidates(
+        question, existing_entities
+    )
     recovered = False
 
     # Recovery is deliberately narrow: semantic meaning already says compare,
-    # and the current user turn itself must contain at least two names that the
-    # loaded corpus recognises.  No history, keyword guess, or answer text can
-    # manufacture a comparison side.
-    if len(existing_entities) < 2 and len(explicit_entities) >= 2:
-        existing_entities = explicit_entities[:6]
+    # and the current user turn itself must contain at least two compatible
+    # names that the loaded corpus recognises. No history, keyword guess, or
+    # answer text can manufacture a comparison side.
+    if len(existing_entities) < 2 and len(recovery_candidates) >= 2:
+        existing_entities = recovery_candidates[:6]
         semantic["comparison_entities"] = list(existing_entities)
         recovered = True
 
@@ -284,6 +274,10 @@ def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool
     model_reading = semantic.get("model_reading")
     if isinstance(model_reading, dict):
         value = model_reading.get("comparison_entity_count")
+        if isinstance(value, int):
+            raw_model_count = value
+    if raw_model_count is None:
+        value = semantic.get("raw_model_comparison_entity_count")
         if isinstance(value, int):
             raw_model_count = value
 
@@ -304,9 +298,9 @@ def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool
             fields=fields,
         )
 
-        # A multi-entity decision has no singular academic subject.  Keep
-        # scalar state, but remove one-sided identity/filter residue that could
-        # bias all claim searches back to the first programme/faculty.
+        # A multi-entity decision has no singular academic subject. Keep scalar
+        # state, but remove one-sided identity/filter residue that could bias
+        # all claim searches back to the first programme/faculty.
         plan_entities = getattr(plan, "entities", None)
         if isinstance(plan_entities, dict):
             plan.entities = {
@@ -335,14 +329,9 @@ def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool
     semantic["comparison_projection_diagnostics"] = {
         "operation": "compare",
         "raw_model_comparison_entity_count": raw_model_count,
-        "semantic_entity_count_before_projection": len(
-            [
-                str(value).strip()
-                for value in (semantic.get("comparison_entities") or [])[:6]
-                if str(value or "").strip()
-            ]
-        ) if not recovered else len(existing_entities),
-        "explicit_corpus_entity_count": len(explicit_entities),
+        "semantic_entity_count_before_projection": semantic_entity_count_before,
+        "explicit_corpus_entity_count": explicit_entity_count,
+        "compatible_recovery_entity_count": len(recovery_candidates),
         "final_comparison_entity_count": len(existing_entities),
         "requested_comparison_field_count": len(fields),
         "plan_claim_count_before": claims_before,
@@ -358,7 +347,7 @@ def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool
 
 
 def _project_subject(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
-    # Comparison is a coherent multi-entity semantic decision.  It must never
+    # Comparison is a coherent multi-entity semantic decision. It must never
     # pass through the singular-subject bridge below, even if legacy state or
     # ``entities`` still contains one programme/faculty.
     if _project_comparison(plan, frame, semantic):
