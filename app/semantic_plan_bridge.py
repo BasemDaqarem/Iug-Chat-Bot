@@ -87,7 +87,12 @@ def _recovery_candidates(
     question: str,
     existing_entities: list[str],
 ) -> tuple[list[str], int]:
-    """Compatible current-turn identities that may fill a missing compare side."""
+    """Exactly two compatible identities safe enough to fill a compare pair.
+
+    More than two same-kind names can represent a genuine three-way comparison
+    or merely contextual entities. Selecting their discourse roles would be
+    language interpretation, so deterministic recovery deliberately abstains.
+    """
     mentions = explicit_corpus_entities(question, limit=6)
     if not mentions:
         return [], 0
@@ -98,18 +103,16 @@ def _recovery_candidates(
     }
     if len(existing_kinds) == 1:
         wanted_kind = next(iter(existing_kinds))
-        return (
-            [
-                str(item["value"])
-                for item in mentions
-                if item.get("kind") == wanted_kind
-            ],
-            len(mentions),
-        )
+        compatible = [
+            str(item["value"])
+            for item in mentions
+            if item.get("kind") == wanted_kind
+        ]
+        return (compatible if len(compatible) == 2 else []), len(mentions)
 
     if not existing_entities:
         mention_kinds = {item.get("kind") for item in mentions if item.get("kind")}
-        if len(mention_kinds) == 1 and len(mentions) >= 2:
+        if len(mention_kinds) == 1 and len(mentions) == 2:
             return [str(item["value"]) for item in mentions], len(mentions)
 
     # Mixed-kind comparison roles are language meaning. Do not guess them.
@@ -218,8 +221,8 @@ def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[st
     candidates, explicit_count = _recovery_candidates(question, existing_entities)
     recovered = False
 
-    if before_count < 2 and len(candidates) >= 2:
-        existing_entities = candidates[:6]
+    if before_count < 2 and len(candidates) == 2:
+        existing_entities = list(candidates)
         semantic["comparison_entities"] = list(existing_entities)
         recovered = True
 
