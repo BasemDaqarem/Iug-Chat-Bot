@@ -7,6 +7,9 @@ Semantic remains the language authority. This contract does two narrow things:
    parser left partially open, expose the remaining canonical registration
    fields instead of turning that harmless residual into a blocking question.
 
+A reference already resolved by the runtime contract as a concept or result set
+is not an academic-entity reference and must not be reinterpreted here.
+
 No global threshold is lowered, no phrase/regex intent list is added, assistant
 prose is never state authority, and no extra LLM/retrieval/reranker call exists.
 """
@@ -84,15 +87,39 @@ def _anchor_key(state: dict, anchor: str) -> str:
     return "faculty" if "كليه" in normalize_arabic(anchor) else "program"
 
 
+def _runtime_reference_resolution(semantic: dict) -> dict[str, Any]:
+    runtime = semantic.get("semantic_runtime_contract")
+    if not isinstance(runtime, dict):
+        return {}
+    reference = runtime.get("reference_resolution")
+    return dict(reference) if isinstance(reference, dict) else {}
+
+
 def _validated_reference(
     semantic: dict,
     *,
     question: str,
     recent_dialogue: list[dict],
 ) -> dict | None:
-    """Resolve semantic anaphora against exactly one validated prior anchor."""
-    if str(semantic.get("reference_target") or "") == "result_set":
+    """Resolve semantic anaphora against exactly one validated prior anchor.
+
+    This calibration only owns academic *entity* anaphora. A concept/result-set
+    reference resolved by a later semantic authority is already closed meaning;
+    falling back to an older academic anchor would change the user's referent.
+    """
+    reference_target = str(semantic.get("reference_target") or "").strip()
+    if reference_target in {"concept", "result_set"}:
         return None
+
+    runtime_reference = _runtime_reference_resolution(semantic)
+    runtime_kind = str(runtime_reference.get("kind") or "").strip()
+    runtime_source = str(runtime_reference.get("source") or "").strip()
+    if (
+        runtime_kind in {"concept", "result_set"}
+        and runtime_source in {"validated_active_reference", "corpus_validation"}
+    ):
+        return None
+
     state = semantic_rag_mod._latest_reference_state(recent_dialogue)
     anchor = str(state.get("value") or "").strip()
     if not anchor or state.get("ambiguous"):
