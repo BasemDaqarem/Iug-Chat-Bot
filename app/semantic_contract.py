@@ -66,10 +66,12 @@ _PROMPT_ADDENDUM = """
 - إذا احتاج السؤال للسياق، حل المرجع إلى كيان صريح من
   semantic_context_contract.valid_history_anchors. لا تضع عبارة الإحالة نفسها
   داخل entities أو claims[].entity.
-- semantic_context_contract.current_canonical_subjects هي كل الكيانات الأكاديمية
-  التي تعرّف عليها corpus vocabulary صراحةً في الدور الحالي وبترتيب ظهورها.
-  عند operation=compare حافظ على جميع هذه الأطراف في comparison_entities ولا
-  تختزلها إلى current_canonical_subject أو إلى طرف واحد.
+- semantic_context_contract.current_canonical_subjects قائمة مرشحين لهويات
+  أكاديمية تعرّف عليها corpus vocabulary صراحةً في الدور الحالي وبترتيب ظهورها.
+  هي دليل هوية وليست قراراً بأن كل عنصر فيها طرف للطلب. عند operation=compare
+  حدّد أطراف المقارنة من معنى السؤال نفسه، ثم حافظ على كل الأطراف الفعلية ولا
+  تختزلها إلى طرف واحد. الكلية الأب أو كيان سياقي مذكور مع التخصص لا يصبح طرفاً
+  للمقارنة لمجرد وجوده في هذه القائمة.
 - إذا وفر semantic_context_contract.current_canonical_subject كياناً مفرداً، فهو
   اسم canonical مستخرج من vocabulary مبني من corpus ويجب تفضيله على alias السطحي.
   هذا المفتاح المفرد يكون null عندما يحتوي الدور الحالي أكثر من كيان صريح.
@@ -191,13 +193,12 @@ def _summary_subjects(
         if candidate and candidate not in found:
             found.append(candidate)
 
-    # Current-turn corpus identity is mechanical state, not language inference.
-    # Keep every explicit subject so a genuine multi-entity turn becomes a
-    # history ambiguity barrier instead of silently persisting just one side.
-    for item in explicit_corpus_entities(user_text):
-        explicit = (str(item["value"]), item.get("kind"))
-        if explicit not in found:
-            found.append(explicit)
+    # Preserve the pre-existing history-anchor behavior. Multi-entity current
+    # candidates are supplied to the semantic model separately in _context_pack;
+    # they must not silently change how historical anchors are selected.
+    explicit = _subject_from_question(user_text)
+    if explicit and explicit not in found:
+        found.append(explicit)
     return found
 
 
