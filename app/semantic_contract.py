@@ -1,13 +1,13 @@
 """Semantic contract between the 120B interpreter and deterministic RAG code.
 
-The semantic LLM owns language understanding.  Deterministic code validates that
+The semantic LLM owns language understanding. Deterministic code validates that
 understanding against user-authored context and the corpus-derived name
 vocabulary, but it must not replace a valid semantic subject with a stale
 historical anchor.
 
 This layer is intentionally installed as a narrow wrapper around
 ``run_semantic_planner`` so it can be evaluated on the diagnostic branch without
-rewriting the retrieval pipeline.  It adds no LLM calls.
+rewriting the retrieval pipeline. It adds no LLM calls.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ _TEXTUAL_ENTITY_KEYS = ("faculty", "program", "department", "person_role")
 _ALLOWED_CONTEXT_MODES = {
     "independent", "followup", "correction", "assistant_reference", "ambiguous",
 }
+_REFERENCE_CONTEXTS = {"followup", "correction", "assistant_reference"}
 _REFERENCE_TOKENS = {
     normalize_arabic(value)
     for value in {
@@ -34,6 +35,7 @@ _REFERENCE_TOKENS = {
         "عنده", "عندها", "عندهم", "نفسه", "نفسها", "نفسهم",
         "اللي", "يلي", "السابق", "السابقة", "المذكور", "المذكورة",
         "جوابك", "جوابه", "جوابها", "جوابي", "عددهم", "عددها",
+        "عنهم", "بينهم", "الاثنين", "الإثنين",
     }
 }
 _CATEGORY_TOKENS = {
@@ -72,6 +74,11 @@ _PROMPT_ADDENDUM = """
   حدّد أطراف المقارنة من معنى السؤال نفسه، ثم حافظ على كل الأطراف الفعلية ولا
   تختزلها إلى طرف واحد. الكلية الأب أو كيان سياقي مذكور مع التخصص لا يصبح طرفاً
   للمقارنة لمجرد وجوده في هذه القائمة.
+- semantic_context_contract.active_comparison إن وُجد فهو حالة مقارنة منظّمة
+  مأخوذة من أدوار user السابقة بعد تحقق corpus، وليس من نص assistant. عند دور
+  تابع مثل «عنهم/بينهم/الاثنين» يجوز ربط comparison_entities بهذه الحالة إذا
+  كان معنى الدور الحالي استمراراً للمقارنة. لا تُحيِ مقارنة قديمة بعد انتقال
+  المستخدم إلى موضوع مستقل جديد.
 - إذا وفر semantic_context_contract.current_canonical_subject كياناً مفرداً، فهو
   اسم canonical مستخرج من vocabulary مبني من corpus ويجب تفضيله على alias السطحي.
   هذا المفتاح المفرد يكون null عندما يحتوي الدور الحالي أكثر من كيان صريح.
@@ -130,6 +137,20 @@ def _vocabulary_subject(surface: Any) -> tuple[str, str | None] | None:
     return official, vocabulary.kind_of(canonical)
 
 
+def _same_academic_identity(left: Any, right: Any) -> bool:
+    left_value = _vocabulary_subject(left)
+    right_value = _vocabulary_subject(right)
+    if left_value and right_value:
+        vocabulary = name_vocabulary.installed()
+        return vocabulary.resolve(left_value[0]) == vocabulary.resolve(right_value[0])
+    return normalize_arabic(str(left or "")) == normalize_arabic(str(right or ""))
+
+
+def _canonical_academic_identity(value: Any) -> str | None:
+    candidate = _vocabulary_subject(value)
+    return candidate[0] if candidate else None
+
+
 def _invalid_reference_surface(value: Any) -> bool:
     text = _bounded(value, 200)
     if not text:
@@ -176,6 +197,53 @@ def _subject_from_question(question: str) -> tuple[str, str | None] | None:
         return None
     resolved = vocabulary.resolve(canonical)
     return canonical, vocabulary.kind_of(resolved) if resolved else None
+
+
+def _comparison_state_from_summary(summary: Any) -> list[str]:
+    """Read only corpus-valid multi-entity state emitted for a prior user turn."""
+    if not isinstance(summary, dict) or str(summary.get("operation") or "") != "compare":
+        return []
+    values: list[Any] = []
+    state = summary.get("comparison_state")
+    if isinstance(state, dict):
+        values.extend(state.get("entities") or [])
+    values.extend(summary.get("comparison_entities") or [])
+    if not values:
+        values.extend(summary.get("entity_candidates") or [])
+        values.extend(
+            item.get("entity")
+            for item in (summary.get("claims") or [])
+            if isinstance(item, dict) and item.get("entity")
+        )
+    result: list[str] = []
+    for value in values:
+        canonical = _canonical_academic_identity(value)
+        if canonical and not any(_same_academic_identity(canonical, old) for old in result):
+            result.append(canonical)
+    return result if len(result) >= 2 else []
+
+
+def _latest_comparison_state(recent_dialogue: Any) -> dict[str, Any] | None:
+    """Newest validated comparison state, stopped by an independent user turn."""
+    distance = 0
+    for item in reversed(recent_dialogue or []):
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        distance += 1
+        summary = item.get("planning_summary") or {}
+        entities = _comparison_state_from_summary(summary)
+        if entities:
+            return {
+                "entities": entities,
+                "turn_distance": distance,
+                "source": "validated_user_planning_summary",
+            }
+        if isinstance(summary, dict) and summary:
+            context_mode = str(summary.get("context_mode") or "")
+            operation = str(summary.get("operation") or "")
+            if operation != "compare" and context_mode == "independent":
+                break
+    return None
 
 
 def _summary_subjects(
@@ -262,7 +330,7 @@ def _model_subject(
 ) -> tuple[str, str | None, str] | None:
     allow_history = _question_needs_reference(question) or str(
         parsed.get("context_mode") or ""
-    ) in {"followup", "correction", "assistant_reference"}
+    ) in _REFERENCE_CONTEXTS
 
     def validate(value: Any) -> tuple[str, str | None, str] | None:
         current = _grounded_subject(value, reference_texts=[question])
@@ -299,6 +367,80 @@ def _model_subject(
         if candidate:
             return candidate
     return None
+
+
+def _validated_comparison_entities(
+    parsed: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    question: str,
+    recent_dialogue: Any,
+) -> tuple[list[str], str | None]:
+    """Validate model comparison sides against current text or prior user state."""
+    operation = str(parsed.get("operation") or result.get("operation") or "")
+    if operation != "compare":
+        return [], None
+    if str(parsed.get("decision") or result.get("decision") or "") == "clarify":
+        return [], None
+    if parsed.get("needs_clarification") or result.get("needs_clarification"):
+        return [], None
+
+    raw_values = [
+        _bounded(value, 200)
+        for value in (
+            parsed.get("comparison_entities")
+            or result.get("comparison_entities")
+            or []
+        )[:6]
+        if _bounded(value, 200)
+    ]
+    if len(raw_values) < 2:
+        return [], None
+
+    current_mentions = [
+        str(item["value"])
+        for item in explicit_corpus_entities(question, limit=6)
+    ]
+    context_mode = str(parsed.get("context_mode") or result.get("context_mode") or "")
+    history_state = (
+        _latest_comparison_state(recent_dialogue)
+        if context_mode in _REFERENCE_CONTEXTS
+        else None
+    )
+    history_entities = list((history_state or {}).get("entities") or [])
+
+    resolved: list[str] = []
+    sources: set[str] = set()
+    for raw in raw_values:
+        canonical = _canonical_academic_identity(raw)
+        if not canonical:
+            return [], None
+        current_match = next((
+            value for value in current_mentions
+            if _same_academic_identity(value, canonical)
+        ), None)
+        if current_match:
+            resolved.append(_canonical_academic_identity(current_match) or current_match)
+            sources.add("current")
+            continue
+        history_match = next((
+            value for value in history_entities
+            if _same_academic_identity(value, canonical)
+        ), None)
+        if history_match:
+            resolved.append(history_match)
+            sources.add("history")
+            continue
+        return [], None
+
+    unique: list[str] = []
+    for value in resolved:
+        if not any(_same_academic_identity(value, old) for old in unique):
+            unique.append(value)
+    if len(unique) < 2:
+        return [], None
+    source = "current" if sources == {"current"} else "validated_history"
+    return unique, source
 
 
 def _entity_key(
@@ -394,7 +536,7 @@ def _apply_subject(
     if source == "history":
         result["context_mode"] = (
             raw_context
-            if raw_context in {"followup", "correction", "assistant_reference"}
+            if raw_context in _REFERENCE_CONTEXTS
             else "followup"
         )
     elif raw_context in _ALLOWED_CONTEXT_MODES:
@@ -455,6 +597,7 @@ def _context_pack(
         if len(current_entities) == 1 else None
     )
     anchors = _valid_history_anchors(recent_dialogue)
+    active_comparison = _latest_comparison_state(recent_dialogue)
     return {
         "current_canonical_subject": (
             {"value": current[0], "kind": current[1]} if current else None
@@ -465,8 +608,9 @@ def _context_pack(
         ],
         "current_canonical_subject_count": len(current_entities),
         "valid_history_anchors": anchors,
+        "active_comparison": active_comparison,
         "reference_required": _question_needs_reference(question),
-        "contract_version": "semantic-contract-v2-multi-entity-current-turn",
+        "contract_version": "semantic-contract-v3-comparison-history",
     }
 
 
@@ -510,6 +654,15 @@ def _reconcile(
     recent_dialogue: Any,
 ) -> dict[str, Any]:
     _strip_invalid_entities(result)
+
+    comparison_entities, comparison_source = _validated_comparison_entities(
+        parsed,
+        result,
+        question=question,
+        recent_dialogue=recent_dialogue,
+    )
+    if comparison_entities:
+        result["comparison_entities"] = comparison_entities
 
     reference_texts = [question]
     reference_texts.extend(
@@ -558,7 +711,7 @@ def _reconcile(
 
     current_entity_count = len(explicit_corpus_entities(question))
     result["semantic_contract"] = {
-        "version": "semantic-contract-v2-multi-entity-current-turn",
+        "version": "semantic-contract-v3-comparison-history",
         "action": source,
         "reference_required": _question_needs_reference(question),
         "current_canonical_subject": bool(current),
@@ -566,6 +719,9 @@ def _reconcile(
         "model_subject_valid": bool(model),
         "model_grounding_source": model_grounding_source,
         "valid_history_anchor_count": len(anchors),
+        "active_comparison_available": bool(_latest_comparison_state(recent_dialogue)),
+        "comparison_entity_count": len(comparison_entities),
+        "comparison_grounding_source": comparison_source,
         "subject_kind": subject[1] if subject else None,
     }
     return result
@@ -612,5 +768,7 @@ def install_semantic_contract(chatbot_module: Any) -> None:
 __all__ = [
     "install_semantic_contract",
     "_valid_history_anchors",
+    "_latest_comparison_state",
+    "_validated_comparison_entities",
     "_invalid_reference_surface",
 ]
