@@ -27,6 +27,7 @@ from app.semantic_plan_bridge import install_semantic_plan_bridge
 from app.semantic_runtime_contract import install_semantic_runtime_contract
 from app.semantic_set_contract import install_semantic_set_contract
 from app.semantic_slot_contract import install_semantic_slot_contract
+from app.stage3_reliability_contract import install_stage3_reliability_contract
 from app.tokens import InvalidTokenError
 from app.rbac import Principal, Role
 
@@ -40,13 +41,16 @@ from app.rbac import Principal, Role
 # outside-university routing invariants. Exact transcript recall is installed
 # after those semantic/runtime contracts: Semantic selects the conversation
 # operation, then stored conversation state is copied verbatim without a second
-# answer LLM. Diagnostics wrap the final effective result.
+# answer LLM. Stage-3 reliability then enforces incomplete-set and degree/field
+# evidence invariants without another model call. Diagnostics wrap the final
+# effective result.
 install_semantic_contract(chatbot_mod)
 install_semantic_plan_bridge(chatbot_mod)
 install_semantic_set_contract(chatbot_mod)
 install_semantic_slot_contract(chatbot_mod)
 install_semantic_runtime_contract(chatbot_mod)
 install_conversation_history_contract(chatbot_mod)
+install_stage3_reliability_contract(chatbot_mod)
 install_semantic_planner_diagnostics(chatbot_mod)
 
 _chat_limiter = RateLimiter(config.RATE_LIMIT_CHAT_PER_MIN)
