@@ -186,10 +186,11 @@ def _pending_request(summary: dict[str, Any]) -> dict[str, Any] | None:
     if isinstance(pending, dict) and pending.get("requested_fields"):
         return dict(pending)
 
-    # Backward-compatible bridge for turns created immediately before this
-    # contract was deployed.  A bare scalar may refine the immediately prior
-    # structured request, but only when that request has concrete non-general
-    # fields.  No assistant text is consulted.
+    # Safety first: never reinterpret an ordinary completed turn as pending.
+    # The compatibility form is accepted only when the stored semantic summary
+    # explicitly says the immediately preceding turn still needed clarification.
+    if summary.get("needs_clarification") is not True:
+        return None
     fields = [
         str(value)
         for value in (summary.get("requested_fields") or [])
@@ -203,7 +204,7 @@ def _pending_request(summary: dict[str, Any]) -> dict[str, Any] | None:
         "operation": str(summary.get("operation") or "lookup"),
         "entities": dict(summary.get("entities") or {}),
         "entity_candidates": list(summary.get("entity_candidates") or []),
-        "source": "validated_previous_planning_state",
+        "source": "validated_previous_pending_state",
     }
 
 
@@ -333,7 +334,7 @@ def install_clarification_continuity_contract(chatbot_module: Any) -> None:
                 planning["clarification_resume"] = {
                     "filled_slot": "degree_level",
                     "requested_fields": fields,
-                    "source": "validated_previous_planning_state",
+                    "source": "validated_previous_pending_state",
                 }
             retrieval.record_trace({
                 "scope": "clarification_continuity",
