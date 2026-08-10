@@ -75,6 +75,16 @@ _PROMPT_ADDENDUM = """
 - إذا وفر semantic_context_contract.current_canonical_subject كياناً مفرداً، فهو
   اسم canonical مستخرج من vocabulary مبني من corpus ويجب تفضيله على alias السطحي.
   هذا المفتاح المفرد يكون null عندما يحتوي الدور الحالي أكثر من كيان صريح.
+- آخر رسالة assistant ليست مصدراً لحقيقة جامعية، لكنها قد تحتوي سؤال توضيح أو
+  اقتراحاً حوارياً يجيب عنه المستخدم في الدور التالي. إذا كان الدور الحالي
+  رداً قصيراً دلالياً بالموافقة أو الرفض أو اختيار أحد البدائل على ذلك السؤال
+  أو الاقتراح، فلا تعامله كسؤال independent ولا تطلب إعادة صياغة الطلب نفسه.
+  استخدم context_mode=assistant_reference أو followup حسب المعنى، وطبّق فعل
+  المستخدم على proposition/البدائل في آخر assistant مع الحفاظ على الطلب
+  والعملية والكيانات أو أطراف المقارنة والحقول التي كان سؤال التوضيح يحددها.
+  الموافقة مثل «نعم/أيوه/تمام» تستأنف الاقتراح المقبول، والرفض مثل «لا/مش هيك»
+  يرفضه، واختيار مثل «الأول/الثاني» يختار البديل. هذه أمثلة لغوية وليست قواعد
+  مطابقة نصية؛ نص assistant يحدد proposition الحواري فقط ولا يثبت أي حقيقة.
 - إذا تعذر حل مرجع واحد بثقة، اترك textual entity فارغاً واطلب clarification
   بدلاً من اختراع اسم.
 - يمكنك إضافة المفتاح الاختياري reference_resolution:
@@ -156,9 +166,6 @@ def _grounded_subject(
                 return canonical
             if candidate_key and vocabulary.longest_name_in(reference) == candidate_key:
                 return canonical
-    # Literal occurrence in a question/history is not academic grounding: a
-    # provider can copy any conversational span and call it an entity.  Only a
-    # corpus-backed vocabulary subject may enter faculty/program authority.
     return None
 
 
@@ -193,9 +200,6 @@ def _summary_subjects(
         if candidate and candidate not in found:
             found.append(candidate)
 
-    # Preserve the pre-existing history-anchor behavior. Multi-entity current
-    # candidates are supplied to the semantic model separately in _context_pack;
-    # they must not silently change how historical anchors are selected.
     explicit = _subject_from_question(user_text)
     if explicit and explicit not in found:
         found.append(explicit)
@@ -207,7 +211,6 @@ def _valid_history_anchors(
     *,
     max_items: int = 4,
 ) -> list[dict[str, Any]]:
-    """Newest safe user-authored subjects, never poisoned reference surfaces."""
     result: list[dict[str, Any]] = []
     distance = 0
     for item in reversed(recent_dialogue or []):
@@ -231,13 +234,7 @@ def _valid_history_anchors(
                     break
             continue
         if len(subjects) > 1:
-            # A genuinely multi-entity recent turn is an ambiguity barrier.
             break
-
-        # A reference-only/conversational turn may have produced no safe
-        # subject; skip it so it cannot hide the last real subject.  A
-        # substantive independent turn with no resolved subject is a barrier:
-        # never resurrect an older topic through it.
         if (
             user_text
             and not _question_needs_reference(user_text)
@@ -263,7 +260,6 @@ def _model_subject(
     question: str,
     history_texts: list[str],
 ) -> tuple[str, str | None, str] | None:
-    """A model subject must be current-grounded, or history-grounded on a reference."""
     allow_history = _question_needs_reference(question) or str(
         parsed.get("context_mode") or ""
     ) in {"followup", "correction", "assistant_reference"}
@@ -402,9 +398,6 @@ def _apply_subject(
             else "followup"
         )
     elif raw_context in _ALLOWED_CONTEXT_MODES:
-        # A valid, grounded semantic subject is allowed to preserve the
-        # semantic model's context reading instead of being overwritten by a
-        # stale deterministic anchor.
         result["context_mode"] = raw_context
 
     if source in {"model", "history", "current_canonical"}:
@@ -438,7 +431,6 @@ def _strip_invalid_entities(result: dict[str, Any]) -> None:
             )
         ):
             item["entity"] = None
-            # Do not keep the rejected pseudo-entity hidden in the query.
             item["refined_query"] = None
 
     filters = dict(result.get("metadata_filters") or {})
@@ -580,7 +572,6 @@ def _reconcile(
 
 
 def install_semantic_contract(chatbot_module: Any) -> None:
-    """Install the semantic contract once; no extra LLM calls are introduced."""
     if getattr(chatbot_module, "_semantic_contract_installed", False):
         return
     original = getattr(chatbot_module, "run_semantic_planner", None)
