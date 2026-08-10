@@ -17,6 +17,7 @@ import json
 from typing import Any
 
 from app import name_vocabulary, query_rewrite
+from app.entity_mentions import explicit_corpus_entities
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -65,8 +66,13 @@ _PROMPT_ADDENDUM = """
 - إذا احتاج السؤال للسياق، حل المرجع إلى كيان صريح من
   semantic_context_contract.valid_history_anchors. لا تضع عبارة الإحالة نفسها
   داخل entities أو claims[].entity.
-- إذا وفر semantic_context_contract.current_canonical_subject كياناً، فهو اسم
-  canonical مستخرج من vocabulary مبني من corpus ويجب تفضيله على alias السطحي.
+- semantic_context_contract.current_canonical_subjects هي كل الكيانات الأكاديمية
+  التي تعرّف عليها corpus vocabulary صراحةً في الدور الحالي وبترتيب ظهورها.
+  عند operation=compare حافظ على جميع هذه الأطراف في comparison_entities ولا
+  تختزلها إلى current_canonical_subject أو إلى طرف واحد.
+- إذا وفر semantic_context_contract.current_canonical_subject كياناً مفرداً، فهو
+  اسم canonical مستخرج من vocabulary مبني من corpus ويجب تفضيله على alias السطحي.
+  هذا المفتاح المفرد يكون null عندما يحتوي الدور الحالي أكثر من كيان صريح.
 - إذا تعذر حل مرجع واحد بثقة، اترك textual entity فارغاً واطلب clarification
   بدلاً من اختراع اسم.
 - يمكنك إضافة المفتاح الاختياري reference_resolution:
@@ -185,9 +191,13 @@ def _summary_subjects(
         if candidate and candidate not in found:
             found.append(candidate)
 
-    explicit = _subject_from_question(user_text)
-    if explicit and explicit not in found:
-        found.append(explicit)
+    # Current-turn corpus identity is mechanical state, not language inference.
+    # Keep every explicit subject so a genuine multi-entity turn becomes a
+    # history ambiguity barrier instead of silently persisting just one side.
+    for item in explicit_corpus_entities(user_text):
+        explicit = (str(item["value"]), item.get("kind"))
+        if explicit not in found:
+            found.append(explicit)
     return found
 
 
@@ -446,15 +456,24 @@ def _context_pack(
     question: str,
     recent_dialogue: Any,
 ) -> dict[str, Any]:
-    current = _subject_from_question(question)
+    current_entities = explicit_corpus_entities(question)
+    current = (
+        (str(current_entities[0]["value"]), current_entities[0].get("kind"))
+        if len(current_entities) == 1 else None
+    )
     anchors = _valid_history_anchors(recent_dialogue)
     return {
         "current_canonical_subject": (
             {"value": current[0], "kind": current[1]} if current else None
         ),
+        "current_canonical_subjects": [
+            {"value": str(item["value"]), "kind": item.get("kind")}
+            for item in current_entities
+        ],
+        "current_canonical_subject_count": len(current_entities),
         "valid_history_anchors": anchors,
         "reference_required": _question_needs_reference(question),
-        "contract_version": "semantic-contract-v1",
+        "contract_version": "semantic-contract-v2-multi-entity-current-turn",
     }
 
 
@@ -544,11 +563,13 @@ def _reconcile(
             parsed=parsed,
         )
 
+    current_entity_count = len(explicit_corpus_entities(question))
     result["semantic_contract"] = {
-        "version": "semantic-contract-v1",
+        "version": "semantic-contract-v2-multi-entity-current-turn",
         "action": source,
         "reference_required": _question_needs_reference(question),
         "current_canonical_subject": bool(current),
+        "current_canonical_subject_count": current_entity_count,
         "model_subject_valid": bool(model),
         "model_grounding_source": model_grounding_source,
         "valid_history_anchor_count": len(anchors),
