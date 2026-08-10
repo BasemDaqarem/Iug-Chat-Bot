@@ -1152,24 +1152,38 @@ def _latest_active_result_set(recent_dialogue: Any) -> dict[str, Any] | None:
     return None
 
 
-def _result_set_operation(question: str, fallback: str = "list") -> str:
+def _result_set_operation(
+    question: str,
+    fallback: str = "list",
+    *,
+    validated_active_set: bool = False,
+) -> str:
+    """Resolve a set operation without turning tokens into a semantic parser.
+
+    A coherent Semantic operation remains authoritative by default.  The two
+    bounded token shapes below may correct it only after the referenced set's
+    structured members/count/completeness have been validated.  This matters
+    when the model calls ``في غيرهم؟`` a count request: the verified state
+    proves the referent, while the bounded phrase proves the set operation.
+    """
+    tokens = set(tokenize(_norm(question)))
+    if validated_active_set:
+        if tokens & _RESULT_SET_COUNT_TOKENS:
+            return "count"
+        if (
+            tokens & _RESULT_SET_EXHAUSTIVENESS_TOKENS
+            or (
+                tokens & _RESULT_SET_EXCLUSIVITY_TOKENS
+                and tokens & _RESULT_SET_DEMONSTRATIVE_TOKENS
+            )
+            or query_rewrite.asks_if_prior_admission_options_are_exhaustive(
+                question
+            )
+        ):
+            return "exhaustiveness"
     if fallback in {"count", "exhaustiveness"}:
         return fallback
-    tokens = set(tokenize(_norm(question)))
-    if tokens & _RESULT_SET_COUNT_TOKENS:
-        return "count"
-    if (
-        tokens & _RESULT_SET_EXHAUSTIVENESS_TOKENS
-        or (
-            tokens & _RESULT_SET_EXCLUSIVITY_TOKENS
-            and tokens & _RESULT_SET_DEMONSTRATIVE_TOKENS
-        )
-        or query_rewrite.asks_if_prior_admission_options_are_exhaustive(
-            question
-        )
-    ):
-        return "exhaustiveness"
-    return "list" if fallback != "count" else fallback
+    return "list"
 
 
 def _result_set_query(active: dict[str, Any], operation: str) -> str:
@@ -1223,7 +1237,9 @@ def _apply_referenced_result_set(
         if not _is_result_set_reference(question):
             return None
     operation = _result_set_operation(
-        question, semantic_operation or "list"
+        question,
+        semantic_operation or "list",
+        validated_active_set=_validated_active_result_set(active),
     )
     current_fields = _requested_fields(semantic, include_general=True)
     specific_fields = current_fields - {"general"}

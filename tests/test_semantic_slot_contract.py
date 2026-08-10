@@ -864,7 +864,72 @@ def test_fresh_result_set_phrase_does_not_manufacture_exhaustiveness():
 def test_bounded_verified_set_exhaustiveness_phrases_share_one_operation(
     question,
 ):
-    assert _result_set_operation(question, "list") == "exhaustiveness"
+    assert _result_set_operation(
+        question, "list", validated_active_set=True
+    ) == "exhaustiveness"
+
+
+def test_bounded_verified_exhaustiveness_corrects_semantic_count_mismatch():
+    recent_dialogue = [{
+        "role": "user",
+        "text": "ما البرامج المناسبة لمعدلي؟",
+        "planning_summary": {
+            "active_result_set": {
+                "field": "programs",
+                "kind": "eligible_programs",
+                "filters": {
+                    "rate": 100.0,
+                    "branch": "أدبي",
+                    "degree_level": "bachelor",
+                },
+                "members": [{
+                    "faculty": "كلية الآداب",
+                    "program": "اللغة العربية",
+                }],
+                "unique_count": 1,
+                "completeness_verified": False,
+                "collection_semantics": "filtered_partial_set",
+                "source": "shared_eligibility_evaluator",
+            }
+        },
+    }]
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "followup",
+        "operation": "count",
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entities": {},
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": None,
+            "answer_type": "count",
+            "confidence": 0.98,
+        }],
+        "needs_clarification": False,
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="في غيرهم؟",
+        recent_dialogue=recent_dialogue,
+    )
+
+    referenced = result["semantic_slot_contract"]["referenced_result_set"]
+    assert result["operation"] == "exhaustiveness"
+    assert result["expected_answer_type"] == "boolean"
+    assert referenced["operation"] == "exhaustiveness"
+    assert any(
+        item.get("field") == "operation"
+        and item.get("source") == "validated_active_reference"
+        and item.get("from") == "count"
+        and item.get("to") == "exhaustiveness"
+        and item.get("applied")
+        for item in result.get("semantic_overrides") or []
+    )
 
 
 def test_coherent_semantic_set_operation_precedes_lexical_fallback():

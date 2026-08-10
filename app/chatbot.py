@@ -234,15 +234,38 @@ def _verified_result_set_exhaustiveness_instruction(
     if not isinstance(active, dict) or active.get("operation") != "exhaustiveness":
         return None
     structured = getattr(plan, "verified_result_set", None)
-    structured_complete = bool(
+    structured_state = bool(
         isinstance(structured, dict)
         and structured.get("kind") == "eligible_programs"
-        and structured.get("completeness_verified")
+    )
+    structured_complete = bool(
+        structured_state and structured.get("completeness_verified")
     )
     legacy_complete = any(
         str(chunk).startswith("[مجموعة قبول مهيكلة كاملة|eligible_programs]")
         for chunk in evidence_chunks
     )
+    if structured_state and not structured_complete:
+        member_count = structured.get("unique_count")
+        if not isinstance(member_count, int):
+            members = structured.get("members")
+            member_count = len(members) if isinstance(members, list) else 0
+        indeterminate_count = structured.get("indeterminate_program_count")
+        if not isinstance(indeterminate_count, int):
+            indeterminate_count = 0
+        unevaluated_count = structured.get("unevaluated_program_count")
+        if not isinstance(unevaluated_count, int):
+            unevaluated_count = 0
+        return (
+            "السائل يسأل هل توجد تخصصات أخرى خارج مجموعة الأهلية السابقة. "
+            "حالة المجموعة المهيكلة نفسها غير مكتملة، لذلك لا يجوز الجزم بنعم أو لا، "
+            "ولا يجوز إعادة تعداد البرامج أو إضافة برامج من المقاطع السردية. "
+            f"أجب مباشرة بأن المجموعة تحتوي على {member_count} تخصصًا مؤكّد الأهلية، "
+            "لكن لا يمكن التحقق من وجود تخصصات مطابقة أخرى أو نفيها لأن اكتمال القواعد "
+            f"غير متحقق: {indeterminate_count} برنامجًا غير محسوم و"
+            f"{unevaluated_count} برنامجًا بلا قاعدة مهيكلة كافية. "
+            "لا تصف المجموعة بأنها كاملة، ولا تغيّر القيود، ولا تحوّل السؤال إلى طلب عدّ أو قائمة."
+        )
     if not structured_complete and not legacy_complete:
         return None
     return (

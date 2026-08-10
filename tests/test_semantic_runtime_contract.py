@@ -413,6 +413,39 @@ def test_exhaustiveness_instruction_uses_structured_state_not_rendered_arabic():
     assert "لا توجد تخصصات أخرى مطابقة خارجها" in instruction
 
 
+def test_incomplete_structured_set_blocks_false_exhaustiveness_claim():
+    plan = SimpleNamespace(
+        referenced_result_set={
+            "field": "programs",
+            "kind": "eligible_programs",
+            "operation": "exhaustiveness",
+        },
+        verified_result_set={
+            "field": "programs",
+            "kind": "eligible_programs",
+            "members": [
+                {"program": f"برنامج {number}"}
+                for number in range(46)
+            ],
+            "unique_count": 46,
+            "completeness_verified": False,
+            "indeterminate_program_count": 4,
+            "unevaluated_program_count": 2,
+        },
+    )
+
+    instruction = _verified_result_set_exhaustiveness_instruction(
+        plan, ["not an eligibility rendering"]
+    )
+
+    assert instruction is not None
+    assert "لا يجوز الجزم بنعم أو لا" in instruction
+    assert "46 تخصصًا مؤكّد الأهلية" in instruction
+    assert "4 برنامجًا غير محسوم" in instruction
+    assert "2 برنامجًا بلا قاعدة مهيكلة كافية" in instruction
+    assert "لا تصف المجموعة بأنها كاملة" in instruction
+
+
 def test_guest_conversation_namespace_is_part_of_turn_plan_cache_identity(
     monkeypatch,
 ):
