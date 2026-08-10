@@ -3,20 +3,18 @@
 ``semantic_contract`` validates/canonicalizes the language model's subject.
 The legacy ``_apply_semantic_plan`` still re-grounds model entities against the
 literal current query and therefore can discard a valid canonical alias or keep
-a stale deterministic subject.  This bridge runs *after* that legacy merge and
-only projects a subject that already passed the semantic contract.
+a stale deterministic subject. This bridge runs around that legacy merge and
+projects only contract-validated identity.
 
-It does not call an LLM, choose evidence, or invent a subject.  Its authority is
-limited to replacing the plan's subject/reference and appending the validated
-canonical subject to deterministic retrieval queries.  For an accepted semantic
-comparison it also preserves every compatible corpus-backed entity explicitly
-named in the current user turn, so a multi-entity decision cannot collapse back
-to one subject during projection.
+For comparisons the bridge does not implement a second QueryPlan builder. It
+only restores corpus-backed current-turn sides that went missing from the
+semantic structure, completes the semantic field × entity matrix, then lets the
+existing ``_apply_semantic_plan`` execute it. No LLM call or answer text is
+added here.
 """
 
 from __future__ import annotations
 
-from copy import copy
 from functools import wraps
 from typing import Any
 
@@ -58,14 +56,6 @@ def _append_subject(query: Any, subject: str, *, limit: int = 1200) -> str:
     return f"{text} — {subject}"[:limit]
 
 
-def _explicit_comparison_entities(question: str) -> list[str]:
-    """Compatibility helper returning all corpus-backed current-turn names."""
-    return [
-        str(item["value"])
-        for item in explicit_corpus_entities(question, limit=6)
-    ]
-
-
 def _same_entity(left: Any, right: Any) -> bool:
     vocabulary = name_vocabulary.installed()
     left_text = str(left or "").strip()
@@ -85,20 +75,19 @@ def _entity_kind(value: Any) -> str | None:
     return vocabulary.kind_of(canonical) if canonical else None
 
 
+def _explicit_comparison_entities(question: str) -> list[str]:
+    """Compatibility view over the single corpus-identity resolver."""
+    return [
+        str(item["value"])
+        for item in explicit_corpus_entities(question, limit=6)
+    ]
+
+
 def _recovery_candidates(
     question: str,
     existing_entities: list[str],
 ) -> tuple[list[str], int]:
-    """Current-turn identities safe enough to repair a missing compare side.
-
-    When the semantic output already names one side, only corpus entities of
-    that same kind may fill a missing side. This prevents a containing faculty
-    named in prose from becoming a third comparison target beside two programs.
-    With zero semantic sides, recovery is allowed only when the current turn
-    contains at least two entities and all recognised entities share one known
-    kind. Mixed-kind comparisons remain semantic decisions and are never
-    guessed here.
-    """
+    """Compatible current-turn identities that may fill a missing compare side."""
     mentions = explicit_corpus_entities(question, limit=6)
     if not mentions:
         return [], 0
@@ -109,22 +98,25 @@ def _recovery_candidates(
     }
     if len(existing_kinds) == 1:
         wanted_kind = next(iter(existing_kinds))
-        compatible = [
-            str(item["value"])
-            for item in mentions
-            if item.get("kind") == wanted_kind
-        ]
-        return compatible, len(mentions)
+        return (
+            [
+                str(item["value"])
+                for item in mentions
+                if item.get("kind") == wanted_kind
+            ],
+            len(mentions),
+        )
 
     if not existing_entities:
         mention_kinds = {item.get("kind") for item in mentions if item.get("kind")}
         if len(mention_kinds) == 1 and len(mentions) >= 2:
             return [str(item["value"]) for item in mentions], len(mentions)
 
+    # Mixed-kind comparison roles are language meaning. Do not guess them.
     return [], len(mentions)
 
 
-def _comparison_fields(semantic: dict[str, Any], plan: Any) -> list[str]:
+def _comparison_fields(semantic: dict[str, Any]) -> list[str]:
     fields = [
         str(value).strip()
         for value in (semantic.get("requested_fields") or [])
@@ -138,27 +130,44 @@ def _comparison_fields(semantic: dict[str, Any], plan: Any) -> list[str]:
             and str(item.get("canonical_field") or "").strip()
             and str(item.get("canonical_field") or "").strip() != "general"
         ]
-    if not fields:
-        fields = [
-            str(getattr(claim, "canonical_field", "") or "").strip()
-            for claim in (getattr(plan, "claims", None) or [])
-            if str(getattr(claim, "canonical_field", "") or "").strip()
-            and str(getattr(claim, "canonical_field", "") or "").strip() != "general"
-        ]
     return list(dict.fromkeys(fields))
 
 
-def _expand_semantic_comparison_claims(
+def _matrix_complete(
+    claims: list[dict[str, Any]],
+    *,
+    fields: list[str],
+    entities: list[str],
+) -> bool:
+    for field_name in fields:
+        for entity in entities:
+            if not any(
+                str(item.get("canonical_field") or "") == field_name
+                and item.get("entity")
+                and _same_entity(item.get("entity"), entity)
+                for item in claims
+            ):
+                return False
+    return True
+
+
+def _complete_comparison_claim_matrix(
     semantic: dict[str, Any],
     *,
     entities: list[str],
-    fields: list[str],
     question: str,
 ) -> None:
+    fields = _comparison_fields(semantic)
+    if not fields:
+        return
     existing = [
-        item for item in (semantic.get("claims") or [])
+        dict(item)
+        for item in (semantic.get("claims") or [])
         if isinstance(item, dict)
     ]
+    if _matrix_complete(existing, fields=fields, entities=entities):
+        return
+
     expanded: list[dict[str, Any]] = []
     for field_name in fields:
         templates = [
@@ -175,9 +184,7 @@ def _expand_semantic_comparison_claims(
             item = dict(template or {})
             item["canonical_field"] = field_name
             item["entity"] = entity
-            item["surface_text"] = str(
-                item.get("surface_text") or question
-            )[:500]
+            item["surface_text"] = str(item.get("surface_text") or question)[:500]
             item["answer_type"] = str(item.get("answer_type") or "text")[:60]
             try:
                 confidence = float(item.get("confidence") or 0)
@@ -185,7 +192,9 @@ def _expand_semantic_comparison_claims(
                 confidence = 0.0
             item["confidence"] = max(confidence, 0.9)
             item["refined_query"] = _append_subject(
-                item.get("refined_query") or semantic.get("standalone_query") or question,
+                item.get("refined_query")
+                or semantic.get("standalone_query")
+                or question,
                 entity,
                 limit=600,
             )
@@ -194,81 +203,33 @@ def _expand_semantic_comparison_claims(
         semantic["claims"] = expanded
 
 
-def _expand_plan_comparison_claims(
-    plan: Any,
-    *,
-    entities: list[str],
-    fields: list[str],
-) -> None:
-    existing = list(getattr(plan, "claims", None) or [])
-    comparison_fields = set(fields)
-    unrelated = [
-        claim for claim in existing
-        if str(getattr(claim, "canonical_field", "") or "") not in comparison_fields
-    ]
-    expanded = []
-    next_id = len(unrelated) + 1
-    for field_name in fields:
-        templates = [
-            claim for claim in existing
-            if str(getattr(claim, "canonical_field", "") or "") == field_name
-        ]
-        if not templates:
-            continue
-        for index, entity in enumerate(entities):
-            template = next((
-                claim for claim in templates
-                if getattr(claim, "entity", None)
-                and _same_entity(getattr(claim, "entity", None), entity)
-            ), None)
-            if template is None:
-                template = templates[min(index, len(templates) - 1)]
-            claim = copy(template)
-            if hasattr(claim, "claim_id"):
-                claim.claim_id = f"claim_{next_id}"
-            next_id += 1
-            claim.entity = entity
-            if hasattr(claim, "retrieval_query"):
-                claim.retrieval_query = _append_subject(
-                    getattr(claim, "retrieval_query", ""), entity, limit=600
-                )
-            if hasattr(claim, "resolution_source"):
-                claim.resolution_source = "current_explicit_corpus_comparison"
-            if hasattr(claim, "confidence"):
-                try:
-                    claim.confidence = max(float(claim.confidence or 0), 0.9)
-                except (TypeError, ValueError):
-                    claim.confidence = 0.9
-            expanded.append(claim)
-    if expanded:
-        plan.claims = [*unrelated, *expanded]
-
-
-def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool:
-    """Preserve a semantic comparison without letting projection pick one side."""
+def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[str, Any] | None:
+    """Repair only the structure of an already-accepted semantic comparison."""
     if str(semantic.get("operation") or "") != "compare":
-        return False
+        return None
 
     existing_entities = [
         str(value).strip()
         for value in (semantic.get("comparison_entities") or [])[:6]
         if str(value or "").strip()
     ]
-    semantic_entity_count_before = len(existing_entities)
+    before_count = len(existing_entities)
     question = str(getattr(plan, "original_question", "") or "")
-    recovery_candidates, explicit_entity_count = _recovery_candidates(
-        question, existing_entities
-    )
+    candidates, explicit_count = _recovery_candidates(question, existing_entities)
     recovered = False
 
-    # Recovery is deliberately narrow: semantic meaning already says compare,
-    # and the current user turn itself must contain at least two compatible
-    # names that the loaded corpus recognises. No history, keyword guess, or
-    # answer text can manufacture a comparison side.
-    if len(existing_entities) < 2 and len(recovery_candidates) >= 2:
-        existing_entities = recovery_candidates[:6]
+    if before_count < 2 and len(candidates) >= 2:
+        existing_entities = candidates[:6]
         semantic["comparison_entities"] = list(existing_entities)
         recovered = True
+
+    semantic_claim_count_before = len(semantic.get("claims") or [])
+    if len(existing_entities) >= 2:
+        _complete_comparison_claim_matrix(
+            semantic,
+            entities=existing_entities,
+            question=question,
+        )
 
     raw_model_count = None
     model_reading = semantic.get("model_reading")
@@ -281,76 +242,29 @@ def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool
         if isinstance(value, int):
             raw_model_count = value
 
-    claims_before = len(getattr(plan, "claims", None) or [])
-    semantic_claims_before = len(semantic.get("claims") or [])
-    fields = _comparison_fields(semantic, plan)
-
-    if len(existing_entities) >= 2 and fields:
-        _expand_semantic_comparison_claims(
-            semantic,
-            entities=existing_entities,
-            fields=fields,
-            question=question,
-        )
-        _expand_plan_comparison_claims(
-            plan,
-            entities=existing_entities,
-            fields=fields,
-        )
-
-        # A multi-entity decision has no singular academic subject. Keep scalar
-        # state, but remove one-sided identity/filter residue that could bias
-        # all claim searches back to the first programme/faculty.
-        plan_entities = getattr(plan, "entities", None)
-        if isinstance(plan_entities, dict):
-            plan.entities = {
-                key: value for key, value in plan_entities.items()
-                if key not in _TEXTUAL_ENTITY_KEYS
-            }
-        semantic_entities = semantic.get("entities")
-        if isinstance(semantic_entities, dict):
-            semantic["entities"] = {
-                key: value for key, value in semantic_entities.items()
-                if key not in _TEXTUAL_ENTITY_KEYS
-            }
-        semantic_filters = semantic.get("metadata_filters")
-        if isinstance(semantic_filters, dict):
-            semantic["metadata_filters"] = {
-                key: value for key, value in semantic_filters.items()
-                if key not in {"faculty", "program"}
-            }
-        plan_filters = getattr(plan, "semantic_metadata_filters", None)
-        if isinstance(plan_filters, dict):
-            plan.semantic_metadata_filters = {
-                key: value for key, value in plan_filters.items()
-                if key not in {"faculty", "program"}
-            }
-
-    semantic["comparison_projection_diagnostics"] = {
+    diagnostics = {
         "operation": "compare",
         "raw_model_comparison_entity_count": raw_model_count,
-        "semantic_entity_count_before_projection": semantic_entity_count_before,
-        "explicit_corpus_entity_count": explicit_entity_count,
-        "compatible_recovery_entity_count": len(recovery_candidates),
+        "semantic_entity_count_before_projection": before_count,
+        "explicit_corpus_entity_count": explicit_count,
+        "compatible_recovery_entity_count": len(candidates),
         "final_comparison_entity_count": len(existing_entities),
-        "requested_comparison_field_count": len(fields),
-        "plan_claim_count_before": claims_before,
-        "plan_claim_count_after": len(getattr(plan, "claims", None) or []),
-        "semantic_claim_count_before": semantic_claims_before,
+        "requested_comparison_field_count": len(_comparison_fields(semantic)),
+        "semantic_claim_count_before": semantic_claim_count_before,
         "semantic_claim_count_after": len(semantic.get("claims") or []),
         "recovery_applied": recovered,
         "recovery_source": (
             "current_explicit_corpus_validation" if recovered else "semantic"
         ),
     }
-    return True
+    semantic["comparison_projection_diagnostics"] = diagnostics
+    return diagnostics
 
 
 def _project_subject(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
-    # Comparison is a coherent multi-entity semantic decision. It must never
-    # pass through the singular-subject bridge below, even if legacy state or
-    # ``entities`` still contains one programme/faculty.
-    if _project_comparison(plan, frame, semantic):
+    # A compare decision owns multiple subjects; the singular bridge must never
+    # overwrite its field × entity claims with one academic subject.
+    if str(semantic.get("operation") or "") == "compare":
         return
 
     found = _subject(semantic)
@@ -443,6 +357,15 @@ def _project_subject(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
         plan.requires_clarification = False
 
 
+def _project_comparison(plan: Any, frame: Any, semantic: dict[str, Any]) -> bool:
+    """Testable compatibility entrypoint for comparison structural repair."""
+    diagnostics = _prepare_comparison_semantic(plan, semantic)
+    if diagnostics is None:
+        return False
+    diagnostics["plan_claim_count_before"] = len(getattr(plan, "claims", None) or [])
+    return True
+
+
 def install_semantic_plan_bridge(chatbot_module: Any) -> None:
     """Install once on ``IUGChatbot._apply_semantic_plan``."""
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
@@ -456,13 +379,26 @@ def install_semantic_plan_bridge(chatbot_module: Any) -> None:
 
     @wraps(original)
     def wrapped(plan, frame, semantic, *, min_confidence=0.82):
+        diagnostics = None
+        if isinstance(semantic, dict):
+            diagnostics = _prepare_comparison_semantic(plan, semantic)
+            if diagnostics is not None:
+                diagnostics["plan_claim_count_before"] = len(
+                    getattr(plan, "claims", None) or []
+                )
+
         applied = original(
             plan,
             frame,
             semantic,
             min_confidence=min_confidence,
         )
-        if isinstance(semantic, dict):
+
+        if diagnostics is not None:
+            diagnostics["plan_claim_count_after"] = len(
+                getattr(plan, "claims", None) or []
+            )
+        elif isinstance(semantic, dict):
             _project_subject(plan, frame, semantic)
         return applied
 
@@ -473,6 +409,7 @@ def install_semantic_plan_bridge(chatbot_module: Any) -> None:
 __all__ = [
     "install_semantic_plan_bridge",
     "_explicit_comparison_entities",
+    "_prepare_comparison_semantic",
     "_project_comparison",
     "_project_subject",
 ]
