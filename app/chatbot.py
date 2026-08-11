@@ -4640,7 +4640,7 @@ class IUGChatbot:
 إذا كانت كلية من القائمة السابقة بلا سجل مطابق فاذكر أن اسم عميدها غير وارد.
 """
         if not safety_directive and asked_level:
-            _level_names = {"bachelor": "البكالوريوس", "masters": "الماجستير",
+            _level_names = {"bachelor": "البكالوريوس", "diploma": "الدبلوم", "masters": "الماجستير",
                             "phd": "الدكتوراه"}
             system += (f"\nالسائل يسأل عن مرحلة {_level_names[asked_level]} تحديداً —"
                        " لا تجب عن مرحلة أكاديمية أخرى إلا إن طلبها صراحة.\n")
