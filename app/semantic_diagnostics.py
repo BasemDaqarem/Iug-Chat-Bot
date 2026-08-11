@@ -28,6 +28,7 @@ _TRACE_KEYS = (
     "effective_reading",
     "authority_diagnostics",
     "semantic_input_context",
+    "comparison_projection_diagnostics",
 )
 
 
@@ -59,6 +60,17 @@ def _entity_fingerprints(values: Any) -> dict[str, dict[str, Any]]:
         if fp:
             result[str(key)] = fp
     return result
+
+
+def _comparison_entity_summary(values: Any) -> dict[str, Any]:
+    if not isinstance(values, list):
+        return {"count": 0, "entities": []}
+    entities = []
+    for value in values[:6]:
+        fp = _fingerprint(value)
+        if fp:
+            entities.append(fp)
+    return {"count": len(entities), "entities": entities}
 
 
 def _claim_summary(values: Any) -> list[dict[str, Any]]:
@@ -155,6 +167,7 @@ def _model_reading(parsed: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(confidence, dict):
         confidence = {}
     direct_answer = str(parsed.get("direct_answer") or "").strip()
+    comparison = _comparison_entity_summary(parsed.get("comparison_entities"))
     return {
         "decision": parsed.get("decision"),
         "scope": parsed.get("scope"),
@@ -170,6 +183,8 @@ def _model_reading(parsed: dict[str, Any]) -> dict[str, Any]:
             str(key): value for key, value in confidence.items()
         },
         "entities": _entity_fingerprints(parsed.get("entities")),
+        "comparison_entity_count": comparison["count"],
+        "comparison_entities": comparison["entities"],
         "standalone_query": _fingerprint(parsed.get("standalone_query")),
         "claims": _claim_summary(parsed.get("claims")),
         "unresolved_clause_count": len(parsed.get("unresolved_clauses") or []),
@@ -220,6 +235,7 @@ def _effective_reading(result: Any) -> dict[str, Any]:
                 "entity_roles", "expected_answer_type", "needs_clarification",
             )
         }
+    comparison = _comparison_entity_summary(result.get("comparison_entities"))
     return {
         "status": result.get("status"),
         "decision": result.get("decision"),
@@ -232,6 +248,8 @@ def _effective_reading(result: Any) -> dict[str, Any]:
         "requested_fields": list(result.get("requested_fields") or [])[:24],
         "needs_clarification": bool(result.get("needs_clarification")),
         "entities": _entity_fingerprints(result.get("entities")),
+        "comparison_entity_count": comparison["count"],
+        "comparison_entities": comparison["entities"],
         "standalone_query": _fingerprint(result.get("standalone_query")),
         "claims": _claim_summary(result.get("claims")),
         "unresolved_clause_count": len(result.get("unresolved_clauses") or []),
@@ -474,7 +492,6 @@ def install_semantic_planner_diagnostics(chatbot_module: Any) -> None:
             return result
 
         deterministic = _deterministic_reading(deterministic_plan)
-        effective = _effective_reading(result)
         try:
             parsed = _extract_json(raw_holder.get("raw", ""))
             model = _model_reading(parsed)
@@ -483,6 +500,14 @@ def install_semantic_planner_diagnostics(chatbot_module: Any) -> None:
             model = {}
             parse_error = type(exc).__name__
 
+        # Add the raw count before the live plan bridge may need it. The value
+        # is structural only; entity text remains HMAC-fingerprinted in logs.
+        if isinstance(model.get("comparison_entity_count"), int):
+            result["raw_model_comparison_entity_count"] = model[
+                "comparison_entity_count"
+            ]
+
+        effective = _effective_reading(result)
         result["model_reading"] = model
         result["deterministic_reading"] = deterministic
         result["effective_reading"] = effective

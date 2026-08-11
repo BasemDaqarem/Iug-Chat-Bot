@@ -21,7 +21,7 @@ from typing import Iterable
 PROJECT_TEAM = (
     {"name": "المهندس باسم حمدي دقارم", "email": "basemdaqarem1@gmail.com"},
     {"name": "المهندس نزار يوسف القرم", "email": "nizaryousef01@gmail.com"},
-    {"name": "المهندس عبد الله شحادة", "email": None},
+    {"name": "المهندس عبد الله شحادة", "email": "AbdullahShehada03@gmail.com"},
 )
 
 PROJECT_CREDITS = "\n".join([
