@@ -280,12 +280,25 @@ def _advantage_turn(prepared: dict[str, Any]) -> dict[str, Any] | None:
     plan = metadata.get("query_plan")
     if not isinstance(plan, dict):
         return None
-    operation = str(plan.get("operation") or "")
+    # ``operation`` and ``requested_fields`` are semantic decision fields.
+    # QueryPlan metadata intentionally does not duplicate them, so read the
+    # final planning summary first and retain the legacy fallback only for
+    # older prepared envelopes.
+    operation = str(
+        summary.get("operation") or plan.get("operation") or ""
+    )
     if operation not in _ALLOWED_OPERATIONS:
         return None
+    raw_fields = summary.get("requested_fields")
+    if not isinstance(raw_fields, (list, tuple, set)) or not raw_fields:
+        raw_fields = plan.get("requested_fields") or [
+            item.get("canonical_field")
+            for item in (plan.get("claims") or [])
+            if isinstance(item, dict)
+        ]
     fields = {
         str(value)
-        for value in (plan.get("requested_fields") or [])
+        for value in raw_fields
         if str(value)
     }
     if fields and fields - _ALLOWED_FIELDS:
