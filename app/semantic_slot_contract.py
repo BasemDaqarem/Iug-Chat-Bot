@@ -370,10 +370,11 @@ def _enforce_study_plan_link_semantics(
     if not query_rewrite.is_academic_study_plan_request(question):
         return None
     normalized_question = _norm(question)
-    question_tokens = set(tokenize(normalized_question))
-    current_fields = _requested_fields(semantic, include_general=True)
-    if "link" not in current_fields and "رابط" not in question_tokens:
-        return None
+    # Once the current wording itself proves an academic-plan resource, link
+    # is the requested field.  ``programs``/``documents`` returned by the
+    # model describe nouns in the sentence, not a competing user request.
+    # This invariant is intentionally name-agnostic and also covers course
+    # plans where no programme entity can be resolved.
 
     explicit_program_list = any(
         marker in normalized_question
@@ -422,6 +423,12 @@ def _enforce_study_plan_link_semantics(
         item for item in existing_claims
         if item.get("canonical_field") == "link"
     ), {})
+    semantic_program = _bounded(entities.get("program"), 240) or None
+    existing_program = next((
+        _bounded(item.get("entity"), 240)
+        for item in existing_claims
+        if item.get("entity")
+    ), None)
     try:
         confidence = max(
             float(semantic.get("confidence") or 0.0),
@@ -434,7 +441,12 @@ def _enforce_study_plan_link_semantics(
             link_template.get("surface_text") or question, 500,
         ),
         "canonical_field": "link",
-        "entity": program or _bounded(link_template.get("entity"), 240) or None,
+        "entity": (
+            program
+            or semantic_program
+            or _bounded(link_template.get("entity"), 240)
+            or existing_program
+        ),
         "answer_type": "exact_link",
         "confidence": max(confidence, _semantic_threshold()),
         "refined_query": _bounded(

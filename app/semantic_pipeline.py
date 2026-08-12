@@ -530,7 +530,9 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
         return
 
     planner = getattr(module, "run_semantic_planner", None)
-    if callable(planner):
+    if getattr(planner, "_semantic_pipeline_stage", None) == "planner":
+        registry["planner_installed"] = True
+    elif callable(planner):
         registry["planner_base"] = planner
 
         @wraps(planner)
@@ -571,11 +573,21 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
             result["final_semantic_decision"] = _decision_snapshot(result)
             return result
 
+        planned._semantic_pipeline_stage = "planner"
         module.run_semantic_planner = planned
+        registry["planner_installed"] = True
 
     chatbot_class = getattr(module, "IUGChatbot", None)
     apply = getattr(chatbot_class, "_apply_semantic_plan", None)
-    if callable(apply):
+    if getattr(apply, "_semantic_pipeline_stage", None) == "projection":
+        if (
+            chatbot_class is not None
+            and "_apply_semantic_plan" in chatbot_class.__dict__
+        ):
+            registry["apply_installed"] = True
+        else:
+            apply = getattr(apply, "_semantic_pipeline_base", apply)
+    if not registry.get("apply_installed") and callable(apply):
         registry["apply_base"] = apply
 
         @wraps(apply)
@@ -589,10 +601,15 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
                 min_confidence=min_confidence,
             )
 
+        projected._semantic_pipeline_stage = "projection"
+        projected._semantic_pipeline_base = apply
         chatbot_class._apply_semantic_plan = staticmethod(projected)
+        registry["apply_installed"] = True
 
     summary = getattr(module, "semantic_planning_summary", None)
-    if callable(summary):
+    if getattr(summary, "_semantic_pipeline_stage", None) == "summary":
+        registry["summary_installed"] = True
+    elif callable(summary):
         registry["summary_base"] = summary
 
         @wraps(summary)
@@ -601,10 +618,14 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
                 summary, semantic, set(registry["components"])
             )
 
+        summarized._semantic_pipeline_stage = "summary"
         module.semantic_planning_summary = summarized
+        registry["summary_installed"] = True
 
     merge = getattr(module, "merge_planning_summary", None)
-    if callable(merge):
+    if getattr(merge, "_semantic_pipeline_stage", None) == "merge":
+        registry["merge_installed"] = True
+    elif callable(merge):
         registry["merge_base"] = merge
 
         @wraps(merge)
@@ -616,7 +637,9 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
                 set(registry["components"]),
             )
 
+        merged._semantic_pipeline_stage = "merge"
         module.merge_planning_summary = merged
+        registry["merge_installed"] = True
 
     registry["installed"] = True
 

@@ -263,6 +263,11 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
     components = set(registry["components"])
 
     prepare = getattr(chatbot_class, "_prepare_all_files", None)
+    if getattr(prepare, "_rag_lifecycle_stage", None) == "prepare":
+        if "_prepare_all_files" in chatbot_class.__dict__:
+            registry["prepare_installed"] = True
+        else:
+            prepare = getattr(prepare, "_rag_lifecycle_base", prepare)
     if (
         not registry.get("prepare_installed")
         and callable(prepare)
@@ -286,10 +291,17 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
                 kwargs,
             )
 
+        prepared._rag_lifecycle_stage = "prepare"
+        prepared._rag_lifecycle_base = prepare
         chatbot_class._prepare_all_files = prepared
         registry["prepare_installed"] = True
 
     search = getattr(chatbot_class, "_search_claims_for_plan", None)
+    if getattr(search, "_rag_lifecycle_stage", None) == "search":
+        if "_search_claims_for_plan" in chatbot_class.__dict__:
+            registry["search_installed"] = True
+        else:
+            search = getattr(search, "_rag_lifecycle_base", search)
     if (
         not registry.get("search_installed")
         and callable(search)
@@ -308,10 +320,17 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
                 allowed_collections,
             )
 
+        searched._rag_lifecycle_stage = "search"
+        searched._rag_lifecycle_base = search
         chatbot_class._search_claims_for_plan = searched
         registry["search_installed"] = True
 
     generate = getattr(chatbot_class, "_generate_validated_answer", None)
+    if getattr(generate, "_rag_lifecycle_stage", None) == "generate":
+        if "_generate_validated_answer" in chatbot_class.__dict__:
+            registry["generate_installed"] = True
+        else:
+            generate = getattr(generate, "_rag_lifecycle_base", generate)
     if (
         not registry.get("generate_installed")
         and callable(generate)
@@ -334,10 +353,17 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
                 kwargs,
             )
 
+        generated._rag_lifecycle_stage = "generate"
+        generated._rag_lifecycle_base = generate
         chatbot_class._generate_validated_answer = generated
         registry["generate_installed"] = True
 
     trace = getattr(chatbot_class, "_build_trace_summary", None)
+    if getattr(trace, "_rag_lifecycle_stage", None) == "trace":
+        if "_build_trace_summary" in chatbot_class.__dict__:
+            registry["trace_installed"] = True
+        else:
+            trace = getattr(trace, "_rag_lifecycle_base", trace)
     if (
         not registry.get("trace_installed")
         and callable(trace)
@@ -351,6 +377,8 @@ def _install_once(module: Any, registry: dict[str, Any]) -> None:
                 trace, set(registry["components"]), bot, args, kwargs
             )
 
+        traced._rag_lifecycle_stage = "trace"
+        traced._rag_lifecycle_base = trace
         chatbot_class._build_trace_summary = traced
         registry["trace_installed"] = True
 

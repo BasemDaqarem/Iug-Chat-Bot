@@ -492,6 +492,7 @@ def _matching_evidence_indexes(
     entity_terms: list[str],
     *,
     require_all_entity_terms: bool = False,
+    require_entity: bool = False,
 ) -> list[int]:
     markers = _FIELD_MARKERS.get(field_name, (field_name,))
     matches = []
@@ -501,7 +502,10 @@ def _matching_evidence_indexes(
         if not _has_exact_value(field_name, item):
             continue
         # Source/privacy/general fields describe the evidence envelope itself.
-        needs_entity = field_name not in {"source", "privacy", "general"}
+        needs_entity = (
+            field_name not in {"source", "privacy", "general"}
+            or require_entity
+        )
         norm_item = normalize_arabic(item)
         if needs_entity and entity_terms:
             structured_fee_match = (
@@ -522,6 +526,17 @@ def _matching_evidence_indexes(
                 continue
         matches.append(index)
     return matches
+
+
+def _is_entity_bound_general_claim(plan: QueryPlan, claim: Any) -> bool:
+    """General comparison claims still require evidence for their own side."""
+    if (
+        str(getattr(claim, "canonical_field", "") or "") != "general"
+        or not str(getattr(claim, "entity", "") or "").strip()
+    ):
+        return False
+    answer_type = str(getattr(plan, "expected_answer_type", "") or "")
+    return answer_type in {"comparison", "comparison_advice"}
 
 
 _PROGRAM_IDENTITY_LEAVES = {
@@ -721,6 +736,9 @@ def build_evidence_map(
                     all_evidence,
                     claim_terms,
                     require_all_entity_terms=False,
+                    require_entity=_is_entity_bound_general_claim(
+                        plan, claim
+                    ),
                 )
                 matched_blob = normalize_arabic(
                     "\n".join(all_evidence[index] for index in indexes)
@@ -747,6 +765,9 @@ def build_evidence_map(
                             "fee", "admission_cutoff", "branch", "programs",
                             "scholarship_rate", "scholarship_retention",
                         }
+                    ),
+                    require_entity=_is_entity_bound_general_claim(
+                        plan, claim
                     ),
                 )
             relationship_unresolved = False
