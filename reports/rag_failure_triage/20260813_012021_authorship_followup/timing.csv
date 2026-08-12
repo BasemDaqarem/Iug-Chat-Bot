@@ -1,0 +1,4 @@
+turn,trace_id,outcome,embeddingprovider_calls,query_count,cache_hits,cache_misses,reranker_calls,reranker_total_ms,reranker_error_count,semantic_planner_calls,semantic_planner_total_ms,answer_generation_calls,answer_generation_total_ms,retrieval_wall_ms,answer_pipeline_wall_ms,total_external_services_ms,local_processing_ms,total_ms
+1,07636e72b75e4066b4cfc5dc66945bd8,correct_semantic_direct,1,1,0,1,0,0,0,1,3893,0,0,3996,1368,5260,104,5364
+2,0168e050eb844c2b91d62977402a3f3c,wrong_fallback_generation,2,2,0,2,1,1666,0,1,2336,1,3948,6196,5463,10928,731,11659
+3,5189fe527bbc4d538c6da2ea6ae85179,correct_university_team_details,2,2,0,2,0,0,0,1,3291,1,1795,5190,3097,7867,420,8287

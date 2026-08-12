@@ -23,6 +23,7 @@ from app.conversation_frame import (
     CONTEXT_MODES,
 )
 from app.semantic_contract import _valid_history_anchors
+from app.prompts import PROJECT_AUTHORSHIP_SUMMARY
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -695,6 +696,11 @@ def direct_answer_decision(
     code.  A rejected direct answer simply falls back to the normal pipeline.
     """
     reason = "eligible"
+    answer = _bounded_text(semantic.get("direct_answer"), max_chars)
+    # Project authorship is a benign code-owned identity policy.  It may
+    # override only stale/inherited university context; a university named in
+    # the current question still forces RAG for the documented team details.
+    project_authorship_answer = answer == PROJECT_AUTHORSHIP_SUMMARY
     # A question that names some other university is exactly the case the
     # planner's «outside_university» is for.  Answering «لا توجد معلومات في
     # ملفات الجامعة الإسلامية حول جامعة الأزهر» to a general question was this
@@ -721,13 +727,14 @@ def direct_answer_decision(
         ),
     ) < min_confidence:
         reason = "low_confidence"
-    elif university_context or claims_this_university:
+    elif claims_this_university:
+        reason = "university_context"
+    elif university_context and not project_authorship_answer:
         reason = "university_context"
     elif name_vocabulary.marker_hits(
         question, _DIRECT_HIGH_RISK_OR_LIVE_MARKERS
     ):
         reason = "live_or_high_risk"
-    answer = _bounded_text(semantic.get("direct_answer"), max_chars)
     if reason == "eligible" and not answer:
         reason = "empty_answer"
     return {
@@ -1040,8 +1047,15 @@ def run_semantic_planner(
 سؤال المستخدم عمّن طوّر أو صنع أو برمج أو أنشأ أو بنى أو صمّم هذا المساعد أو
 البوت هو استثناء ثابت لهوية المشروع، بأي صياغة عربية أو إنجليزية. اختر له
 scope=outside_university وanswer_mode=direct وdirect_answer_safety=benign_general،
-واكتب direct_answer حرفياً: «فريق تقني من مهندسي الجامعة الإسلامية». لا تذكر
+واكتب direct_answer حرفياً: «__PROJECT_AUTHORSHIP_SUMMARY__». لا تذكر
 OpenAI أو أي شركة أو مزوّد نموذج، ولا تنسب تطوير المساعد إلى النموذج اللغوي.
+إذا كان الدور الحالي إحالة قصيرة عامة مثل «مين هم؟» أو «من هم؟» وكان أحدث
+سؤال مستخدم ذي صلة عن مطوّري المساعد، فهي متابعة لهوية المشروع: أبقِ
+context_mode=followup واختر operation=conversation، وطبّق نفس direct_answer
+الحرفي أعلاه. لا تستنتج من الضمير اسم شركة أو مزوّد النموذج. أما إذا طلب
+المستخدم صراحةً تفاصيل فريق الجامعة بعبارة مثل «مين طورك من الجامعة؟» أو طلب
+أسماءهم أو وسائل التواصل، فاختر scope=university وanswer_mode=rag واترك
+direct_answer فارغاً كي تُسترجع تفاصيل الفريق الموثقة.
 
 حلل كل طلب في السؤال المركب إلى claim مستقل. حافظ على نية الطلب السابق عند
 التصحيح وغيّر الكيان أو القيد فقط. عبارة مثل «هذه الكلية» بعد ذكر كلية الهندسة
@@ -1155,6 +1169,9 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
 على صفات الأهلية المذكورة. مثال: «طالب امتياز وابن شهيد في كلية الهندسة»
 يبحث عن منحة الامتياز ومنحة ذوي الشهداء؛ لا يبحث عن «منح كلية الهندسة».
 """
+    system = system.replace(
+        "__PROJECT_AUTHORSHIP_SUMMARY__", PROJECT_AUTHORSHIP_SUMMARY
+    )
     catalog = [
         item for item in (source_catalog or []) if isinstance(item, dict)
     ][:80]
