@@ -248,8 +248,24 @@ def _explicit_rate(question: str) -> float | None:
 
 def _explicit_branch(question: str) -> str | None:
     tokens = set(tokenize(_norm(question)))
+    # Arabic conjunctions, prepositions and the definite article commonly
+    # attach to a value in follow-ups (e.g. «للأدبي»).  Compare branch aliases
+    # against safely de-cliticized token forms so the current constraint wins
+    # regardless of that surface grammar.
+    lexical_tokens = set(tokens)
+    pending = list(tokens)
+    while pending:
+        token = pending.pop()
+        for prefix in ("و", "ف", "ب", "ك", "ل", "ال"):
+            if not token.startswith(prefix):
+                continue
+            remainder = token[len(prefix):]
+            if len(remainder) < 3 or remainder in lexical_tokens:
+                continue
+            lexical_tokens.add(remainder)
+            pending.append(remainder)
     for marker, canonical in _BRANCH_ALIASES:
-        if _norm(marker) in tokens:
+        if _norm(marker) in lexical_tokens:
             return canonical
     return None
 
@@ -1451,17 +1467,25 @@ def _apply_referenced_result_set(
     current_fields = _requested_fields(semantic, include_general=True)
     specific_fields = current_fields - {"general"}
     normalized_question = _norm(question)
+    question_tokens = set(tokenize(normalized_question))
     constraint_result_set_reference = bool(
         _CONSTRAINT_CHANGE_REFERENCE_RE.search(normalized_question)
         or _RATE_REFERENCE_RE.search(normalized_question)
         or _DEGREE_REFERENCE_RE.search(normalized_question)
     )
+    cutoff_markers = (
+        "مفتاح", "مفاتيح", "تنسيق", "قبول", "نسبة", "نسب",
+        "معدل", "معدلات", "حد ادنى", "الحد الادنى", "حدود قبول",
+    )
     explicit_cutoff_request = bool(
-        any(marker in normalized_question for marker in (
-            "مفتاح", "مفاتيح", "تنسيق", "قبول", "نسبة", "نسب",
-            "معدل", "معدلات",
-            "حد ادنى", "الحد الادنى", "حدود قبول",
-        ))
+        any(
+            (
+                _norm(marker) in normalized_question
+                if " " in marker
+                else _norm(marker) in question_tokens
+            )
+            for marker in cutoff_markers
+        )
         and not constraint_result_set_reference
     )
     contextual_cutoff_noise = bool(

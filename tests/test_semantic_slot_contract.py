@@ -582,7 +582,18 @@ def test_explicit_current_rate_replaces_referenced_result_set_rate(question):
     assert "91%" not in result["standalone_query"]
 
 
-def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
+@pytest.mark.parametrize(
+    ("question", "expected_branch"),
+    [
+        ("ولو فرعي أدبي ونفس المعدل؟", "أدبي"),
+        ("طيب للفرع الأدبي؟", "أدبي"),
+        ("وبالنسبة للفرع الصناعي؟", "صناعي"),
+        ("فماذا عن الفرع الشرعي؟", "شرعي"),
+    ],
+)
+def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members(
+    question, expected_branch,
+):
     dialogue = [{
         "role": "user",
         "text": "معدلي 75 وفرعي علمي، شو التخصصات المناسبة؟",
@@ -615,6 +626,9 @@ def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
         "decision": "planned",
         "context_mode": "followup",
         "operation": "list",
+        "reference_target": "result_set",
+        "reference_confidence": 0.98,
+        "confidence": 0.98,
         "domains": ["programs", "admissions"],
         "requested_fields": ["programs", "admission_cutoff"],
         "entities": {},
@@ -627,20 +641,20 @@ def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
 
     result = reconcile_semantic_slots(
         semantic,
-        question="ولو فرعي أدبي ونفس المعدل؟",
+        question=question,
         recent_dialogue=dialogue,
     )
 
     active = result["semantic_slot_contract"]["referenced_result_set"]
     assert result["entities"]["rate"] == 75.0
-    assert result["entities"]["branch"] == "أدبي"
+    assert result["entities"]["branch"] == expected_branch
     assert active["filters"]["rate"] == 75.0
-    assert active["filters"]["branch"] == "أدبي"
+    assert active["filters"]["branch"] == expected_branch
     assert active["requires_recompute"] is True
     assert active["invalidated_by_current_constraints"] == ["branch"]
     assert "members" not in active
     assert "لمعدل 75%" in result["standalone_query"]
-    assert "للفرع أدبي" in result["standalone_query"]
+    assert f"للفرع {expected_branch}" in result["standalone_query"]
 
 
 @pytest.mark.parametrize(

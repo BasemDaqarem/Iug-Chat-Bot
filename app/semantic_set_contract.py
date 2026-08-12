@@ -570,7 +570,11 @@ def _reconcile_plan(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
             "", "general", "account_access"
         }
     }
-    effective_fields = claim_fields or fields
+    # Claims are retrieval units, while the applied Semantic fields describe
+    # the closed request as a whole.  A list request may legitimately be
+    # retrieved through a cutoff claim, so do not let the narrower QueryPlan
+    # claim shape erase another requested field (for example programs).
+    effective_fields = fields or claim_fields
     domains = list(dict.fromkeys(
         _FIELD_DOMAINS[field]
         for field in effective_fields

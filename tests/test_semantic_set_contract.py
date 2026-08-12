@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+from app.admissions import AdmissionFact
 from app.conversation_frame import ClaimRequirement, ConversationFrame, QueryPlan
 from app.semantic_set_contract import (
     _active_set_from_summary,
@@ -11,6 +12,7 @@ from app.semantic_set_contract import (
 from app.semantic_runtime_contract import (
     _enrich_prepared_active_result_set,
     _execute_bound_result_set_operation,
+    _filtered_eligible_program_set,
     _structured_answer_contract,
 )
 from app.semantic_slot_contract import reconcile_semantic_slots
@@ -94,6 +96,71 @@ def test_specific_semantic_count_supersedes_generic_deterministic_claim():
     assert plan.expected_answer_type == "number"
     assert plan.needs_reranking is False
     assert plan.needs_query_expansion is False
+
+
+def test_requested_program_field_survives_a_cutoff_retrieval_claim():
+    plan = _plan(
+        _claim(
+            field="admission_cutoff",
+            entity=None,
+            answer_type="list",
+        ),
+    )
+    plan.original_question = "معدلي 65 شو التخصصات المتاحة الي"
+    plan.entities = {"rate": 65.0, "degree_level": "bachelor"}
+    frame = ConversationFrame(
+        context_mode="independent",
+        intent="admissions",
+        requested_fields=["admission_cutoff", "programs"],
+        domains=["admissions"],
+    )
+    semantic = {
+        "status": "applied",
+        "operation": "list",
+        "requested_fields": ["admission_cutoff", "programs"],
+        "entities": {"rate": 65.0, "degree_level": "bachelor"},
+        "claims": [{
+            "canonical_field": "admission_cutoff",
+            "entity": None,
+            "answer_type": "list",
+        }],
+    }
+
+    _reconcile_plan(plan, frame, semantic)
+
+    assert {claim.canonical_field for claim in plan.claims} == {
+        "admission_cutoff",
+    }
+    assert set(plan.domains) == {"admissions", "programs"}
+    assert set(frame.requested_fields) == {
+        "admission_cutoff", "programs",
+    }
+    assert plan.is_list_question is True
+    assert "academic_program" in plan.preferred_record_types
+
+    fact = AdmissionFact(
+        faculty="كلية الآداب",
+        program="اللغة العربية",
+        degree="بكالوريوس",
+        branches=("أدبي",),
+        min_percentage=65.0,
+        source="academic_programs",
+        path="language-arabic.min_high_school_percentage",
+        effective_year="2026/2027",
+        doc_index=0,
+    )
+    bot = SimpleNamespace(
+        _uploaded=SimpleNamespace(
+            _admissions=SimpleNamespace(facts=(fact,))
+        )
+    )
+
+    evidence = _filtered_eligible_program_set(bot, plan, None)
+
+    assert evidence is not None
+    assert "اللغة العربية" in evidence
+    assert plan.verified_result_set["kind"] == "eligible_programs"
+    assert plan.verified_result_set["filters"]["rate"] == 65.0
 
 
 def test_active_set_summary_defaults_unqualified_program_set_to_bachelor():
