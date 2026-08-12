@@ -635,14 +635,20 @@ def _complete_program_set(
     faculty = ""
     if isinstance(entities, dict):
         faculty = str(entities.get("faculty") or "").strip()
-    if not faculty:
-        # A programme entity is not a request to enumerate a faculty catalogue.
+    explicit_degree = _degree_from_text(
+        str(getattr(plan, "original_question", "") or "")
+    )
+    if not faculty and not explicit_degree:
+        # Keep unscoped programme discovery on the ordinary retrieval path.
+        # A named faculty or an explicit academic degree is required before
+        # this resolver may claim that its structured catalogue is complete.
         return None
     scope = dict(getattr(claim, "scope", {}) or {})
     degree = (
-        scope.get("degree_level")
+        (explicit_degree if not faculty else None)
+        or scope.get("degree_level")
         or (entities.get("degree_level") if isinstance(entities, dict) else None)
-        or _degree_from_text(getattr(plan, "original_question", ""))
+        or explicit_degree
         or "bachelor"
     )
 
@@ -666,7 +672,7 @@ def _complete_program_set(
             if str(item.get("record_type") or "") != "academic_program":
                 continue
             actual_faculty = str(item.get("faculty") or "").strip()
-            if not _metadata_name_matches(faculty, actual_faculty):
+            if faculty and not _metadata_name_matches(faculty, actual_faculty):
                 continue
             actual_degree = str(item.get("degree_level") or "").strip()
             if degree and actual_degree and _normalized(actual_degree) != _normalized(degree):
@@ -679,7 +685,7 @@ def _complete_program_set(
             if not key or key in seen:
                 continue
             seen.add(key)
-            entries.append((program, collection, chunk))
+            entries.append((program, actual_faculty, collection))
             if collection not in sources:
                 sources.append(collection)
 
@@ -690,19 +696,19 @@ def _complete_program_set(
         "field": "programs",
         "kind": "program_catalog",
         "state_authority": "validated_structured_result_set",
-        "entity": faculty,
-        "entity_kind": "faculty",
+        "entity": faculty or None,
+        "entity_kind": "faculty" if faculty else None,
         "filters": {
-            "faculty": faculty,
+            **({"faculty": faculty} if faculty else {}),
             "degree_level": degree,
         },
         "members": [
             {
-                "faculty": faculty,
+                "faculty": actual_faculty,
                 "program": program,
                 "sources": [source],
             }
-            for program, source, _chunk in entries
+            for program, actual_faculty, source in entries
         ],
         "unique_count": len(entries),
         "completeness_verified": True,
@@ -720,11 +726,11 @@ def _complete_program_set(
     }.get(str(degree), str(degree or "غير محدد"))
     lines = [
         _COMPLETE_PROGRAM_HEADER,
-        f"الكلية: {faculty}",
+        *([f"الكلية: {faculty}"] if faculty else ["النطاق: جميع الكليات"]),
         f"المرحلة: {degree_label}",
         f"عدد البرامج الفريدة: {len(entries)}",
         "البرامج:",
-        *(f"- {program}" for program, _source, _chunk in entries),
+        *(f"- {program}" for program, _faculty, _source in entries),
     ]
     if sources:
         lines.append("المصادر المهيكلة: " + "، ".join(sources))

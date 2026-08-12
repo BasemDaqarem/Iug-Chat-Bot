@@ -157,6 +157,24 @@
 
   function scrollToEnd() { el.scroll.scrollTo({ top: el.scroll.scrollHeight, behavior: "smooth" }); }
 
+  const nextPaint = () => new Promise((resolve) => window.requestAnimationFrame(resolve));
+
+  async function appendAnswerProgressively(state, text, dots, maxFrames) {
+    const chars = Array.from(String(text || ""));
+    if (!chars.length) return;
+    if (!state.bubble) {
+      dots.remove();
+      state.bubble = bubble("", "bot");
+    }
+    const charsPerFrame = Math.max(1, Math.ceil(chars.length / maxFrames));
+    for (let start = 0; start < chars.length; start += charsPerFrame) {
+      state.full += chars.slice(start, start + charsPerFrame).join("");
+      state.bubble.innerHTML = renderMarkdown(state.full);
+      scrollToEnd();
+      if (start + charsPerFrame < chars.length) await nextPaint();
+    }
+  }
+
   if (showNewConversationNotice) {
     bubble("بدأت محادثة جديدة بسجل فارغ. يمكنك طرح سؤالك الآن.", "bot");
   }
@@ -217,8 +235,8 @@
     const dots = typing();
 
     try {
-      // Signed-in students get the token-by-token stream; guests use the
-      // plain endpoint (no token to stream under).
+      // Keep the existing transports: signed-in users use the server stream,
+      // while guests keep the history-aware plain endpoint.
       let completed = false;
       if (auth.token && role !== "guest") {
         completed = await streamAsk(question, dots);
@@ -268,24 +286,27 @@
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
-    let full = "", botBubble = null;
+    const state = { full: "", bubble: null };
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
-      full += decoder.decode(value, { stream: true });
-      if (!botBubble) { dots.remove(); botBubble = bubble("", "bot"); }
-      botBubble.innerHTML = renderMarkdown(full);
-      scrollToEnd();
+      await appendAnswerProgressively(
+        state,
+        decoder.decode(value, { stream: true }),
+        dots,
+        4
+      );
     }
-    if (!botBubble) {
+    await appendAnswerProgressively(state, decoder.decode(), dots, 4);
+    if (!state.bubble) {
       dots.remove();
       bubble("لم أستطع إيجاد إجابة.", "bot");
       return false;
     }
-    return Boolean(full.trim()) && !full.trim().startsWith("⚠️");
+    return Boolean(state.full.trim()) && !state.full.trim().startsWith("⚠️");
   }
 
-  // Non-stream fallback for guests.
+  // Non-stream transport for guests; its completed answer is painted progressively.
   // الزوار بلا جلسات على الخادم — نحمل آخر 5 أدوار محلياً ونرسلها مع كل
   // سؤال ليفهم البوت المتابعات («هل ممكن انقبل بالتمريض؟» بعد ذكر المعدل).
   const guestHistory = [];
@@ -318,7 +339,8 @@
     if (res.ok && data) {
       if (data.conversation_id) guestConversationId = data.conversation_id;
       const answer = data.answer || "لم أستطع إيجاد إجابة.";
-      bubble(answer, "bot");
+      const state = { full: "", bubble: null };
+      await appendAnswerProgressively(state, answer, dots, 24);
       guestHistory.push({ user: question, assistant: answer });
       if (guestHistory.length > 5) guestHistory.shift();
       return true;
