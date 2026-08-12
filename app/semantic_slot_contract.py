@@ -987,21 +987,27 @@ def _apply_field_authority(
     )
     if normalized_entity_dependency_failed:
         raw_reason = "unresolvable_academic_entity"
-    if normalized_reason is None:
+    raw_decision_explicitly_complete = bool(
+        raw_reason is None and "unresolved_clauses" in raw_model
+    )
+    if raw_decision_explicitly_complete:
+        # The provider decision owns language meaning when it is complete and
+        # coherent.  Entities and queries have already passed corpus/current-
+        # turn validation above, so choosing it as one unit is safer than a
+        # hybrid of raw fields and a downstream deterministic interpretation.
+        candidate = raw_candidate
+        candidate_fields = raw_fields
+        candidate_domains = raw_domains
+        candidate_claims = raw_claims
+        authority_basis = "validated_raw_semantic_decision"
+    elif normalized_reason is None:
+        # A normalized result is the compatibility path for provider output
+        # that omitted a defaultable component or needed safe canonicalization.
         candidate = normalized_candidate
         candidate_fields = normalized_fields
         candidate_domains = normalized_domains
         candidate_claims = normalized_claims
         authority_basis = "normalized_validated_semantic_result"
-    elif raw_reason is None:
-        # Compatibility fallback for a downstream normalized dimension that
-        # is internally contradictory.  Every entity and claim is still
-        # projected through the normalized/corpus validation above.
-        candidate = raw_candidate
-        candidate_fields = raw_fields
-        candidate_domains = raw_domains
-        candidate_claims = raw_claims
-        authority_basis = "validated_raw_dimension_fallback"
     else:
         candidate = None
         candidate_fields = []
@@ -2441,85 +2447,9 @@ def _capture_completion(completion: Any, raw_holder: dict[str, str]):
 def install_semantic_slot_contract(chatbot_module: Any) -> None:
     if getattr(chatbot_module, "_semantic_slot_contract_installed", False):
         return
-    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
-    if callable(original_planner):
-        @wraps(original_planner)
-        def planner_wrapped(*args, **kwargs):
-            raw_holder: dict[str, str] = {}
-            call_kwargs = dict(kwargs)
-            call_kwargs["completion"] = _capture_completion(
-                kwargs.get("completion"), raw_holder
-            )
-            result = original_planner(*args, **call_kwargs)
-            if isinstance(result, dict):
-                reconcile_semantic_slots(
-                    result,
-                    question=str(kwargs.get("question") or ""),
-                    raw_model=_extract_json(raw_holder.get("raw", "")),
-                    recent_dialogue=kwargs.get("recent_dialogue") or [],
-                )
-            return result
-        chatbot_module.run_semantic_planner = planner_wrapped
-    original_summary = getattr(chatbot_module, "semantic_planning_summary", None)
-    if callable(original_summary):
-        @wraps(original_summary)
-        def summary_wrapped(semantic):
-            summary = original_summary(semantic)
-            if not isinstance(summary, dict) or not isinstance(semantic, dict):
-                return summary
-            contract = semantic.get("semantic_slot_contract")
-            if not isinstance(contract, dict):
-                return summary
-            active = contract.get("active_result_set")
-            if isinstance(active, dict):
-                summary["active_result_set"] = dict(active)
-            elif not (
-                _requested_fields(semantic, include_general=True)
-                & {"programs", "faculties"}
-            ):
-                summary.pop("active_result_set", None)
-                summary.pop("active_set", None)
-            binding = contract.get("result_set_binding")
-            if isinstance(binding, dict):
-                summary["result_set_diagnostics"] = dict(binding)
-            return summary
-        chatbot_module.semantic_planning_summary = summary_wrapped
-    original_merge = getattr(chatbot_module, "merge_planning_summary", None)
-    if callable(original_merge):
-        @wraps(original_merge)
-        def merge_wrapped(deterministic, semantic):
-            merged = original_merge(deterministic, semantic)
-            if not isinstance(merged, dict):
-                return merged
-            for source in (semantic, deterministic):
-                if not isinstance(source, dict):
-                    continue
-                active = source.get("active_result_set")
-                if isinstance(active, dict):
-                    merged["active_result_set"] = dict(active)
-                    break
-            for source in (semantic, deterministic):
-                if not isinstance(source, dict):
-                    continue
-                diagnostics = source.get("result_set_diagnostics")
-                if isinstance(diagnostics, dict):
-                    merged["result_set_diagnostics"] = dict(diagnostics)
-                    break
-            return merged
-        chatbot_module.merge_planning_summary = merge_wrapped
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    if chatbot_class is not None:
-        original_apply = getattr(chatbot_class, "_apply_semantic_plan", None)
-        if callable(original_apply):
-            @wraps(original_apply)
-            def apply_wrapped(plan, frame, semantic, *, min_confidence=0.82):
-                applied = original_apply(
-                    plan, frame, semantic, min_confidence=min_confidence
-                )
-                if applied and isinstance(semantic, dict):
-                    _clear_stale_plan_slots(plan, frame, semantic)
-                return applied
-            chatbot_class._apply_semantic_plan = staticmethod(apply_wrapped)
+    from app.semantic_pipeline import register_semantic_component
+
+    register_semantic_component(chatbot_module, "slot")
     chatbot_module._semantic_slot_contract_installed = True
 
 

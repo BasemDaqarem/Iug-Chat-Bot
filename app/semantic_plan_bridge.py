@@ -536,69 +536,16 @@ def _attach_comparison_summary(summary: Any, semantic: Any) -> Any:
 
 
 def install_semantic_plan_bridge(chatbot_module: Any) -> None:
-    """Install after semantic_slot_contract so comparison state wins last."""
+    """Register comparison ownership in the single semantic pipeline."""
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
     if chatbot_class is None:
         return
     if getattr(chatbot_class, "_semantic_plan_bridge_installed", False):
         return
+    from app.semantic_pipeline import register_semantic_component
 
-    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
-    if callable(original_planner):
-        @wraps(original_planner)
-        def planner_wrapped(*args, **kwargs):
-            semantic = original_planner(*args, **kwargs)
-            if isinstance(semantic, dict):
-                _prepare_comparison_semantic(
-                    SimpleNamespace(
-                        original_question=str(kwargs.get("question") or "")
-                    ),
-                    semantic,
-                )
-            return semantic
-        chatbot_module.run_semantic_planner = planner_wrapped
+    register_semantic_component(chatbot_module, "comparison")
 
-    original_summary = getattr(chatbot_module, "semantic_planning_summary", None)
-    if callable(original_summary):
-        @wraps(original_summary)
-        def summary_wrapped(semantic):
-            return _attach_comparison_summary(original_summary(semantic), semantic)
-        chatbot_module.semantic_planning_summary = summary_wrapped
-
-    original = getattr(chatbot_class, "_apply_semantic_plan", None)
-    if not callable(original):
-        return
-
-    @wraps(original)
-    def wrapped(plan, frame, semantic, *, min_confidence=0.82):
-        diagnostics = None
-        if isinstance(semantic, dict):
-            diagnostics = _prepare_comparison_semantic(plan, semantic)
-            if diagnostics is not None:
-                diagnostics["plan_claim_count_before"] = len(
-                    getattr(plan, "claims", None) or []
-                )
-
-        applied = original(
-            plan,
-            frame,
-            semantic,
-            min_confidence=min_confidence,
-        )
-
-        if diagnostics is not None:
-            diagnostics["plan_claim_count_after_original"] = len(
-                getattr(plan, "claims", None) or []
-            )
-            _finalize_comparison_projection(plan, frame, semantic)
-            diagnostics["plan_claim_count_after"] = len(
-                getattr(plan, "claims", None) or []
-            )
-        elif isinstance(semantic, dict):
-            _project_subject(plan, frame, semantic)
-        return applied
-
-    chatbot_class._apply_semantic_plan = staticmethod(wrapped)
     chatbot_class._semantic_plan_bridge_installed = True
 
 

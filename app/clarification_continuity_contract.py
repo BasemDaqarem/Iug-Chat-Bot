@@ -255,12 +255,9 @@ def install_clarification_continuity_contract(chatbot_module: Any) -> None:
     if getattr(chatbot_module, "_clarification_continuity_contract_installed", False):
         return
 
-    original_summary = getattr(chatbot_module, "semantic_planning_summary", None)
-    if callable(original_summary):
-        @wraps(original_summary)
-        def summary_wrapped(semantic):
-            return _summary_with_pending(original_summary, semantic)
-        chatbot_module.semantic_planning_summary = summary_wrapped
+    from app.semantic_pipeline import register_semantic_component
+
+    register_semantic_component(chatbot_module, "clarification_continuity")
 
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
     original_prepare = getattr(chatbot_class, "_prepare_all_files", None)

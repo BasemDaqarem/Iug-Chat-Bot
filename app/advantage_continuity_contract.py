@@ -545,32 +545,9 @@ def install_advantage_continuity_contract(chatbot_module: Any) -> None:
     if getattr(chatbot_module, "_advantage_continuity_contract_installed", False):
         return
 
-    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
-    if callable(original_planner):
-        @wraps(original_planner)
-        def planner_wrapped(*args, **kwargs):
-            result = original_planner(*args, **kwargs)
-            if isinstance(result, dict):
-                return _calibrate_initial_advantage_semantic(result)
-            return result
-        chatbot_module.run_semantic_planner = planner_wrapped
+    from app.semantic_pipeline import register_semantic_component
 
-    original_merge = getattr(chatbot_module, "merge_planning_summary", None)
-    if callable(original_merge):
-        @wraps(original_merge)
-        def merge_wrapped(deterministic, semantic):
-            merged = original_merge(deterministic, semantic)
-            if not isinstance(merged, dict):
-                return merged
-            for source in (semantic, deterministic):
-                if not isinstance(source, dict):
-                    continue
-                state = _concept_state(source)
-                if state:
-                    merged["concept_result_set"] = state
-                    break
-            return merged
-        chatbot_module.merge_planning_summary = merge_wrapped
+    register_semantic_component(chatbot_module, "advantage")
 
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
     if chatbot_class is not None:

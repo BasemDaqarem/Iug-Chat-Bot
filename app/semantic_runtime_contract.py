@@ -1826,52 +1826,9 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
     if getattr(chatbot_module, "_semantic_runtime_contract_installed", False):
         return
 
-    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
-    if callable(original_planner):
-        @wraps(original_planner)
-        def planner_wrapped(*args, **kwargs):
-            result = original_planner(*args, **kwargs)
-            if isinstance(result, dict):
-                reconcile_runtime_semantics(
-                    result,
-                    question=str(kwargs.get("question") or ""),
-                    recent_dialogue=kwargs.get("recent_dialogue") or [],
-                    deterministic_plan=kwargs.get("deterministic_plan") or {},
-                )
-            return result
-        chatbot_module.run_semantic_planner = planner_wrapped
+    from app.semantic_pipeline import register_semantic_component
 
-    original_summary = getattr(chatbot_module, "semantic_planning_summary", None)
-    if callable(original_summary):
-        @wraps(original_summary)
-        def summary_wrapped(semantic):
-            summary = original_summary(semantic)
-            if not isinstance(summary, dict) or not isinstance(semantic, dict):
-                return summary
-            runtime = semantic.get("semantic_runtime_contract")
-            if isinstance(runtime, dict):
-                active = runtime.get("active_concept")
-                if isinstance(active, dict):
-                    summary["active_concept"] = dict(active)
-            return summary
-        chatbot_module.semantic_planning_summary = summary_wrapped
-
-    original_merge = getattr(chatbot_module, "merge_planning_summary", None)
-    if callable(original_merge):
-        @wraps(original_merge)
-        def merge_wrapped(deterministic, semantic):
-            merged = original_merge(deterministic, semantic)
-            if not isinstance(merged, dict):
-                return merged
-            for source in (semantic, deterministic):
-                if not isinstance(source, dict):
-                    continue
-                active = source.get("active_concept")
-                if isinstance(active, dict):
-                    merged["active_concept"] = dict(active)
-                    break
-            return merged
-        chatbot_module.merge_planning_summary = merge_wrapped
+    register_semantic_component(chatbot_module, "runtime")
 
     original_direct = getattr(chatbot_module, "direct_answer_decision", None)
     if callable(original_direct):
@@ -1918,37 +1875,6 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
             chatbot_class._resolve_bound_result_set_operation = (
                 resolve_bound_result_set_operation
             )
-
-        original_apply = getattr(chatbot_class, "_apply_semantic_plan", None)
-        if callable(original_apply):
-            @wraps(original_apply)
-            def apply_wrapped(plan, frame, semantic, *, min_confidence=0.82):
-                applied = original_apply(
-                    plan, frame, semantic, min_confidence=min_confidence
-                )
-                if isinstance(semantic, dict):
-                    _propagate_clarification(plan, frame, semantic)
-                    slot_contract = semantic.get("semantic_slot_contract")
-                    referenced = (
-                        slot_contract.get("referenced_result_set")
-                        if isinstance(slot_contract, dict) else None
-                    )
-                    diagnostics = (
-                        slot_contract.get("result_set_binding")
-                        if isinstance(slot_contract, dict) else None
-                    )
-                    if hasattr(plan, "referenced_result_set"):
-                        plan.referenced_result_set = (
-                            dict(referenced)
-                            if isinstance(referenced, dict) else {}
-                        )
-                    if hasattr(plan, "result_set_diagnostics"):
-                        plan.result_set_diagnostics = (
-                            dict(diagnostics)
-                            if isinstance(diagnostics, dict) else {}
-                        )
-                return applied
-            chatbot_class._apply_semantic_plan = staticmethod(apply_wrapped)
 
         original_prepare = getattr(chatbot_class, "_prepare_all_files", None)
         if callable(original_prepare):

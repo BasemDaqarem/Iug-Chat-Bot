@@ -910,82 +910,16 @@ def install_semantic_set_contract(chatbot_module: Any) -> None:
     if getattr(chatbot_module, "_semantic_set_contract_installed", False):
         return
 
-    # 1) Enrich the already contract-validated semantic result with set-level
-    # context, comparison canonicalization and standalone-query leak guards.
-    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
-    if callable(original_planner):
-        @wraps(original_planner)
-        def planner_wrapped(*args, **kwargs):
-            result = original_planner(*args, **kwargs)
-            if isinstance(result, dict):
-                _reconcile_semantic_result(
-                    result,
-                    question=str(kwargs.get("question") or ""),
-                    recent_dialogue=kwargs.get("recent_dialogue") or [],
-                )
-            return result
-        chatbot_module.run_semantic_planner = planner_wrapped
+    from app.semantic_pipeline import register_semantic_component
 
-    # 2) Persist an active set in the turn summary and preserve it when the
-    # semantic summary overlays deterministic history.
-    original_summary = getattr(chatbot_module, "semantic_planning_summary", None)
-    if callable(original_summary):
-        @wraps(original_summary)
-        def summary_wrapped(semantic):
-            summary = original_summary(semantic)
-            if not isinstance(summary, dict) or not summary:
-                return summary
-            contract = (
-                semantic.get("semantic_set_contract")
-                if isinstance(semantic, dict) else None
-            ) or {}
-            active = contract.get("active_set")
-            if isinstance(active, dict):
-                summary["active_set"] = dict(active)
-                if active.get("degree_level"):
-                    summary["degree_level"] = active.get("degree_level")
-            return summary
-        chatbot_module.semantic_planning_summary = summary_wrapped
-
-    original_merge = getattr(chatbot_module, "merge_planning_summary", None)
-    if callable(original_merge):
-        @wraps(original_merge)
-        def merge_wrapped(deterministic, semantic):
-            merged = original_merge(deterministic, semantic)
-            if not isinstance(merged, dict):
-                return merged
-            for source in (semantic, deterministic):
-                if not isinstance(source, dict):
-                    continue
-                active = source.get("active_set")
-                if isinstance(active, dict) and active:
-                    merged["active_set"] = dict(active)
-                    if source.get("degree_level"):
-                        merged["degree_level"] = source.get("degree_level")
-                    break
-            return merged
-        chatbot_module.merge_planning_summary = merge_wrapped
+    register_semantic_component(chatbot_module, "set")
 
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
     if chatbot_class is None:
         chatbot_module._semantic_set_contract_installed = True
         return
 
-    # 3) Run after the existing semantic-plan bridge: canonical subject first,
-    # then supersede/dedupe claims and attach set scope.
-    original_apply = getattr(chatbot_class, "_apply_semantic_plan", None)
-    if callable(original_apply):
-        @wraps(original_apply)
-        def apply_wrapped(plan, frame, semantic, *, min_confidence=0.82):
-            applied = original_apply(
-                plan, frame, semantic, min_confidence=min_confidence
-            )
-            if applied and isinstance(semantic, dict):
-                _reconcile_plan(plan, frame, semantic)
-            return applied
-        chatbot_class._apply_semantic_plan = staticmethod(apply_wrapped)
-
-    # 4) Complete programme sets use exact structured metadata enumeration;
+    # Complete programme sets use exact structured metadata enumeration;
     # ordinary factual questions continue through the original hybrid search.
     original_search = getattr(chatbot_class, "_search_claims_for_plan", None)
     if callable(original_search):
