@@ -251,9 +251,87 @@ def _strip_unrequested_fee_lines(answer: str, plan: dict[str, Any]) -> tuple[str
     return (cleaned if cleaned else answer), removed
 
 
-def install_stage3_reliability_contract(chatbot_module: Any) -> None:
-    """Install Stage-3 forward fixes exactly once."""
-    if getattr(chatbot_module, "_stage3_reliability_contract_installed", False):
+def postprocess_prepared(prepared: Any) -> Any:
+    """Attach Stage-3 completeness and degree-isolation instructions."""
+    if not isinstance(prepared, dict):
+        return prepared
+    exact = _incomplete_initial_result_set(prepared)
+    if exact:
+        instruction = _initial_set_instruction(exact)
+        system = str(prepared.get("system") or "")
+        if "[عقد اكتمال قائمة أهلية مهيكلة]" not in system:
+            prepared["system"] = system + "\n\n" + instruction
+        metadata = prepared.setdefault("retrieval_metadata", {})
+        metadata["initial_result_set_integrity"] = {
+            "checked": True,
+            "completeness_verified": False,
+            "unique_count": int(exact.get("count") or 0),
+            "indeterminate_program_count": int(exact.get("indeterminate_program_count") or 0),
+            "unevaluated_program_count": int(exact.get("unevaluated_program_count") or 0),
+        }
+    plan = _query_plan(prepared)
+    fields = _plan_fields(plan)
+    entities = plan.get("entities") or {}
+    degree = _normalized_degree(
+        entities.get("degree_level") if isinstance(entities, dict) else None
+    )
+    if degree and fields == {"admission_cutoff"}:
+        prepared["system"] = str(prepared.get("system") or "") + (
+            "\n\n[عزل الحقل والمرحلة] المطلوب الحالي هو مفتاح/شرط "
+            f"القبول فقط لمرحلة {degree}. لا تضف سعر الساعة أو الرسوم، "
+            "ولا تستخدم شرط قبول من مرحلة أكاديمية أخرى. إذا لم توجد "
+            "أدلة تثبت مفتاح القبول لنفس المرحلة، صرّح بعدم توفره في "
+            "الأدلة الحالية بدل توريث قيمة البكالوريوس."
+        )
+    return prepared
+
+
+def postprocess_generated(
+    prepared: Any, answer: Any, q_vec: Any, metadata: Any,
+) -> tuple[Any, Any, dict]:
+    """Enforce Stage-3 set completeness and requested-field isolation."""
+    if not isinstance(metadata, dict):
+        metadata = {}
+    exact = _incomplete_initial_result_set(prepared)
+    if exact and _overstates_completeness(answer):
+        answer = _render_incomplete_set(exact)
+        integrity = dict(metadata.get("structured_answer_integrity") or {})
+        integrity.update({
+            "checked": True,
+            "matched": False,
+            "operation": "initial_list",
+            "mismatch_reasons": ["unverified_initial_set_completeness_overstated"],
+            "handling": "deterministic_incomplete_set_fallback",
+        })
+        metadata["structured_answer_integrity"] = integrity
+        metadata["final_answer_origin"] = "deterministic_structured_answer_fallback"
+        metadata["generation_outcome"] = "structured_answer_mismatch_fallback"
+        metadata["verification_outcome"] = "initial_result_set_integrity_repaired"
+        retrieval.record_trace({
+            "scope": "initial_result_set_integrity",
+            "status": "repaired",
+            "unique_count": int(exact.get("count") or 0),
+            "completeness_verified": False,
+        })
+    plan = _query_plan(prepared)
+    answer, removed_fee = _strip_unrequested_fee_lines(answer, plan)
+    if removed_fee:
+        metadata["field_isolation_repair"] = {
+            "applied": True,
+            "removed_field": "fee",
+            "requested_fields": sorted(_plan_fields(plan)),
+        }
+        retrieval.record_trace({
+            "scope": "field_isolation_integrity",
+            "status": "repaired",
+            "removed_field": "fee",
+        })
+    return answer, q_vec, metadata
+
+
+def install_stage3_retrieval_guards(chatbot_module: Any) -> None:
+    """Install strict degree adapters at metadata and store boundaries."""
+    if getattr(chatbot_module, "_stage3_retrieval_guards_installed", False):
         return
 
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
@@ -275,94 +353,6 @@ def install_stage3_reliability_contract(chatbot_module: Any) -> None:
                     result["strict_degree_field"] = field
                 return result
             chatbot_class._metadata_filter_for_claim = staticmethod(metadata_filter_wrapped)
-
-        original_prepare = getattr(chatbot_class, "_prepare_all_files", None)
-        if callable(original_prepare):
-            @wraps(original_prepare)
-            def prepare_wrapped(self, question, session_id, *args, **kwargs):
-                prepared = original_prepare(self, question, session_id, *args, **kwargs)
-                if not isinstance(prepared, dict):
-                    return prepared
-                exact = _incomplete_initial_result_set(prepared)
-                if exact:
-                    instruction = _initial_set_instruction(exact)
-                    system = str(prepared.get("system") or "")
-                    if "[عقد اكتمال قائمة أهلية مهيكلة]" not in system:
-                        prepared["system"] = system + "\n\n" + instruction
-                    metadata = prepared.setdefault("retrieval_metadata", {})
-                    metadata["initial_result_set_integrity"] = {
-                        "checked": True,
-                        "completeness_verified": False,
-                        "unique_count": int(exact.get("count") or 0),
-                        "indeterminate_program_count": int(
-                            exact.get("indeterminate_program_count") or 0
-                        ),
-                        "unevaluated_program_count": int(
-                            exact.get("unevaluated_program_count") or 0
-                        ),
-                    }
-                plan = _query_plan(prepared)
-                fields = _plan_fields(plan)
-                entities = plan.get("entities") or {}
-                degree = _normalized_degree(
-                    entities.get("degree_level") if isinstance(entities, dict) else None
-                )
-                if degree and fields == {"admission_cutoff"}:
-                    prepared["system"] = str(prepared.get("system") or "") + (
-                        "\n\n[عزل الحقل والمرحلة] المطلوب الحالي هو مفتاح/شرط "
-                        f"القبول فقط لمرحلة {degree}. لا تضف سعر الساعة أو الرسوم، "
-                        "ولا تستخدم شرط قبول من مرحلة أكاديمية أخرى. إذا لم توجد "
-                        "أدلة تثبت مفتاح القبول لنفس المرحلة، صرّح بعدم توفره في "
-                        "الأدلة الحالية بدل توريث قيمة البكالوريوس."
-                    )
-                return prepared
-            chatbot_class._prepare_all_files = prepare_wrapped
-
-        original_generate = getattr(chatbot_class, "_generate_validated_answer", None)
-        if callable(original_generate):
-            @wraps(original_generate)
-            def generate_wrapped(self, prepared, question, session_id, *args, **kwargs):
-                answer, q_vec, metadata = original_generate(
-                    self, prepared, question, session_id, *args, **kwargs
-                )
-                if not isinstance(metadata, dict):
-                    metadata = {}
-                exact = _incomplete_initial_result_set(prepared)
-                if exact and _overstates_completeness(answer):
-                    answer = _render_incomplete_set(exact)
-                    integrity = dict(metadata.get("structured_answer_integrity") or {})
-                    integrity.update({
-                        "checked": True,
-                        "matched": False,
-                        "operation": "initial_list",
-                        "mismatch_reasons": ["unverified_initial_set_completeness_overstated"],
-                        "handling": "deterministic_incomplete_set_fallback",
-                    })
-                    metadata["structured_answer_integrity"] = integrity
-                    metadata["final_answer_origin"] = "deterministic_structured_answer_fallback"
-                    metadata["generation_outcome"] = "structured_answer_mismatch_fallback"
-                    metadata["verification_outcome"] = "initial_result_set_integrity_repaired"
-                    retrieval.record_trace({
-                        "scope": "initial_result_set_integrity",
-                        "status": "repaired",
-                        "unique_count": int(exact.get("count") or 0),
-                        "completeness_verified": False,
-                    })
-                plan = _query_plan(prepared)
-                answer, removed_fee = _strip_unrequested_fee_lines(answer, plan)
-                if removed_fee:
-                    metadata["field_isolation_repair"] = {
-                        "applied": True,
-                        "removed_field": "fee",
-                        "requested_fields": sorted(_plan_fields(plan)),
-                    }
-                    retrieval.record_trace({
-                        "scope": "field_isolation_integrity",
-                        "status": "repaired",
-                        "removed_field": "fee",
-                    })
-                return answer, q_vec, metadata
-            chatbot_class._generate_validated_answer = generate_wrapped
 
     original_store_search = getattr(UploadedFilesStore, "search_all_candidates", None)
     if callable(original_store_search):
@@ -430,11 +420,25 @@ def install_stage3_reliability_contract(chatbot_module: Any) -> None:
             return kept[: int(top_k)]
         UploadedFilesStore.search_all_candidates = strict_degree_search
 
+    chatbot_module._stage3_retrieval_guards_installed = True
+
+
+def install_stage3_reliability_contract(chatbot_module: Any) -> None:
+    """Compatibility installer for Stage-3 lifecycle and retrieval guards."""
+    if getattr(chatbot_module, "_stage3_reliability_contract_installed", False):
+        return
+    from app.rag_lifecycle import register_rag_component
+
+    register_rag_component(chatbot_module, "stage3")
+    install_stage3_retrieval_guards(chatbot_module)
     chatbot_module._stage3_reliability_contract_installed = True
 
 
 __all__ = [
     "install_stage3_reliability_contract",
+    "install_stage3_retrieval_guards",
     "_candidate_supports_degree",
     "_incomplete_initial_result_set",
+    "postprocess_prepared",
+    "postprocess_generated",
 ]

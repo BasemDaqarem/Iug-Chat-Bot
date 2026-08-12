@@ -9,7 +9,6 @@ adds no LLM call, retrieval wave, reranker, or phrase-specific domain rule.
 
 from __future__ import annotations
 
-from functools import wraps
 import time
 from typing import Any
 
@@ -250,6 +249,83 @@ def _resume_question(
     return " ".join(part for part in parts if part).strip()
 
 
+def prepare_request(
+    chatbot: Any,
+    *,
+    question: str,
+    session_id: str,
+    kwargs: dict[str, Any],
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    """Resolve a bare clarification value into the prior pending request."""
+    summary = _latest_planning_summary(
+        chatbot,
+        session_id=session_id,
+        client_history=kwargs.get("client_history"),
+        allowed_collections=kwargs.get("allowed_collections"),
+        private_context=kwargs.get("private_context"),
+    )
+    pending = _pending_request(summary) if summary else None
+    bare_degree, degree = _is_bare_degree_update(question)
+    resumed_question = (
+        _resume_question(
+            pending, degree=str(degree), original_question=question,
+        )
+        if pending and bare_degree and degree else None
+    )
+    if not resumed_question:
+        return question, dict(kwargs), None
+    resumed_kwargs = dict(kwargs)
+    resumed_kwargs["retrieval_question"] = resumed_question
+    return resumed_question, resumed_kwargs, {"pending": dict(pending)}
+
+
+def postprocess_resumed_prepared(
+    prepared: Any, resume: dict[str, Any],
+) -> Any:
+    """Annotate a prepared request that resumed validated pending state."""
+    if not isinstance(prepared, dict):
+        return prepared
+    pending = resume.get("pending") or {}
+    fields = list(dict.fromkeys(
+        str(value)
+        for value in (pending.get("requested_fields") or [])
+        if str(value) and str(value) != "general"
+    ))
+    metadata = prepared.setdefault("retrieval_metadata", {})
+    metadata["clarification_resume"] = {
+        "applied": True,
+        "source": pending.get("source"),
+        "filled_slot": "degree_level",
+        "requested_fields": fields,
+        "preserved_field_count": len(fields),
+        "assistant_prose_used": False,
+    }
+    system = str(prepared.get("system") or "")
+    prepared["system"] = system + (
+        "\n\n[عقد استئناف توضيح مهيكل] المستخدم قدّم قيمة المرحلة "
+        "الناقصة للطلب السابق. أجب فقط عن الحقول المطلوبة في ذلك "
+        "الطلب ولا توسّع الإجابة إلى معلومات مجاورة. الحقول المطلوبة: "
+        + "، ".join(fields)
+        + ". لا تضف قائمة برامج أو مفتاح قبول أو رسوم إلا إذا كان "
+        "ذلك الحقل موجوداً صراحةً في هذه القائمة."
+    )
+    planning = prepared.setdefault("planning_summary", {})
+    if isinstance(planning, dict):
+        planning["clarification_resume"] = {
+            "filled_slot": "degree_level",
+            "requested_fields": fields,
+            "source": "validated_previous_pending_state",
+        }
+    retrieval.record_trace({
+        "scope": "clarification_continuity",
+        "status": "resumed",
+        "filled_slot": "degree_level",
+        "requested_field_count": len(fields),
+        "assistant_prose_used": False,
+    })
+    return prepared
+
+
 def install_clarification_continuity_contract(chatbot_module: Any) -> None:
     """Install the clarification continuity repair exactly once."""
     if getattr(chatbot_module, "_clarification_continuity_contract_installed", False):
@@ -259,89 +335,9 @@ def install_clarification_continuity_contract(chatbot_module: Any) -> None:
 
     register_semantic_component(chatbot_module, "clarification_continuity")
 
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    original_prepare = getattr(chatbot_class, "_prepare_all_files", None)
-    if callable(original_prepare):
-        @wraps(original_prepare)
-        def prepare_wrapped(self, question, session_id, *args, **kwargs):
-            client_history = kwargs.get("client_history")
-            allowed_collections = kwargs.get("allowed_collections")
-            private_context = kwargs.get("private_context")
-            summary = _latest_planning_summary(
-                self,
-                session_id=session_id,
-                client_history=client_history,
-                allowed_collections=allowed_collections,
-                private_context=private_context,
-            )
-            pending = _pending_request(summary) if summary else None
-            bare_degree, degree = _is_bare_degree_update(question)
-            resumed_question = (
-                _resume_question(
-                    pending,
-                    degree=str(degree),
-                    original_question=question,
-                )
-                if pending and bare_degree and degree else None
-            )
+    from app.rag_lifecycle import register_rag_component
 
-            if not resumed_question:
-                return original_prepare(self, question, session_id, *args, **kwargs)
-
-            resumed_kwargs = dict(kwargs)
-            # A guest retrieval_question was derived from the literal short
-            # answer. Once the pending request is validated, the resumed
-            # structured request owns both conversation and retrieval meaning.
-            resumed_kwargs["retrieval_question"] = resumed_question
-            prepared = original_prepare(
-                self,
-                resumed_question,
-                session_id,
-                *args,
-                **resumed_kwargs,
-            )
-            if not isinstance(prepared, dict):
-                return prepared
-
-            metadata = prepared.setdefault("retrieval_metadata", {})
-            fields = list(dict.fromkeys(
-                str(value)
-                for value in (pending.get("requested_fields") or [])
-                if str(value) and str(value) != "general"
-            ))
-            metadata["clarification_resume"] = {
-                "applied": True,
-                "source": pending.get("source"),
-                "filled_slot": "degree_level",
-                "requested_fields": fields,
-                "preserved_field_count": len(fields),
-                "assistant_prose_used": False,
-            }
-            system = str(prepared.get("system") or "")
-            prepared["system"] = system + (
-                "\n\n[عقد استئناف توضيح مهيكل] المستخدم قدّم قيمة المرحلة "
-                "الناقصة للطلب السابق. أجب فقط عن الحقول المطلوبة في ذلك "
-                "الطلب ولا توسّع الإجابة إلى معلومات مجاورة. الحقول المطلوبة: "
-                + "، ".join(fields)
-                + ". لا تضف قائمة برامج أو مفتاح قبول أو رسوم إلا إذا كان "
-                "ذلك الحقل موجوداً صراحةً في هذه القائمة."
-            )
-            planning = prepared.setdefault("planning_summary", {})
-            if isinstance(planning, dict):
-                planning["clarification_resume"] = {
-                    "filled_slot": "degree_level",
-                    "requested_fields": fields,
-                    "source": "validated_previous_pending_state",
-                }
-            retrieval.record_trace({
-                "scope": "clarification_continuity",
-                "status": "resumed",
-                "filled_slot": "degree_level",
-                "requested_field_count": len(fields),
-                "assistant_prose_used": False,
-            })
-            return prepared
-        chatbot_class._prepare_all_files = prepare_wrapped
+    register_rag_component(chatbot_module, "clarification_continuity")
 
     chatbot_module._clarification_continuity_contract_installed = True
 
@@ -351,4 +347,6 @@ __all__ = [
     "_is_bare_degree_update",
     "_pending_request",
     "_resume_question",
+    "prepare_request",
+    "postprocess_resumed_prepared",
 ]

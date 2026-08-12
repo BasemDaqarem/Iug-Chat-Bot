@@ -12,7 +12,6 @@ Free text is represented only by length + keyed HMAC-SHA256 fingerprints.
 
 from __future__ import annotations
 
-from functools import wraps
 import hashlib
 import hmac
 import json
@@ -464,46 +463,33 @@ def _semantic_trace_metadata(prepared: Any) -> dict[str, Any]:
     return semantic if isinstance(semantic, dict) else {}
 
 
-def _install_trace_summary_diagnostics(chatbot_module: Any) -> None:
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    if chatbot_class is None:
-        return
-    if getattr(chatbot_class, "_semantic_trace_diagnostics_installed", False):
-        return
-    original = getattr(chatbot_class, "_build_trace_summary", None)
-    if not callable(original):
-        return
-
-    @wraps(original)
-    def wrapped_build_trace_summary(self, *args, **kwargs):
-        summary = original(self, *args, **kwargs)
-        if not isinstance(summary, dict):
-            return summary
-        semantic = _semantic_trace_metadata(kwargs.get("prepared"))
-        for key in _TRACE_KEYS:
-            if key in semantic:
-                summary[key] = semantic[key]
-        if "model_reading_error" in semantic:
-            summary["model_reading_error"] = semantic["model_reading_error"]
+def augment_trace_summary(summary: Any, *, prepared: Any) -> Any:
+    """Attach semantic observability without owning trace construction."""
+    if not isinstance(summary, dict):
         return summary
-
-    chatbot_class._build_trace_summary = wrapped_build_trace_summary
-    chatbot_class._semantic_trace_diagnostics_installed = True
+    semantic = _semantic_trace_metadata(prepared)
+    for key in _TRACE_KEYS:
+        if key in semantic:
+            summary[key] = semantic[key]
+    if "model_reading_error" in semantic:
+        summary["model_reading_error"] = semantic["model_reading_error"]
+    return summary
 
 
 def install_semantic_planner_diagnostics(chatbot_module: Any) -> None:
     """Install semantic diagnostics once without changing behavior."""
     if getattr(chatbot_module, "_semantic_authority_diagnostics_installed", False):
-        _install_trace_summary_diagnostics(chatbot_module)
         return
     from app.semantic_pipeline import register_semantic_component
+    from app.rag_lifecycle import register_rag_component
 
     register_semantic_component(chatbot_module, "diagnostics")
+    register_rag_component(chatbot_module, "diagnostics")
     chatbot_module._semantic_authority_diagnostics_installed = True
-    _install_trace_summary_diagnostics(chatbot_module)
 
 
 __all__ = [
     "install_semantic_planner_diagnostics",
     "annotate_semantic_diagnostics",
+    "augment_trace_summary",
 ]

@@ -18,51 +18,22 @@ from app.api.errors import (
     TooManyRequestsError,
     UnauthorizedError,
 )
-from app.advantage_continuity_contract import install_advantage_continuity_contract
 from app.chatbot import IUGChatbot
-from app.clarification_continuity_contract import install_clarification_continuity_contract
-from app.conversation_history_contract import install_conversation_history_contract
+from app.rag_lifecycle import install_rag_lifecycle
 from app.ratelimit import RateLimiter
-from app.semantic_clarification_calibration import install_semantic_clarification_calibration
-from app.semantic_contract import install_semantic_contract
-from app.semantic_diagnostics import install_semantic_planner_diagnostics
-from app.semantic_plan_bridge import install_semantic_plan_bridge
-from app.semantic_runtime_contract import install_semantic_runtime_contract
-from app.semantic_set_contract import install_semantic_set_contract
-from app.semantic_slot_contract import install_semantic_slot_contract
-from app.stage3_reliability_contract import install_stage3_reliability_contract
+from app.semantic_pipeline import install_semantic_pipeline
+from app.semantic_runtime_contract import install_semantic_runtime_adapters
+from app.stage3_reliability_contract import install_stage3_retrieval_guards
 from app.tokens import InvalidTokenError
 from app.rbac import Principal, Role
 
-# The semantic model owns language understanding; deterministic code validates
-# and canonicalizes that reading without replacing a valid subject with a stale
-# historical anchor. The set contract reconciles exact faculty programme sets;
-# the slot contract is the final scalar language/state authority and preserves
-# only explicitly required history slots. The comparison bridge is installed
-# after slot reconciliation because it is the sole structural owner of a
-# multi-entity comparison matrix: scalar reconciliation may validate its sides
-# but must not collapse field × entity claims back to one subject. The runtime
-# contract then executes set completeness, semantic ambiguity, advisory evidence
-# metadata, and outside-university routing invariants. Exact transcript recall is
-# installed after those semantic/runtime contracts: Semantic selects the
-# conversation operation, then stored conversation state is copied verbatim
-# without a second answer LLM. Stage-3 reliability enforces incomplete-set and
-# degree/field evidence invariants. Clarification continuity resumes validated
-# pending scalar requests. Semantic clarification calibration repairs validated
-# references and broad registration scope. Advantage continuity runs after those
-# general repairs and only for the validated IUG advantages concept. None of
-# these contracts adds an LLM call. Diagnostics wrap the final effective result.
-install_semantic_contract(chatbot_mod)
-install_semantic_set_contract(chatbot_mod)
-install_semantic_slot_contract(chatbot_mod)
-install_semantic_plan_bridge(chatbot_mod)
-install_semantic_runtime_contract(chatbot_mod)
-install_conversation_history_contract(chatbot_mod)
-install_stage3_reliability_contract(chatbot_mod)
-install_clarification_continuity_contract(chatbot_mod)
-install_semantic_clarification_calibration(chatbot_mod)
-install_advantage_continuity_contract(chatbot_mod)
-install_semantic_planner_diagnostics(chatbot_mod)
+# Shared lifecycle methods have exactly two owners: Semantic produces one
+# immutable decision, then RAG executes its QueryPlan.  The two adapters guard
+# distinct direct-route/metadata-store boundaries and never reinterpret meaning.
+install_semantic_pipeline(chatbot_mod)
+install_rag_lifecycle(chatbot_mod)
+install_semantic_runtime_adapters(chatbot_mod)
+install_stage3_retrieval_guards(chatbot_mod)
 
 _chat_limiter = RateLimiter(config.RATE_LIMIT_CHAT_PER_MIN)
 _login_limiter = RateLimiter(config.RATE_LIMIT_LOGIN_PER_MIN)

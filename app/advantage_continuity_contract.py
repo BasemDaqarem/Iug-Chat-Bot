@@ -23,7 +23,6 @@ call, retrieval call, reranker pass, or question-specific fact is introduced.
 
 from __future__ import annotations
 
-from functools import wraps
 import hashlib
 import time
 from typing import Any
@@ -540,6 +539,72 @@ def _safe_trace_state(state: Any) -> dict[str, Any] | None:
     }
 
 
+def postprocess_prepared(
+    chatbot: Any,
+    prepared: Any,
+    *,
+    question: str,
+    session_id: str,
+    kwargs: dict[str, Any],
+) -> Any:
+    if not isinstance(prepared, dict) or prepared.get("kind") != "llm":
+        return prepared
+    return _prepare_advantage_batch(
+        chatbot,
+        prepared,
+        question=str(question),
+        session_id=str(session_id),
+        client_history=kwargs.get("client_history"),
+        allowed_collections=kwargs.get("allowed_collections"),
+        private_context=kwargs.get("private_context"),
+    )
+
+
+def postprocess_generated(
+    prepared: Any, answer: Any, q_vec: Any, metadata: Any,
+) -> tuple[Any, Any, dict]:
+    if not isinstance(metadata, dict):
+        metadata = {}
+    state = _commit_advantage_state(prepared, metadata)
+    if state:
+        if (
+            state.get("no_new_in_current_retrieval")
+            and not state.get("current_batch_count")
+        ):
+            metadata["generation_outcome"] = "advantage_no_new_evidence_llm"
+            metadata["verification_outcome"] = (
+                "advantage_evidence_window_exhausted"
+            )
+        retrieval.record_trace({
+            "scope": "advantage_concept_continuity",
+            "status": "committed",
+            "concept": _CONCEPT,
+            "current_batch_count": state.get("current_batch_count", 0),
+            "presented_count": state.get("presented_count", 0),
+            "remaining_known_count": state.get("remaining_known_count", 0),
+            "no_new_in_current_retrieval": bool(
+                state.get("no_new_in_current_retrieval")
+            ),
+            "assistant_prose_used": False,
+            "canned_final_answer": False,
+        })
+    return answer, q_vec, metadata
+
+
+def augment_trace_summary(summary: Any, *, prepared: Any) -> Any:
+    if not isinstance(summary, dict):
+        return summary
+    state = None
+    if isinstance(prepared, dict):
+        metadata = prepared.get("retrieval_metadata")
+        if isinstance(metadata, dict):
+            state = metadata.get("concept_result_set")
+    safe = _safe_trace_state(state)
+    if safe:
+        summary["concept_result_set"] = safe
+    return summary
+
+
 def install_advantage_continuity_contract(chatbot_module: Any) -> None:
     """Install the narrowly-scoped advantages continuity contract once."""
     if getattr(chatbot_module, "_advantage_continuity_contract_installed", False):
@@ -549,93 +614,9 @@ def install_advantage_continuity_contract(chatbot_module: Any) -> None:
 
     register_semantic_component(chatbot_module, "advantage")
 
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    if chatbot_class is not None:
-        original_prepare = getattr(chatbot_class, "_prepare_all_files", None)
-        if callable(original_prepare):
-            @wraps(original_prepare)
-            def prepare_wrapped(self, question, session_id, *args, **kwargs):
-                prepared = original_prepare(
-                    self, question, session_id, *args, **kwargs
-                )
-                if not isinstance(prepared, dict) or prepared.get("kind") != "llm":
-                    return prepared
-                return _prepare_advantage_batch(
-                    self,
-                    prepared,
-                    question=str(question),
-                    session_id=str(session_id),
-                    client_history=kwargs.get("client_history"),
-                    allowed_collections=kwargs.get("allowed_collections"),
-                    private_context=kwargs.get("private_context"),
-                )
-            chatbot_class._prepare_all_files = prepare_wrapped
+    from app.rag_lifecycle import register_rag_component
 
-        original_generate = getattr(
-            chatbot_class, "_generate_validated_answer", None
-        )
-        if callable(original_generate):
-            @wraps(original_generate)
-            def generate_wrapped(
-                self, prepared, question, session_id, *args, **kwargs
-            ):
-                answer, q_vec, metadata = original_generate(
-                    self, prepared, question, session_id, *args, **kwargs
-                )
-                if not isinstance(metadata, dict):
-                    metadata = {}
-                state = _commit_advantage_state(prepared, metadata)
-                if state:
-                    if state.get("no_new_in_current_retrieval") and not state.get(
-                        "current_batch_count"
-                    ):
-                        # The normal Answer LLM has already phrased this turn
-                        # from structured state.  Record the condition but do
-                        # not replace its wording with a canned fallback.
-                        metadata["generation_outcome"] = (
-                            "advantage_no_new_evidence_llm"
-                        )
-                        metadata["verification_outcome"] = (
-                            "advantage_evidence_window_exhausted"
-                        )
-                    retrieval.record_trace({
-                        "scope": "advantage_concept_continuity",
-                        "status": "committed",
-                        "concept": _CONCEPT,
-                        "current_batch_count": state.get(
-                            "current_batch_count", 0
-                        ),
-                        "presented_count": state.get("presented_count", 0),
-                        "remaining_known_count": state.get(
-                            "remaining_known_count", 0
-                        ),
-                        "no_new_in_current_retrieval": bool(
-                            state.get("no_new_in_current_retrieval")
-                        ),
-                        "assistant_prose_used": False,
-                        "canned_final_answer": False,
-                    })
-                return answer, q_vec, metadata
-            chatbot_class._generate_validated_answer = generate_wrapped
-
-        original_trace = getattr(chatbot_class, "_build_trace_summary", None)
-        if callable(original_trace):
-            @wraps(original_trace)
-            def trace_wrapped(self, *args, **kwargs):
-                summary = original_trace(self, *args, **kwargs)
-                if not isinstance(summary, dict):
-                    return summary
-                prepared = kwargs.get("prepared")
-                state = None
-                if isinstance(prepared, dict):
-                    metadata = prepared.get("retrieval_metadata")
-                    if isinstance(metadata, dict):
-                        state = metadata.get("concept_result_set")
-                safe = _safe_trace_state(state)
-                if safe:
-                    summary["concept_result_set"] = safe
-                return summary
-            chatbot_class._build_trace_summary = trace_wrapped
+    register_rag_component(chatbot_module, "advantage")
 
     chatbot_module._advantage_continuity_contract_installed = True
 
@@ -645,4 +626,7 @@ __all__ = [
     "_calibrate_initial_advantage_semantic",
     "_concept_state",
     "_safe_trace_state",
+    "postprocess_prepared",
+    "postprocess_generated",
+    "augment_trace_summary",
 ]

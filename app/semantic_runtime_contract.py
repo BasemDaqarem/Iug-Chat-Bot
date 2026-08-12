@@ -1821,14 +1821,205 @@ def _propagate_clarification(plan: Any, frame: Any, semantic: dict[str, Any]) ->
     runtime["clarification_propagated"] = True
 
 
-def install_semantic_runtime_contract(chatbot_module: Any) -> None:
-    """Install post-semantic runtime invariants exactly once."""
-    if getattr(chatbot_module, "_semantic_runtime_contract_installed", False):
+def structured_eligibility_result(
+    chatbot: Any, plan: Any, allowed_collections: Any,
+) -> tuple[Any, bool]:
+    """Return a verified eligibility set and whether it fully answers the plan."""
+    exact = _filtered_eligible_program_set(chatbot, plan, allowed_collections)
+    return exact, bool(exact is not None and _object_claim_fields(plan) == {"programs"})
+
+
+def postprocess_prepared(
+    chatbot_module: Any,
+    chatbot: Any,
+    prepared: Any,
+    *,
+    question: str,
+    session_id: str,
+    kwargs: dict[str, Any],
+) -> Any:
+    """Attach verified result-set state and its structured answer contract."""
+    if not isinstance(prepared, dict):
+        return prepared
+    allowed_collections = kwargs.get("allowed_collections")
+    active = _enrich_prepared_active_result_set(
+        prepared,
+        index_version=str(getattr(chatbot, "index_version", "")),
+        allowed_collections=allowed_collections,
+    )
+    _attach_structured_answer_contract(prepared)
+    if not active:
+        return prepared
+    history = kwargs.get("client_history")
+    if history is None:
+        history = chatbot.get_history(session_id)
+    previous_user = ""
+    sessions_module = getattr(chatbot_module, "sessions_mod", None)
+    for turn in reversed(history or []):
+        if not isinstance(turn, dict):
+            continue
+        if sessions_module is not None and not sessions_module.is_fresh(turn):
+            continue
+        previous_user = str(turn.get("user") or "").strip()
+        if previous_user:
+            break
+    scope = _access_scope_value(
+        allowed_collections,
+        private_context=bool(kwargs.get("private_context")),
+        conversation_chain=kwargs.get("client_history") is not None,
+        session_id=str(session_id),
+    )
+    key_builder = getattr(chatbot_module, "turn_plan_key", None)
+    remember = getattr(chatbot_module, "remember_turn_plan", None)
+    config = getattr(chatbot_module, "config", None)
+    if callable(key_builder) and callable(remember) and config:
+        remember(
+            key_builder(previous_user, str(question), scope),
+            dict(prepared.get("planning_summary") or {}),
+            now=time.time(),
+            ttl_seconds=config.MEMORY_FRESH_MINUTES * 60,
+        )
+    return prepared
+
+
+def before_generation(prepared: Any) -> Any:
+    """Prepare evidence advisory and structured integrity state."""
+    _attach_evidence_advisory(prepared)
+    return _attach_structured_answer_contract(prepared)
+
+
+def postprocess_generated(
+    answer: Any, q_vec: Any, metadata: Any, *, contract: Any,
+) -> tuple[Any, Any, dict]:
+    """Enforce the verified structured result after normal generation."""
+    final_answer, integrity = _enforce_structured_answer_integrity(
+        answer, contract
+    )
+    if not isinstance(metadata, dict):
+        metadata = {}
+    metadata["structured_answer_integrity"] = dict(integrity)
+    if integrity.get("checked"):
+        metadata["answer_integrity_advisory_only"] = False
+        if not integrity.get("matched"):
+            reasons = list(integrity.get("mismatch_reasons") or [])
+            metadata["answer_check_issues"] = list(dict.fromkeys([
+                *list(metadata.get("answer_check_issues") or []), *reasons,
+            ]))
+            metadata["final_answer_origin"] = (
+                "deterministic_structured_answer_fallback"
+            )
+            metadata["generation_outcome"] = (
+                "structured_answer_mismatch_fallback"
+            )
+            metadata["verification_outcome"] = (
+                "structured_answer_integrity_repaired"
+            )
+    retrieval.record_trace({
+        "scope": "structured_answer_integrity",
+        **dict(integrity),
+        "result_set_sha256": (
+            contract.get("result_set_sha256")
+            if isinstance(contract, dict) else None
+        ),
+    })
+    return final_answer, q_vec, metadata
+
+
+def augment_trace_summary(
+    summary: Any, *, prepared: Any, validation_metadata: Any,
+) -> Any:
+    """Expose runtime/result-set invariants in the request trace."""
+    if not isinstance(summary, dict):
+        return summary
+    completeness = _prepare_set_completeness(prepared)
+    if completeness:
+        summary["set_completeness"] = completeness
+    advisory = _attach_evidence_advisory(prepared)
+    summary["evidence_gate_mode"] = advisory["evidence_gate_mode"]
+    summary["answer_generation_allowed"] = advisory[
+        "answer_generation_allowed"
+    ]
+    summary["evidence_advisory"] = advisory
+    metadata = (
+        (prepared or {}).get("retrieval_metadata", {})
+        if isinstance(prepared, dict) else {}
+    )
+    verified_result = metadata.get("verified_result_set")
+    if isinstance(verified_result, dict):
+        summary["verified_result_set"] = dict(verified_result)
+    structured_answer = metadata.get("structured_answer")
+    if isinstance(structured_answer, dict):
+        summary["structured_answer"] = dict(structured_answer)
+    integrity = (
+        validation_metadata.get("structured_answer_integrity")
+        if isinstance(validation_metadata, dict) else None
+    )
+    if isinstance(integrity, dict):
+        summary["structured_answer_integrity"] = dict(integrity)
+    plan_metadata = metadata.get("query_plan")
+    diagnostics = (
+        plan_metadata.get("result_set_diagnostics")
+        if isinstance(plan_metadata, dict) else None
+    )
+    if isinstance(diagnostics, dict):
+        safe_diagnostics = {
+            key: diagnostics.get(key)
+            for key in (
+                "active_result_set_available",
+                "active_result_set_kind",
+                "semantic_result_set_reference",
+                "semantic_reference_confidence",
+                "reference_binding_attempted",
+                "reference_binding_applied",
+                "reference_binding_reason",
+                "reference_binding_rejected_reason",
+                "result_set_source_turn",
+                "result_set_reused",
+                "result_set_recomputed",
+                "result_set_invalidated_dimensions",
+                "operation_on_result_set",
+                "runtime_result_set_validated",
+                "runtime_result_set_source",
+                "runtime_result_set_rejected_reason",
+            )
+        }
+        summary["result_set_diagnostics"] = safe_diagnostics
+        summary.update(safe_diagnostics)
+    semantic = metadata.get("semantic_planner")
+    if isinstance(semantic, dict):
+        slot_contract = semantic.get("semantic_slot_contract")
+        if isinstance(slot_contract, dict):
+            role_resolution = slot_contract.get("entity_role_resolution")
+            if isinstance(role_resolution, dict):
+                summary["entity_role_resolution"] = {
+                    "role": role_resolution.get("role"),
+                    "source": role_resolution.get("source"),
+                    "resolved": bool(role_resolution.get("typed_official_name")),
+                }
+        runtime = semantic.get("semantic_runtime_contract")
+        if isinstance(runtime, dict):
+            ambiguity = runtime.get("ambiguity_resolution")
+            if isinstance(ambiguity, dict) and ambiguity.get("reason"):
+                summary["semantic_ambiguity_reason"] = str(
+                    ambiguity["reason"]
+                )
+            summary["semantic_runtime_contract"] = {
+                key: value for key, value in runtime.items()
+                if key in {
+                    "version", "scope_stabilization", "reference_resolution",
+                    "ambiguity_resolution", "clarification_propagated",
+                    "clarification_not_propagated",
+                    "direct_route_blocked_by_clarification",
+                    "ignored_history_university_context_for_direct_route",
+                }
+            }
+    return summary
+
+
+def install_semantic_runtime_adapters(chatbot_module: Any) -> None:
+    """Install the two runtime adapters outside shared RAG lifecycle hooks."""
+    if getattr(chatbot_module, "_semantic_runtime_adapters_installed", False):
         return
-
-    from app.semantic_pipeline import register_semantic_component
-
-    register_semantic_component(chatbot_module, "runtime")
 
     original_direct = getattr(chatbot_module, "direct_answer_decision", None)
     if callable(original_direct):
@@ -1876,238 +2067,26 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
                 resolve_bound_result_set_operation
             )
 
-        original_prepare = getattr(chatbot_class, "_prepare_all_files", None)
-        if callable(original_prepare):
-            @wraps(original_prepare)
-            def prepare_wrapped(
-                self, question, session_id, *args, **kwargs
-            ):
-                prepared = original_prepare(
-                    self, question, session_id, *args, **kwargs
-                )
-                if not isinstance(prepared, dict):
-                    return prepared
-                allowed_collections = kwargs.get("allowed_collections")
-                active = _enrich_prepared_active_result_set(
-                    prepared,
-                    index_version=str(getattr(self, "index_version", "")),
-                    allowed_collections=allowed_collections,
-                )
-                _attach_structured_answer_contract(prepared)
-                if not active:
-                    return prepared
-                history = kwargs.get("client_history")
-                if history is None:
-                    history = self.get_history(session_id)
-                previous_user = ""
-                sessions_module = getattr(chatbot_module, "sessions_mod", None)
-                for turn in reversed(history or []):
-                    if not isinstance(turn, dict):
-                        continue
-                    if (
-                        sessions_module is not None
-                        and not sessions_module.is_fresh(turn)
-                    ):
-                        continue
-                    previous_user = str(turn.get("user") or "").strip()
-                    if previous_user:
-                        break
-                scope = _access_scope_value(
-                    allowed_collections,
-                    private_context=bool(kwargs.get("private_context")),
-                    conversation_chain=kwargs.get("client_history") is not None,
-                    session_id=str(session_id),
-                )
-                key_builder = getattr(chatbot_module, "turn_plan_key", None)
-                remember = getattr(chatbot_module, "remember_turn_plan", None)
-                config = getattr(chatbot_module, "config", None)
-                if callable(key_builder) and callable(remember) and config:
-                    remember(
-                        key_builder(previous_user, str(question), scope),
-                        dict(prepared.get("planning_summary") or {}),
-                        now=time.time(),
-                        ttl_seconds=config.MEMORY_FRESH_MINUTES * 60,
-                    )
-                return prepared
-            chatbot_class._prepare_all_files = prepare_wrapped
+    chatbot_module._semantic_runtime_adapters_installed = True
 
-        original_search = getattr(chatbot_class, "_search_claims_for_plan", None)
-        if callable(original_search):
-            @wraps(original_search)
-            def search_wrapped(self, plan, top_k, allowed_collections=None):
-                exact = _filtered_eligible_program_set(
-                    self, plan, allowed_collections
-                )
-                if exact is not None:
-                    if _object_claim_fields(plan) == {"programs"}:
-                        return [exact]
-                    values = original_search(
-                        self, plan, top_k, allowed_collections
-                    )
-                    return list(dict.fromkeys([exact, *values]))
-                return original_search(
-                    self, plan, top_k, allowed_collections
-                )
-            chatbot_class._search_claims_for_plan = search_wrapped
 
-        original_generate = getattr(
-            chatbot_class, "_generate_validated_answer", None
-        )
-        if callable(original_generate):
-            @wraps(original_generate)
-            def generate_wrapped(
-                self, prepared, question, session_id, *args, **kwargs
-            ):
-                _attach_evidence_advisory(prepared)
-                contract = _attach_structured_answer_contract(prepared)
-                answer, q_vec, metadata = original_generate(
-                    self, prepared, question, session_id, *args, **kwargs
-                )
-                final_answer, integrity = _enforce_structured_answer_integrity(
-                    answer, contract
-                )
-                if not isinstance(metadata, dict):
-                    metadata = {}
-                metadata["structured_answer_integrity"] = dict(integrity)
-                if integrity.get("checked"):
-                    metadata["answer_integrity_advisory_only"] = False
-                    if not integrity.get("matched"):
-                        reasons = list(integrity.get("mismatch_reasons") or [])
-                        metadata["answer_check_issues"] = list(dict.fromkeys([
-                            *list(metadata.get("answer_check_issues") or []),
-                            *reasons,
-                        ]))
-                        metadata["final_answer_origin"] = (
-                            "deterministic_structured_answer_fallback"
-                        )
-                        metadata["generation_outcome"] = (
-                            "structured_answer_mismatch_fallback"
-                        )
-                        metadata["verification_outcome"] = (
-                            "structured_answer_integrity_repaired"
-                        )
-                retrieval.record_trace({
-                    "scope": "structured_answer_integrity",
-                    **dict(integrity),
-                    "result_set_sha256": (
-                        contract.get("result_set_sha256")
-                        if isinstance(contract, dict) else None
-                    ),
-                })
-                return final_answer, q_vec, metadata
-            chatbot_class._generate_validated_answer = generate_wrapped
+def install_semantic_runtime_contract(chatbot_module: Any) -> None:
+    """Compatibility installer for semantic, lifecycle, and runtime adapters."""
+    if getattr(chatbot_module, "_semantic_runtime_contract_installed", False):
+        return
+    from app.rag_lifecycle import register_rag_component
+    from app.semantic_pipeline import register_semantic_component
 
-        original_trace = getattr(chatbot_class, "_build_trace_summary", None)
-        if callable(original_trace):
-            @wraps(original_trace)
-            def trace_wrapped(self, *args, **kwargs):
-                summary = original_trace(self, *args, **kwargs)
-                if not isinstance(summary, dict):
-                    return summary
-                prepared = kwargs.get("prepared")
-                completeness = _prepare_set_completeness(prepared)
-                if completeness:
-                    summary["set_completeness"] = completeness
-                advisory = _attach_evidence_advisory(prepared)
-                summary["evidence_gate_mode"] = advisory[
-                    "evidence_gate_mode"
-                ]
-                summary["answer_generation_allowed"] = advisory[
-                    "answer_generation_allowed"
-                ]
-                summary["evidence_advisory"] = advisory
-                metadata = (
-                    (prepared or {}).get("retrieval_metadata", {})
-                    if isinstance(prepared, dict) else {}
-                )
-                verified_result = metadata.get("verified_result_set")
-                if isinstance(verified_result, dict):
-                    summary["verified_result_set"] = dict(verified_result)
-                structured_answer = metadata.get("structured_answer")
-                if isinstance(structured_answer, dict):
-                    summary["structured_answer"] = dict(structured_answer)
-                validation = kwargs.get("validation_metadata")
-                integrity = (
-                    validation.get("structured_answer_integrity")
-                    if isinstance(validation, dict) else None
-                )
-                if isinstance(integrity, dict):
-                    summary["structured_answer_integrity"] = dict(integrity)
-                plan_metadata = metadata.get("query_plan")
-                diagnostics = (
-                    plan_metadata.get("result_set_diagnostics")
-                    if isinstance(plan_metadata, dict) else None
-                )
-                if isinstance(diagnostics, dict):
-                    safe_diagnostics = {
-                        key: diagnostics.get(key)
-                        for key in (
-                            "active_result_set_available",
-                            "active_result_set_kind",
-                            "semantic_result_set_reference",
-                            "semantic_reference_confidence",
-                            "reference_binding_attempted",
-                            "reference_binding_applied",
-                            "reference_binding_reason",
-                            "reference_binding_rejected_reason",
-                            "result_set_source_turn",
-                            "result_set_reused",
-                            "result_set_recomputed",
-                            "result_set_invalidated_dimensions",
-                            "operation_on_result_set",
-                            "runtime_result_set_validated",
-                            "runtime_result_set_source",
-                            "runtime_result_set_rejected_reason",
-                        )
-                    }
-                    summary["result_set_diagnostics"] = safe_diagnostics
-                    summary.update(safe_diagnostics)
-                semantic = metadata.get("semantic_planner")
-                if isinstance(semantic, dict):
-                    slot_contract = semantic.get("semantic_slot_contract")
-                    if isinstance(slot_contract, dict):
-                        role_resolution = slot_contract.get(
-                            "entity_role_resolution"
-                        )
-                        if isinstance(role_resolution, dict):
-                            summary["entity_role_resolution"] = {
-                                "role": role_resolution.get("role"),
-                                "source": role_resolution.get("source"),
-                                "resolved": bool(
-                                    role_resolution.get(
-                                        "typed_official_name"
-                                    )
-                                ),
-                            }
-                    runtime = semantic.get("semantic_runtime_contract")
-                    if isinstance(runtime, dict):
-                        ambiguity = runtime.get("ambiguity_resolution")
-                        if isinstance(ambiguity, dict) and ambiguity.get(
-                            "reason"
-                        ):
-                            summary["semantic_ambiguity_reason"] = str(
-                                ambiguity["reason"]
-                            )
-                        summary["semantic_runtime_contract"] = {
-                            key: value for key, value in runtime.items()
-                            if key in {
-                                "version", "scope_stabilization",
-                                "reference_resolution",
-                                "ambiguity_resolution",
-                                "clarification_propagated",
-                                "clarification_not_propagated",
-                                "direct_route_blocked_by_clarification",
-                                "ignored_history_university_context_for_direct_route",
-                            }
-                        }
-                return summary
-            chatbot_class._build_trace_summary = trace_wrapped
+    register_semantic_component(chatbot_module, "runtime")
+    register_rag_component(chatbot_module, "runtime")
+    install_semantic_runtime_adapters(chatbot_module)
 
     chatbot_module._semantic_runtime_contract_installed = True
 
 
 __all__ = [
     "install_semantic_runtime_contract",
+    "install_semantic_runtime_adapters",
     "reconcile_runtime_semantics",
     "_eligible_fact_rows",
     "_filtered_eligible_program_set",
@@ -2124,4 +2103,9 @@ __all__ = [
     "_access_scope_fingerprint",
     "_evidence_advisory",
     "_propagate_clarification",
+    "structured_eligibility_result",
+    "postprocess_prepared",
+    "before_generation",
+    "postprocess_generated",
+    "augment_trace_summary",
 ]

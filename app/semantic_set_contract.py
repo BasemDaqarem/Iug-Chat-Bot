@@ -19,7 +19,6 @@ answer, without adding a verifier or retry model call.
 
 from __future__ import annotations
 
-from functools import wraps
 import re
 from typing import Any, Iterable
 
@@ -905,6 +904,22 @@ def _repair_complete_set_answer(
     return repaired, True
 
 
+def structured_program_set_evidence(
+    chatbot: Any, plan: Any, allowed_collections: Any,
+) -> tuple[list[str], bool]:
+    """Return exact set/name evidence and whether hybrid search is unnecessary."""
+    alias_chunks = _name_resolution_chunks(plan)
+    complete = _complete_program_set(chatbot, plan, allowed_collections)
+    if not complete:
+        return alias_chunks, False
+    fields = {
+        str(getattr(claim, "canonical_field", "") or "")
+        for claim in (getattr(plan, "claims", []) or [])
+        if str(getattr(claim, "canonical_field", "") or "")
+    }
+    return [*alias_chunks, complete], fields == {"programs"}
+
+
 def install_semantic_set_contract(chatbot_module: Any) -> None:
     """Install set/claim/list invariants exactly once."""
     if getattr(chatbot_module, "_semantic_set_contract_installed", False):
@@ -914,36 +929,9 @@ def install_semantic_set_contract(chatbot_module: Any) -> None:
 
     register_semantic_component(chatbot_module, "set")
 
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    if chatbot_class is None:
-        chatbot_module._semantic_set_contract_installed = True
-        return
+    from app.rag_lifecycle import register_rag_component
 
-    # Complete programme sets use exact structured metadata enumeration;
-    # ordinary factual questions continue through the original hybrid search.
-    original_search = getattr(chatbot_class, "_search_claims_for_plan", None)
-    if callable(original_search):
-        @wraps(original_search)
-        def search_wrapped(self, plan, top_k, allowed_collections=None):
-            alias_chunks = _name_resolution_chunks(plan)
-            complete = _complete_program_set(self, plan, allowed_collections)
-            if complete:
-                fields = {
-                    str(getattr(claim, "canonical_field", "") or "")
-                    for claim in (getattr(plan, "claims", []) or [])
-                    if str(getattr(claim, "canonical_field", "") or "")
-                }
-                if fields == {"programs"}:
-                    return list(dict.fromkeys([*alias_chunks, complete]))
-                values = original_search(
-                    self, plan, top_k, allowed_collections
-                )
-                return list(dict.fromkeys([
-                    *alias_chunks, complete, *values,
-                ]))
-            values = original_search(self, plan, top_k, allowed_collections)
-            return list(dict.fromkeys([*alias_chunks, *values]))
-        chatbot_class._search_claims_for_plan = search_wrapped
+    register_rag_component(chatbot_module, "set")
 
     chatbot_module._semantic_set_contract_installed = True
 
@@ -954,4 +942,5 @@ __all__ = [
     "_reconcile_plan",
     "_complete_program_set",
     "_repair_complete_set_answer",
+    "structured_program_set_evidence",
 ]
