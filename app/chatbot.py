@@ -3201,8 +3201,16 @@ class IUGChatbot:
             plan_entities = (
                 plan.entities if isinstance(plan.entities, dict) else {}
             )
+            study_plan_program = (
+                plan_entities.get("program")
+                or next((
+                    claim.entity for claim in plan.claims
+                    if claim.canonical_field == "link" and claim.entity
+                ), None)
+            )
             study_plan_chunks = study_plan_lookup(
                 plan.original_question,
+                program=study_plan_program,
                 degree_level=(
                     query_rewrite.detect_degree_level(plan.standalone_query)
                     or frame.degree_level
@@ -3214,6 +3222,7 @@ class IUGChatbot:
             if not study_plan_chunks and plan.is_followup:
                 study_plan_chunks = study_plan_lookup(
                     plan.standalone_query,
+                    program=study_plan_program,
                     degree_level=(
                         query_rewrite.detect_degree_level(
                             plan.standalone_query

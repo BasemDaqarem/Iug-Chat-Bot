@@ -1,7 +1,46 @@
 import pytest
 
-from app import query_rewrite
+from app import name_vocabulary, query_rewrite
 from app.conversation_frame import build_query_plan
+
+
+@pytest.fixture
+def study_plan_vocabulary():
+    previous = name_vocabulary.installed()
+    records = [
+        {"scope": {
+            "faculty": "كلية الطب", "program": "الطب البشري",
+            "degree_level": "bachelor",
+        }},
+        {"scope": {
+            "faculty": "كلية الهندسة",
+            "program": "هندسة النظم الذكية (عام)",
+            "degree_level": "bachelor",
+        }},
+        {"scope": {
+            "faculty": "كلية الهندسة",
+            "program": "هندسة النظم الذكية / أنظمة الطاقة الذكية",
+            "degree_level": "bachelor",
+        }},
+        {"scope": {
+            "faculty": "كلية الهندسة", "program": "هندسة الحاسوب",
+            "degree_level": "bachelor",
+        }},
+        {"scope": {
+            "faculty": "كلية تكنولوجيا المعلومات", "program": "علم الحاسوب",
+            "degree_level": "bachelor",
+        }},
+        {"scope": {
+            "faculty": "كلية التربية",
+            "program": "الحاسوب وأساليب تدريسه",
+            "degree_level": "bachelor",
+        }},
+    ]
+    name_vocabulary.install(name_vocabulary.build(records))
+    try:
+        yield
+    finally:
+        name_vocabulary.install(previous)
 
 
 @pytest.mark.parametrize(
@@ -41,3 +80,32 @@ def test_effective_plan_question_builds_a_link_claim():
     assert "رابط" in query_rewrite.effective_conversation_question(
         question, question,
     )
+
+
+@pytest.mark.parametrize(
+    ("question", "program"),
+    [
+        ("بدي خطة الطب", "الطب البشري"),
+        ("بدي خطة النظم الذكية؟؟", "هندسة النظم الذكية (عام)"),
+    ],
+)
+def test_corpus_unique_plan_shorthand_builds_one_link_claim(
+    study_plan_vocabulary, question, program,
+):
+    frame, plan = build_query_plan(question, [])
+
+    assert query_rewrite.resolve_study_plan_program(question) == program
+    assert query_rewrite.canonicalize_study_plan_request(question) != question
+    assert frame.requested_fields == ["link"]
+    assert [(claim.canonical_field, claim.entity) for claim in plan.claims] == [
+        ("link", program),
+    ]
+
+
+def test_ambiguous_program_fragment_is_not_promoted_to_a_plan_link(
+    study_plan_vocabulary,
+):
+    question = "بدي خطة الحاسوب"
+
+    assert query_rewrite.resolve_study_plan_program(question) is None
+    assert query_rewrite.canonicalize_study_plan_request(question) == question

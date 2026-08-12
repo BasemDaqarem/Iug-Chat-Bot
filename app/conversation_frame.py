@@ -1505,6 +1505,20 @@ def _build_claims(
                 claim_text, question, context
             )
         )
+        if (
+            field_name == "link"
+            and query_rewrite.is_academic_study_plan_request(question)
+        ):
+            # In a plan request the programme names the requested link; it is
+            # not a second ``programs`` claim.  Resolve only through the
+            # corpus-backed, study-plan-specific shorthand path so ordinary
+            # programme questions keep their existing entity behaviour.
+            plan_program = query_rewrite.resolve_study_plan_program(
+                question,
+                degree_level=frame.degree_level or "bachelor",
+            )
+            if plan_program:
+                entity = plan_program
         # In ``دفعت رسوم طلب الالتحاق؛ هل أستردها؟`` the noun lives in the
         # declarative case clause while the request carries only a pronoun.
         # Preserve that explicit object in the retrieval claim so a nearby

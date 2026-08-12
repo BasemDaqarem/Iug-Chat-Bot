@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 
-from app import name_vocabulary
+from app import name_vocabulary, query_rewrite
 from app.chatbot import _pack_claim_context
+from app.conversation_frame import build_query_plan
 from app.evidence_contract import RELATIONSHIP_UNRESOLVED, SUPPORTED, build_evidence_map
 from app.kb_v2 import build_evidence_text, build_projection
 from app.rag_agent import plan_rag_actions
@@ -113,6 +114,63 @@ def test_exact_study_plan_lookup_returns_only_the_named_program_record(
     assert f"program: {program}" in evidence[0]
 
 
+@pytest.mark.parametrize(
+    ("question", "program", "expected_url"),
+    [
+        ("بدي خطة الطب", "الطب البشري", "https://tinyurl.com/2y9p6a36"),
+        (
+            "بدي خطة النظم الذكية؟؟",
+            "هندسة النظم الذكية (عام)",
+            "https://tinyurl.com/22ubzlgq",
+        ),
+    ],
+)
+def test_shorthand_plan_reaches_the_same_program_link_evidence(
+    academic_records, question, program, expected_url,
+):
+    name_vocabulary.install(name_vocabulary.build(academic_records))
+    store = _projected_store(academic_records)
+    frame, plan = build_query_plan(question, [])
+
+    assert [(claim.canonical_field, claim.entity) for claim in plan.claims] == [
+        ("link", program),
+    ]
+    evidence = store.study_plan_evidence(
+        plan.original_question,
+        program=plan.claims[0].entity,
+        degree_level="bachelor",
+    )
+    evidence_map = build_evidence_map(plan, frame, evidence)
+    prompt_chunks = _pack_claim_context(
+        evidence,
+        evidence,
+        evidence_map.claim_coverage,
+        max_chars=1200,
+    )
+
+    assert len(evidence) == 1
+    assert expected_url in evidence[0]
+    assert expected_url in "\n".join(prompt_chunks)
+    assert f"program: {program}" in evidence[0]
+    assert evidence_map.evidence_state == SUPPORTED
+
+
+def test_ambiguous_plan_shorthand_does_not_select_a_program_record(
+    academic_records,
+):
+    name_vocabulary.install(name_vocabulary.build(academic_records))
+    store = _projected_store(academic_records)
+    question = "بدي خطة الحاسوب"
+    _frame, plan = build_query_plan(question, [])
+
+    assert all(claim.canonical_field != "link" for claim in plan.claims)
+    assert store.study_plan_evidence(
+        question,
+        program=None,
+        degree_level="bachelor",
+    ) == []
+
+
 def test_exact_plan_record_reaches_small_final_context_without_reranking(
     academic_records,
 ):
@@ -202,11 +260,29 @@ def test_exact_lookup_does_not_choose_a_business_language_variant(
         "بدي خطة إدارة الأعمال (الدراسة باللغة العربية)",
         degree_level="bachelor",
     )
+    chatbot_like_ambiguous = store.study_plan_evidence(
+        "بدي خطة إدارة الأعمال للبكالوريوس",
+        program=query_rewrite.resolve_study_plan_program(
+            "بدي خطة إدارة الأعمال للبكالوريوس",
+        ),
+        degree_level="bachelor",
+    )
+    chatbot_like_arabic = store.study_plan_evidence(
+        "بدي خطة إدارة الأعمال (الدراسة باللغة العربية)",
+        program=query_rewrite.resolve_study_plan_program(
+            "بدي خطة إدارة الأعمال (الدراسة باللغة العربية)",
+        ),
+        degree_level="bachelor",
+    )
 
     assert ambiguous == []
+    assert chatbot_like_ambiguous == []
     assert len(arabic) == 1
+    assert len(chatbot_like_arabic) == 1
     assert "إدارة الأعمال (الدراسة باللغة العربية)" in arabic[0]
+    assert "إدارة الأعمال (الدراسة باللغة العربية)" in chatbot_like_arabic[0]
     assert "https://tinyurl.com/2dl6x5v2" not in arabic[0]
+    assert "https://tinyurl.com/2dl6x5v2" not in chatbot_like_arabic[0]
 
 
 def test_exact_lookup_keeps_missing_ai_link_separate_from_smart_systems(

@@ -1250,6 +1250,7 @@ class UploadedFilesStore:
         self,
         question: str,
         *,
+        program: str | None = None,
         degree_level: str = "bachelor",
         allowed_collections: Optional[set[str]] = None,
     ) -> List[str]:
@@ -1261,8 +1262,14 @@ class UploadedFilesStore:
         variant from becoming evidence for the user's programme.
         """
         vocabulary = name_vocabulary.installed()
-        program = vocabulary.official_name_in_as(question, "program")
-        expected = vocabulary.resolve_as(program, "program") if program else None
+        requested_program = (
+            vocabulary.official_name_as(program, "program")
+            if program else vocabulary.official_name_in_as(question, "program")
+        )
+        expected = (
+            vocabulary.resolve_as(requested_program, "program")
+            if requested_program else None
+        )
         if not expected:
             return []
 

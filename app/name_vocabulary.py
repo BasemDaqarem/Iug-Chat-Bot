@@ -348,6 +348,83 @@ class NameVocabulary:
         )
         return spellings[0] if spellings else matches[0]
 
+    def unique_program_fragment_in_scope(
+        self, surface: object, *, faculty: object = None, degree: object,
+    ) -> str | None:
+        """Resolve a shortened programme name only inside an academic scope.
+
+        This is intentionally stricter than the ordinary name recogniser and
+        exists for resource requests such as ``خطة الطب``.  A whole-token
+        fragment must identify exactly one corpus programme.  The sole
+        multi-match exception is a records-backed programme family with one
+        explicit ``(عام)`` parent and slash-delimited child variants; in that
+        case the parent is the unqualified programme.  Other variants remain
+        ambiguous, so a language track can never lend its link to another.
+        """
+        if not str(degree or "").strip():
+            return None
+        wanted_tokens = _articleless_program_key(surface).split()
+        if not wanted_tokens:
+            return None
+
+        candidates: list[tuple[str, str]] = []
+        faculties = (
+            [faculty]
+            if str(faculty or "").strip()
+            else [
+                spellings[0] if spellings else canonical
+                for canonical, spellings in self.spellings_by_kind_canonical
+                .get("faculty", {}).items()
+            ]
+        )
+        for scoped_faculty in faculties:
+            for program in self.programs_of_faculty(scoped_faculty, degree):
+                canonical = self.resolve_as(program, "program") or _key(program)
+                if any(existing == canonical for existing, _ in candidates):
+                    continue
+                program_tokens = _articleless_program_key(program).split()
+                width = len(wanted_tokens)
+                if not any(
+                    program_tokens[index:index + width] == wanted_tokens
+                    for index in range(len(program_tokens) - width + 1)
+                ):
+                    continue
+                spellings = (
+                    self.spellings_by_kind_canonical.get("program", {}).get(
+                        canonical, ()
+                    )
+                )
+                candidates.append((
+                    canonical, spellings[0] if spellings else program,
+                ))
+
+        if len(candidates) == 1:
+            return candidates[0][1]
+        # One word is too weak to choose a parent from a programme family.
+        if len(wanted_tokens) < 2:
+            return None
+        general = [
+            item for item in candidates
+            if re.search(r"\(\s*عام\s*\)\s*$", item[1])
+        ]
+        if len(general) != 1:
+            return None
+        general_name = general[0][1]
+        general_base = re.sub(
+            r"\s*\(\s*عام\s*\)\s*$", "", general_name,
+        ).strip()
+        general_key = _articleless_program_key(general_base)
+        if not general_key:
+            return None
+        children = [item for item in candidates if item != general[0]]
+        if not children or not all(
+            "/" in display
+            and _articleless_program_key(display.split("/", 1)[0]) == general_key
+            for _canonical, display in children
+        ):
+            return None
+        return general_name
+
     def resolve(self, surface: object) -> str | None:
         """The official name for a surface form, or None when unrecognised."""
         key = _key(surface)

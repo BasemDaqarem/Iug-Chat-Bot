@@ -565,10 +565,62 @@ _ACADEMIC_STUDY_PLAN_MARKERS = (
     "دراسيه", "برنامج", "تخصص", "مساق", "ماده", "مقرر",
     "بكالوريوس", "ماجستير", "دكتوراه",
 )
+_STUDY_PLAN_COURSE_MARKERS = ("مساق", "ماده", "مقرر")
 _STUDY_PLAN_LINK_MARKERS = (
     "رابط", "وين", "اين", "الاقي", "بلاقي", "اجد",
 )
 _STUDY_PLAN_SURFACE_RE = re.compile(r"(?<!\w)((?:ال)?خط[ةه])(?!\w)")
+_STUDY_PLAN_SUBJECT_NOISE = frozenset({
+    "دراسه", "الدراسه", "دراسيه", "الدراسيه", "برنامج", "البرنامج",
+    "تخصص", "التخصص", "رابط", "الرابط", "رسمي", "رسميه", "الرسمي",
+    "الرسميه", "مرحله", "المرحله", "بكالوريوس", "البكالوريوس",
+    "ماجستير", "الماجستير", "دكتوراه", "الدكتوراه",
+})
+
+
+def _study_plan_subject(text: str) -> str | None:
+    """The words after ``خطة`` that may name a programme resource."""
+    normalized = normalize_arabic(text)
+    match = _STUDY_PLAN_SURFACE_RE.search(normalized)
+    if not match:
+        return None
+    tail = normalized[match.end():]
+    tail = re.split(r"\s+في\s+(?:كليه|قسم)(?:\s|$)", tail, maxsplit=1)[0]
+    values: list[str] = []
+    for token in tokenize(tail):
+        value = normalize_arabic(token)
+        if value.startswith("لل") and len(value) > 3:
+            value = "ال" + value[2:]
+        if value in _STUDY_PLAN_SUBJECT_NOISE or value in values:
+            continue
+        values.append(value)
+    return " ".join(values).strip() or None
+
+
+def resolve_study_plan_program(
+    text: str, *, degree_level: str | None = None,
+) -> str | None:
+    """Resolve the programme behind a plan request without global aliases.
+
+    Full official names keep the existing vocabulary path.  A shortened name
+    is considered only for programme plans (not course plans), inside an
+    explicit/default degree, and only when the corpus-specific resolver proves
+    it is unique or the general parent of one documented programme family.
+    """
+    normalized = normalize_arabic(text)
+    if any(marker in normalized for marker in _STUDY_PLAN_COURSE_MARKERS):
+        return None
+    vocabulary = name_vocabulary.installed()
+    official = vocabulary.official_name_in_as(text, "program")
+    if official:
+        return official
+    subject = _study_plan_subject(text)
+    if not subject:
+        return None
+    return vocabulary.unique_program_fragment_in_scope(
+        subject,
+        degree=degree_level or detect_degree_level(text) or "bachelor",
+    )
 
 
 def is_academic_study_plan_request(text: str) -> bool:
@@ -578,7 +630,7 @@ def is_academic_study_plan_request(text: str) -> bool:
         return False
     if any(marker in norm for marker in _ACADEMIC_STUDY_PLAN_MARKERS):
         return True
-    return bool(name_vocabulary.installed().longest_name_in_as(text, "program"))
+    return bool(resolve_study_plan_program(text))
 
 
 def is_study_plan_query(text: str) -> bool:

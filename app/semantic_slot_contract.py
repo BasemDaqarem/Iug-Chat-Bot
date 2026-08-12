@@ -356,6 +356,153 @@ def _record_semantic_override(
     return item
 
 
+def _enforce_study_plan_link_semantics(
+    semantic: dict[str, Any], *, question: str,
+) -> dict[str, Any] | None:
+    """Keep an academic plan resource as a link claim, not an entity field.
+
+    The semantic model may mention ``programs`` or ``documents`` merely
+    because the sentence contains «برنامج/خطة».  Once the current wording is
+    a validated academic-plan link request, those nouns describe the link's
+    entity/resource and cannot replace ``link``.  Explicit additional requests
+    (for example actual documents or a programme list) remain independent.
+    """
+    if not query_rewrite.is_academic_study_plan_request(question):
+        return None
+    normalized_question = _norm(question)
+    question_tokens = set(tokenize(normalized_question))
+    current_fields = _requested_fields(semantic, include_general=True)
+    if "link" not in current_fields and "رابط" not in question_tokens:
+        return None
+
+    explicit_program_list = any(
+        marker in normalized_question
+        for marker in ("برامج", "تخصصات", "مسارات", "اقسام")
+    )
+    explicit_documents = any(
+        marker in normalized_question
+        for marker in ("وثايق", "اوراق", "مستندات")
+    )
+    suppressed = {"general"}
+    if not explicit_program_list:
+        suppressed.add("programs")
+    if not explicit_documents:
+        suppressed.add("documents")
+
+    ordered_fields = [
+        str(value)
+        for value in (semantic.get("requested_fields") or [])
+        if str(value) in _ALLOWED_FIELDS
+    ]
+    ordered_fields.extend(
+        str(item.get("canonical_field") or "")
+        for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+        and str(item.get("canonical_field") or "") in _ALLOWED_FIELDS
+    )
+    fields = ["link", *(
+        field for field in ordered_fields
+        if field != "link" and field not in suppressed
+    )]
+    fields = list(dict.fromkeys(fields))
+
+    entities = _semantic_entities(semantic)
+    program = query_rewrite.resolve_study_plan_program(
+        question,
+        degree_level=str(entities.get("degree_level") or "bachelor"),
+    )
+    if program:
+        entities["program"] = program
+
+    existing_claims = [
+        dict(item) for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+    ]
+    link_template = next((
+        item for item in existing_claims
+        if item.get("canonical_field") == "link"
+    ), {})
+    try:
+        confidence = max(
+            float(semantic.get("confidence") or 0.0),
+            float(link_template.get("confidence") or 0.0),
+        )
+    except (TypeError, ValueError):
+        confidence = 1.0
+    link_claim = {
+        "surface_text": _bounded(
+            link_template.get("surface_text") or question, 500,
+        ),
+        "canonical_field": "link",
+        "entity": program or _bounded(link_template.get("entity"), 240) or None,
+        "answer_type": "exact_link",
+        "confidence": max(confidence, _semantic_threshold()),
+        "refined_query": _bounded(
+            link_template.get("refined_query")
+            or semantic.get("standalone_query")
+            or query_rewrite.canonicalize_study_plan_request(question),
+            800,
+        ),
+    }
+    retained_claims = [
+        item for item in existing_claims
+        if item.get("canonical_field") in fields
+        and item.get("canonical_field") != "link"
+    ]
+    domains = list(dict.fromkeys(
+        _DOMAIN_BY_FIELD[field]
+        for field in fields
+        if field in _DOMAIN_BY_FIELD
+    ))
+    operation = str(semantic.get("operation") or "lookup")
+    if len(fields) == 1 and operation in {"list", "count", "exhaustiveness"}:
+        operation = "lookup"
+
+    changes = {
+        "requested_fields": fields,
+        "claims": [link_claim, *retained_claims],
+        "entities": entities,
+        "domains": domains or ["contacts"],
+        "operation": operation,
+        "expected_answer_type": (
+            "exact_link" if fields == ["link"] else "multipart"
+        ),
+    }
+    changed: list[str] = []
+    for field, value in changes.items():
+        before = semantic.get(field)
+        if before == value:
+            continue
+        _record_semantic_override(
+            semantic,
+            field=field,
+            before=before,
+            after=value,
+            source="corpus_validation",
+            reason="validated_academic_plan_resource_intent",
+            applied=True,
+        )
+        semantic[field] = value
+        changed.append(field)
+
+    decision = semantic.get("effective_semantic_decision")
+    if isinstance(decision, dict):
+        decision.update({
+            "operation": operation,
+            "requested_fields": list(fields),
+            "domains": list(changes["domains"]),
+            "entity_roles": [
+                role for role in _ACADEMIC_ENTITY_ROLES if entities.get(role)
+            ],
+            "expected_answer_type": changes["expected_answer_type"],
+        })
+    return {
+        "applied": bool(changed),
+        "changed_fields": changed,
+        "program": program,
+    }
+
+
 def _semantic_subject_is_grounded(semantic: dict[str, Any]) -> bool:
     contract = semantic.get("semantic_contract")
     return bool(
@@ -1753,6 +1900,9 @@ def reconcile_semantic_slots(
     field_authority = _apply_field_authority(
         semantic, raw_model=raw_model or {}, question=question,
     )
+    study_plan_link_contract = _enforce_study_plan_link_semantics(
+        semantic, question=question,
+    )
     closure_applied = bool(field_authority.get("closure_applied"))
     _strip_invalid_history_academic_anchor(semantic)
     explicit_slots = _current_explicit_slots(question)
@@ -1813,7 +1963,15 @@ def reconcile_semantic_slots(
         key for key in ("faculty", "program")
         if semantic_entities.get(key)
     ]
-    if closure_applied and len(semantic_roles) == 1:
+    validated_plan_program = (
+        str(study_plan_link_contract.get("program") or "").strip()
+        if isinstance(study_plan_link_contract, dict) else ""
+    )
+    if validated_plan_program:
+        role = "program"
+        role_source = "corpus_study_plan_resource"
+        observed_subject = validated_plan_program
+    elif closure_applied and len(semantic_roles) == 1:
         role = semantic_roles[0]
         role_source = "semantic_model"
         observed_subject = _current_subject(question, role=role)
@@ -1934,6 +2092,8 @@ def reconcile_semantic_slots(
         "result_set_binding": dict(result_set_binding),
         **dict(result_set_binding),
     })
+    if study_plan_link_contract is not None:
+        contract["study_plan_link"] = study_plan_link_contract
     clarification_requested = bool(
         semantic.get("needs_clarification")
         or semantic.get("decision") == "clarify"

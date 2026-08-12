@@ -657,6 +657,118 @@ def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members(
     assert f"للفرع {expected_branch}" in result["standalone_query"]
 
 
+def test_study_plan_resource_contract_restores_link_as_the_primary_claim():
+    name_vocabulary.install(name_vocabulary.build([{
+        "scope": {
+            "faculty": "كلية الطب",
+            "program": "الطب البشري",
+            "degree_level": "bachelor",
+        },
+    }]))
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "confidence": 0.96,
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["programs", "documents"],
+        "requested_fields": ["programs", "documents"],
+        "entities": {},
+        "standalone_query": "بدي رابط خطة الطب",
+        "claims": [{
+            "surface_text": "بدي رابط خطة الطب",
+            "canonical_field": "documents",
+            "entity": "الطب",
+            "answer_type": "document_list",
+            "confidence": 0.96,
+            "refined_query": "خطة الطب",
+        }],
+    }
+
+    raw_model = {
+        **semantic,
+        "entities": dict(semantic["entities"]),
+        "claims": [dict(claim) for claim in semantic["claims"]],
+    }
+    result = reconcile_semantic_slots(
+        semantic,
+        question="بدي رابط خطة الطب",
+        raw_model=raw_model,
+    )
+
+    assert result["requested_fields"] == ["link"]
+    assert result["domains"] == ["contacts"]
+    assert result["entities"]["program"] == "الطب البشري"
+    assert [claim["canonical_field"] for claim in result["claims"]] == [
+        "link",
+    ]
+    assert result["claims"][0]["entity"] == "الطب البشري"
+    contract = result["semantic_slot_contract"]["study_plan_link"]
+    assert contract["applied"] is True
+    assert contract["program"] == "الطب البشري"
+
+
+def test_study_plan_resource_contract_keeps_explicit_additional_documents():
+    name_vocabulary.install(name_vocabulary.build([{
+        "scope": {
+            "faculty": "كلية الطب",
+            "program": "الطب البشري",
+            "degree_level": "bachelor",
+        },
+    }]))
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "confidence": 0.96,
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["contacts", "programs", "documents"],
+        "requested_fields": ["link", "programs", "documents"],
+        "entities": {"program": "الطب البشري"},
+        "standalone_query": "بدي رابط خطة الطب البشري والوثائق المطلوبة",
+        "claims": [
+            {
+                "surface_text": "رابط خطة الطب البشري",
+                "canonical_field": "link",
+                "entity": "الطب البشري",
+                "answer_type": "exact_link",
+                "confidence": 0.96,
+                "refined_query": "رابط خطة الطب البشري",
+            },
+            {
+                "surface_text": "الوثائق المطلوبة",
+                "canonical_field": "documents",
+                "entity": "الطب البشري",
+                "answer_type": "document_list",
+                "confidence": 0.96,
+                "refined_query": "وثائق الطب البشري",
+            },
+            {
+                "surface_text": "برنامج الطب البشري",
+                "canonical_field": "programs",
+                "entity": "الطب البشري",
+                "answer_type": "program_or_list",
+                "confidence": 0.96,
+                "refined_query": "برنامج الطب البشري",
+            },
+        ],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="بدي رابط خطة الطب البشري والوثائق المطلوبة",
+    )
+
+    assert result["requested_fields"] == ["link", "documents"]
+    assert [claim["canonical_field"] for claim in result["claims"]] == [
+        "link", "documents",
+    ]
+
+
 @pytest.mark.parametrize(
     ("question", "field"),
     [
