@@ -114,8 +114,9 @@ index and sessions live in Mongo. Every `git push` to `main` redeploys automatic
 | `POST /api/auth/login` · `/register` · `GET /api/auth/me` | JWT auth (bcrypt) |
 | `POST /api/chat` | authenticated chat (identity and role from the token) |
 | `POST /api/chat/guest` | guest chat (public files only, IP rate limit; accepts optional browser-side `history`) |
+| `POST /api/chat/guest/stream` | SSE token streaming for guests with the same browser-side history contract |
 | `POST /api/chat/student` | student chat with their academic record merged in |
-| `POST /api/chat/student/stream` | token-by-token streaming for any authenticated role |
+| `POST /api/chat/student/stream` | SSE token streaming for any authenticated role |
 | `GET/DELETE /api/sessions/me/history` | the token owner's own history only |
 | `GET /api/admin/files` · `POST` · `PATCH …/access` · `DELETE` | file management (admin) |
 | `POST /api/admin/files/{id}/process` · `/publish` · `/rollback/{v}` | publish cycle & versions |

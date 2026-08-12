@@ -10,7 +10,7 @@
   <link rel="icon" type="image/png" href="/app/assets/iug-logo.png?v=1" />
   <link rel="preload" as="image" href="/app/assets/iug-logo.png?v=1" fetchpriority="high" />
   <link rel="stylesheet" href="/app/styles.css?v=15" />
-  <link rel="stylesheet" href="/app/chat.css?v=21" />
+  <link rel="stylesheet" href="/app/chat.css?v=22" />
 </head>
 <body class="chat-body">
   <a class="skip-link" href="#scroll">تخطي إلى المحادثة</a>
@@ -37,6 +37,7 @@
       </div>
       <span class="chat__status" aria-label="الخدمة متصلة">متصل</span>
       <a class="chat__portal" id="portalLink" href="/app/employee.html" hidden>لوحة العمل</a>
+      <span class="chat__remaining" id="remainingMessages" aria-live="polite">20 رسالة متبقية</span>
       <button class="chat__logout" id="logout" type="button" title="تسجيل الخروج" aria-label="تسجيل الخروج">
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M10 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h4v-2H6V5h4V3Zm7 4-1.4 1.4L17.2 10H10v2h7.2l-1.6 1.6L17 15l4-4-4-4Z"/></svg>
       </button>
@@ -96,7 +97,7 @@
     </form>
   </div>
 
-  <script src="/app/chat.js?v=16"></script>
+  <script src="/app/chat.js?v=19"></script>
   <script>
     // زر "الانتقال إلى آخر رسالة" يظهر فقط عند التمرير لأعلى.
     (function () {

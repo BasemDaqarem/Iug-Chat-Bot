@@ -8,10 +8,12 @@ this class only orchestrates.
 import hashlib
 import hmac
 import json
+import queue
 import re
+import threading
 import time
 from datetime import date
-from typing import List
+from typing import Callable, List
 from uuid import uuid4
 
 import numpy as np
@@ -51,7 +53,7 @@ from app.cache import TTLCache
 from app.chunking import SENSITIVE_MARKER
 from app.errors import ChatbotError, ServiceNotReadyError
 from app.knowledge_base import KnowledgeBase
-from app.llm import chat_completion
+from app.llm import StreamTruncatedError, chat_completion, stream_completion
 from app.log import get_logger
 from app import prompts
 from app.prompts import (
@@ -647,6 +649,8 @@ class IUGChatbot:
         api_url: str | None = None,
         api_key: str | None = None,
         reasoning_effort: str | None = None,
+        delta_callback: Callable[[str], None] | None = None,
+        reset_callback: Callable[[], None] | None = None,
     ) -> str:
         """Generate and normalize an answer without mutating chat history."""
         started = time.perf_counter()
@@ -675,8 +679,8 @@ class IUGChatbot:
             }
 
         try:
-            answer = self._strip_markdown_tables(
-                chat_completion(
+            if delta_callback is None:
+                raw_answer = chat_completion(
                     system,
                     user_message,
                     max_tokens=max_tokens,
@@ -686,7 +690,32 @@ class IUGChatbot:
                     reasoning_effort=reasoning_effort,
                     usage_callback=capture_usage,
                 )
-            )
+            else:
+                token_budget = max_tokens or config.LLM_MAX_TOKENS
+                for attempt in range(1, config.LLM_MAX_RETRIES + 1):
+                    parts = []
+                    try:
+                        for delta in stream_completion(
+                            system,
+                            user_message,
+                            max_tokens=token_budget,
+                            model=model,
+                            url=api_url,
+                            api_key=api_key,
+                            reasoning_effort=reasoning_effort,
+                            usage_callback=capture_usage,
+                        ):
+                            parts.append(delta)
+                            delta_callback(delta)
+                    except StreamTruncatedError:
+                        if attempt < config.LLM_MAX_RETRIES:
+                            token_budget *= 2
+                            if reset_callback is not None:
+                                reset_callback()
+                            continue
+                    raw_answer = "".join(parts).strip()
+                    break
+            answer = self._strip_markdown_tables(raw_answer)
         except Exception as exc:
             retrieval.record_trace({
                 "scope": "llm_completion",
@@ -1971,6 +2000,8 @@ class IUGChatbot:
         session_id: str,
         *,
         client_history: list | None = None,
+        delta_callback: Callable[[str], None] | None = None,
+        reset_callback: Callable[[], None] | None = None,
     ) -> tuple[str, np.ndarray | None, dict]:
         """Generate exactly one answer and record non-gating integrity hints.
 
@@ -2012,11 +2043,18 @@ class IUGChatbot:
             (prepared["system"] + "\x00" + user_message).encode("utf-8")
         ).hexdigest()
         generation_started = time.perf_counter()
+        completion_kwargs = {
+            "max_tokens": prepared.get("generation_max_tokens"),
+            "component": "answer_generation",
+        }
+        if delta_callback is not None:
+            completion_kwargs["delta_callback"] = delta_callback
+        if reset_callback is not None:
+            completion_kwargs["reset_callback"] = reset_callback
         answer = self._complete_llm(
             prepared["system"],
             user_message,
-            max_tokens=prepared.get("generation_max_tokens"),
-            component="answer_generation",
+            **completion_kwargs,
         )
 
         validation_sources = list(
@@ -2522,6 +2560,8 @@ class IUGChatbot:
         safety_directive: str | None = None,
         authoritative_evidence: list[str] | None = None,
         trace_id: str | None = None,
+        delta_callback: Callable[[str], None] | None = None,
+        reset_callback: Callable[[], None] | None = None,
     ) -> dict:
         """
         Same idea as chat_with_file(), but searches across ALL currently
@@ -2607,12 +2647,17 @@ class IUGChatbot:
                         )
                     )
                 else:
+                    generation_kwargs = {"client_history": client_history}
+                    if delta_callback is not None:
+                        generation_kwargs["delta_callback"] = delta_callback
+                    if reset_callback is not None:
+                        generation_kwargs["reset_callback"] = reset_callback
                     answer, q_vec, validation_metadata = (
                         self._generate_validated_answer(
                             prepared,
                             question,
                             session_id,
-                            client_history=client_history,
+                            **generation_kwargs,
                         )
                     )
         except Exception as exc:
@@ -5003,16 +5048,17 @@ class IUGChatbot:
         *,
         allowed_collections,
         trace_id: str | None = None,
+        client_history: list | None = None,
+        raise_errors: bool = False,
+        include_final_answer: bool = False,
     ):
-        """Validated streaming twin of ``chat_as_principal``.
+        """Streaming twin of ``chat_as_principal`` using real provider deltas.
 
-        Generation is buffered server-side, checked, and corrected before the
-        first answer byte is emitted.  The validated LLM answer is then sent in
-        small chunks so the UI keeps its streaming behaviour without exposing a
-        rejected first draft.
-
-        Errors after the first byte surface as visible text — the HTTP status
-        was already sent and can no longer become a clean 502."""
+        Retrieval and prompt construction still run through the exact blocking
+        RAG orchestrator. Only answer generation is observed in a worker so
+        each upstream text delta can be yielded immediately; final validation,
+        tracing, and history persistence remain owned by that orchestrator.
+        """
         safety_directive = None
         authoritative_evidence = None
         if principal.role == Role.STUDENT and privacy.asks_about_other_student(
@@ -5041,27 +5087,71 @@ class IUGChatbot:
                 major = ((account or {}).get("profile") or {}).get("major")
                 retrieval_question = query_rewrite.personalize_query(question, major)
 
-        try:
-            result = self.chat_with_all_files(
-                question,
-                principal.subject,
-                private_context=private_context,
-                allowed_collections=allowed_collections,
-                role_prompt=prompt_for(principal),
-                retrieval_question=retrieval_question,
-                safety_directive=safety_directive,
-                authoritative_evidence=authoritative_evidence,
-                trace_id=trace_id,
-            )
-        except ChatbotError as exc:
-            yield "⚠️ " + exc.message
-            return
+        messages: queue.Queue[tuple[str, object]] = queue.Queue()
 
-        answer = result["answer"]
-        if not answer:
+        def generate() -> None:
+            try:
+                result = self.chat_with_all_files(
+                    question,
+                    principal.subject,
+                    private_context=private_context,
+                    allowed_collections=allowed_collections,
+                    role_prompt=prompt_for(principal),
+                    retrieval_question=retrieval_question,
+                    client_history=client_history,
+                    safety_directive=safety_directive,
+                    authoritative_evidence=authoritative_evidence,
+                    trace_id=trace_id,
+                    delta_callback=lambda delta: messages.put(("delta", delta)),
+                    reset_callback=lambda: messages.put(("reset", None)),
+                )
+            except Exception as exc:
+                messages.put(("error", exc))
+                return
+            messages.put(("completed", result))
+
+        worker = threading.Thread(
+            target=generate,
+            name="rag-answer-stream",
+            daemon=True,
+        )
+        worker.start()
+        emitted = False
+        while True:
+            kind, payload = messages.get()
+            if kind == "delta":
+                emitted = True
+                yield str(payload)
+                continue
+            if kind == "reset":
+                emitted = False
+                if include_final_answer:
+                    yield {"type": "response.output_text.reset"}
+                continue
+            if kind == "error":
+                if raise_errors:
+                    raise payload
+                if isinstance(payload, ChatbotError):
+                    yield "⚠️ " + payload.message
+                else:
+                    log.exception(
+                        "Unexpected streaming answer failure",
+                        exc_info=(type(payload), payload, payload.__traceback__),
+                    )
+                    yield "⚠️ تعذّر إكمال الإجابة. حاول مرة أخرى."
+                return
+
+            result = payload if isinstance(payload, dict) else {}
+            answer = str(result.get("answer") or "")
+            if include_final_answer:
+                yield {"type": "response.completed", "output_text": answer}
+                return
+            # Semantic-direct answers have no Answer-LLM delta stream. Emit the
+            # already generated answer once; ordinary RAG answers have already
+            # arrived token by token through delta_callback.
+            if answer and not emitted:
+                yield answer
             return
-        for start in range(0, len(answer), 96):
-            yield answer[start:start + 96]
 
     def chat_as_principal(
         self,

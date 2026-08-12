@@ -12,6 +12,7 @@ FastAPI runs sync routes in its threadpool, so one slow LLM call never blocks
 the event loop or other requests.
 """
 
+import json
 import time
 
 from fastapi import APIRouter, Depends
@@ -34,6 +35,7 @@ from app.api.schemas import (
     guest_history_for_prompt,
 )
 from app.chatbot import IUGChatbot
+from app.errors import ChatbotError
 from app.rbac import Principal, Role
 
 # Upstream failures (LLM / embeddings) raise UpstreamServiceError inside the
@@ -47,6 +49,51 @@ router = APIRouter(
         502: {"model": ErrorResponse, "description": "خطأ من خدمة خارجية (LLM/Embeddings)"},
     },
 )
+
+
+def _stream_headers(trace_id: str) -> dict[str, str]:
+    return {
+        "X-Accel-Buffering": "no",
+        "Cache-Control": "no-cache, no-store, no-transform",
+        "X-Trace-ID": trace_id,
+    }
+
+
+def _sse_event(event_type: str, **payload) -> str:
+    data = json.dumps(
+        {"type": event_type, **payload},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"event: {event_type}\ndata: {data}\n\n"
+
+
+def _answer_sse(chunks, *, trace_id: str, conversation_id: str | None = None):
+    """Translate answer deltas into the semantic SSE lifecycle used by the UI."""
+    metadata = {"trace_id": trace_id}
+    if conversation_id is not None:
+        metadata["conversation_id"] = conversation_id
+    yield _sse_event("response.created", **metadata)
+    final_payload = dict(metadata)
+    try:
+        for item in chunks:
+            if isinstance(item, dict) and item.get("type") == "response.completed":
+                final_payload["output_text"] = str(item.get("output_text") or "")
+            elif isinstance(item, dict) and item.get("type") == "response.output_text.reset":
+                yield _sse_event("response.output_text.reset")
+            elif item:
+                yield _sse_event("response.output_text.delta", delta=str(item))
+    except ChatbotError as exc:
+        yield _sse_event("error", message=exc.message, **metadata)
+        return
+    except Exception:
+        yield _sse_event(
+            "error",
+            message="تعذّر إكمال الإجابة. حاول مرة أخرى.",
+            **metadata,
+        )
+        return
+    yield _sse_event("response.completed", **final_payload)
 
 
 @router.post(
@@ -89,17 +136,15 @@ def chat_stream(
     principal: Principal = Depends(rate_limited_principal),
     bot: IUGChatbot = Depends(get_bot),
 ) -> StreamingResponse:
-    # Belt-and-braces: tell any proxy NOT to buffer this response either.
     trace_id = uuid4().hex
-    stream_headers = {
-        "X-Accel-Buffering": "no",
-        "Cache-Control": "no-cache",
-        "X-Trace-ID": trace_id,
-    }
+    stream_headers = _stream_headers(trace_id)
     if not isinstance(bot, IUGChatbot):  # injected test/legacy bot — no Mongo
         return StreamingResponse(
-            bot.stream_answer(body.question, principal.subject),
-            media_type="text/plain; charset=utf-8", headers=stream_headers,
+            _answer_sse(
+                bot.stream_answer(body.question, principal.subject),
+                trace_id=trace_id,
+            ),
+            media_type="text/event-stream", headers=stream_headers,
         )
     # Streaming sends HTTP 200 before consuming the generator.  Readiness must
     # therefore be checked here, while a clean 503 can still be returned.
@@ -107,13 +152,18 @@ def chat_stream(
     available = {item["collection"] for item in bot.get_uploaded_files_list()}
     allowed = file_catalog.allowed_collections(principal, available)
     return StreamingResponse(
-        bot.stream_answer(
-            body.question,
-            principal,
-            allowed_collections=allowed,
+        _answer_sse(
+            bot.stream_answer(
+                body.question,
+                principal,
+                allowed_collections=allowed,
+                trace_id=trace_id,
+                raise_errors=True,
+                include_final_answer=True,
+            ),
             trace_id=trace_id,
         ),
-        media_type="text/plain; charset=utf-8", headers=stream_headers,
+        media_type="text/event-stream", headers=stream_headers,
     )
 
 
@@ -136,6 +186,48 @@ def chat(
     return ChatResponse(**bot.chat_as_principal(
         body.question, principal, allowed_collections=allowed
     ))
+
+
+@router.post(
+    "/guest/stream",
+    summary="محادثة الزائر — بث حي مع سياق المحادثة",
+    dependencies=[Depends(guest_chat_rate_limit)],
+)
+def chat_guest_stream(
+    body: StudentChatRequest,
+    bot: IUGChatbot = Depends(get_bot),
+) -> StreamingResponse:
+    conversation_id = body.conversation_id or uuid4().hex
+    principal = Principal.guest(f"guest-chain:{conversation_id}")
+    trace_id = uuid4().hex
+    stream_headers = _stream_headers(trace_id)
+    if not isinstance(bot, IUGChatbot):
+        chunks = bot.stream_answer(body.question, principal.subject)
+    else:
+        bot.ensure_ready()
+        available = {item["collection"] for item in bot.get_uploaded_files_list()}
+        allowed = file_catalog.allowed_collections(principal, available)
+        client_history = []
+        if body.history:
+            client_history = guest_history_for_prompt(body.history, now=time.time())
+        chunks = bot.stream_answer(
+            body.question,
+            principal,
+            allowed_collections=allowed,
+            trace_id=trace_id,
+            client_history=client_history,
+            raise_errors=True,
+            include_final_answer=True,
+        )
+    return StreamingResponse(
+        _answer_sse(
+            chunks,
+            trace_id=trace_id,
+            conversation_id=conversation_id,
+        ),
+        media_type="text/event-stream",
+        headers=stream_headers,
+    )
 
 
 @router.post(

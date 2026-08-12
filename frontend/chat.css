@@ -142,6 +142,36 @@
   border-color: var(--brand-green);
 }
 
+.chat__remaining {
+  min-width: 92px;
+  min-height: 38px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 11px;
+  color: var(--brand-green-active);
+  background: linear-gradient(135deg, var(--brand-mint-soft), #fff);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  font-size: 10.5px;
+  font-weight: 900;
+  text-align: center;
+  white-space: nowrap;
+  transition: color .2s ease, background .2s ease, border-color .2s ease;
+}
+
+.chat__remaining.is-last {
+  color: #8a5b00;
+  background: #fff8e6;
+  border-color: #e8c66e;
+}
+
+.chat__remaining.is-countdown {
+  color: #9b2c24;
+  background: var(--danger-soft);
+  border-color: #edb9b4;
+}
+
 .chat__logout {
   width: 42px;
   height: 42px;
@@ -413,6 +443,23 @@
   overflow-wrap: anywhere;
 }
 
+.msg--bot .msg__bubble.is-streaming::after {
+  content: "";
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-inline-start: 3px;
+  vertical-align: -.15em;
+  background: var(--brand-green);
+  border-radius: 2px;
+  animation: typingCaret .75s steps(1, end) infinite;
+}
+
+@keyframes typingCaret {
+  0%, 48% { opacity: 1; }
+  49%, 100% { opacity: 0; }
+}
+
 /* Structured answers — fee tables, requirement lists, etc. */
 .msg--bot .msg__bubble table {
   width: 100%;
@@ -666,6 +713,12 @@
 
   .chat__status { display: none; }
   .chat__portal { padding-inline: 9px; font-size: 10.5px; }
+  .chat__remaining {
+    min-width: 78px;
+    min-height: 36px;
+    padding-inline: 8px;
+    font-size: 9.5px;
+  }
 
   .composer-hint {
     max-width: calc(100% - 12px);
@@ -715,6 +768,7 @@
   }
 
   .chat__portal { display: none; }
+  .chat__remaining { min-width: 72px; padding-inline: 6px; font-size: 9px; }
   .chat__title { font-size: 13px; }
   .chat__sub { font-size: 10.5px; }
 }
