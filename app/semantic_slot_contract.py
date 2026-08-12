@@ -291,6 +291,25 @@ def _same_academic_entity(left: Any, right: Any) -> bool:
     )
 
 
+def _validated_entity_match(
+    value: Any, validated_entities: dict[str, Any],
+) -> str | None:
+    """Match a model entity to a corpus-validated entity without guessing."""
+    for role in _ACADEMIC_ENTITY_ROLES:
+        candidate = _bounded(validated_entities.get(role), 240)
+        if candidate and _same_academic_entity(candidate, value):
+            return candidate
+    program = name_vocabulary.installed().unique_program_in_scope(
+        value,
+        faculty=validated_entities.get("faculty"),
+        degree=validated_entities.get("degree_level"),
+    )
+    candidate = _bounded(validated_entities.get("program"), 240)
+    if program and candidate and _same_academic_entity(program, candidate):
+        return candidate
+    return None
+
+
 def _semantic_threshold() -> float:
     try:
         return float(config.SEMANTIC_PLANNER_MIN_CONFIDENCE)
@@ -375,6 +394,12 @@ def _validated_model_academic_entities(
                 canonical = current
             elif corpus:
                 canonical = corpus
+            elif role == "program":
+                canonical = vocabulary.unique_program_in_scope(
+                    raw_value,
+                    faculty=result.get("faculty"),
+                    degree=result.get("degree_level"),
+                )
         if (
             not canonical and effective_value and grounded_effective
             and _same_academic_entity(effective_value, raw_value)
@@ -454,7 +479,9 @@ def _valid_model_claims(
             matched = None
         safe_entity = None
         if raw_entity:
-            safe_entity = next((
+            safe_entity = _validated_entity_match(
+                raw_entity, validated_entities
+            ) or next((
                 value for value in safe_entity_values
                 if _same_academic_entity(value, raw_entity)
             ), None)
@@ -513,7 +540,9 @@ def _valid_effective_claims(
         semantic_entity = _bounded(item.get("entity"), 240) or None
         safe_entity = None
         if semantic_entity:
-            safe_entity = next((
+            safe_entity = _validated_entity_match(
+                semantic_entity, validated_entities
+            ) or next((
                 value for value in safe_entity_values
                 if _same_academic_entity(value, semantic_entity)
             ), None)
@@ -553,12 +582,7 @@ def _raw_academic_roles_are_resolved(
     )
     return all(
         not raw_entities.get(role)
-        or (
-            validated_entities.get(role)
-            and _same_academic_entity(
-                raw_entities.get(role), validated_entities.get(role)
-            )
-        )
+        or _validated_entity_match(raw_entities.get(role), validated_entities)
         for role in _ACADEMIC_ENTITY_ROLES
     )
 

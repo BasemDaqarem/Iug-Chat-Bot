@@ -12,7 +12,7 @@ import hashlib
 import re
 from typing import Any
 
-from app import name_vocabulary
+from app import name_vocabulary, query_rewrite
 from app.conversation_frame import ConversationFrame, QueryPlan
 from app.text_norm import normalize_arabic, tokenize
 
@@ -528,6 +528,39 @@ _PROGRAM_IDENTITY_LEAVES = {
     "program", "program_name", "programme", "programme_name",
 }
 
+_SCOPE_PROGRAM_RE = re.compile(
+    r"(?:^|[؛;])\s*program\s*:\s*(?P<value>.*?)(?=\s*[؛;]|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _study_plan_link_matches_program(text: str, entity: object) -> bool:
+    """Bind a plan URL to the exact programme identity in one evidence unit."""
+    if not _URL_RE.search(text):
+        return False
+    vocabulary = name_vocabulary.installed()
+    expected = vocabulary.resolve_as(entity, "program")
+    if not expected:
+        return False
+    identities = [
+        match.group("value").strip()
+        for match in _STRUCTURED_LINE_RE.finditer(text)
+        if match.group("key").rsplit(".", 1)[-1].lower()
+        in _PROGRAM_IDENTITY_LEAVES
+        and match.group("value").strip()
+    ]
+    identities.extend(
+        match.group("value").strip()
+        for line in text.splitlines()
+        if normalize_arabic(line).startswith("النطاق:")
+        for match in _SCOPE_PROGRAM_RE.finditer(line)
+    )
+    for identity in identities:
+        actual = vocabulary.resolve_as(identity, "program")
+        if actual and actual == expected:
+            return True
+    return False
+
 
 def _matching_parent_fee_indexes(
     evidence: list[str], parent_terms: list[str]
@@ -717,6 +750,23 @@ def build_evidence_map(
                     ),
                 )
             relationship_unresolved = False
+            if (
+                claim.canonical_field == "link"
+                and claim_role == "program"
+                and query_rewrite.is_academic_study_plan_request(
+                    plan.original_question
+                )
+            ):
+                indexes = [
+                    index for index in indexes
+                    if _study_plan_link_matches_program(
+                        all_evidence[index], claim.entity
+                    )
+                ]
+                if not indexes and _has_exact_field_candidate(
+                    "link", all_evidence
+                ):
+                    relationship_unresolved = True
             if (
                 not indexes
                 and claim.canonical_field == "fee"

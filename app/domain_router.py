@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass
 import re
 from typing import Any
 
+from app import query_rewrite
 from app.conversation_frame import ConversationFrame, QueryPlan
 from app.text_norm import normalize_arabic
 
@@ -49,6 +50,10 @@ _IDENTITY_AND_SCOPE_KEYS = {
     "الفئه", "الفئة", "الفرع", "المرحله", "المرحلة", "العمله", "العملة",
 }
 
+_STUDY_PLAN_LINK_LEAVES = {
+    "study_plan_url", "study_plan_link", "plan_url", "plan_link",
+}
+
 
 def _is_identity_or_scope_line(line: str) -> bool:
     if ":" not in line:
@@ -57,6 +62,37 @@ def _is_identity_or_scope_line(line: str) -> bool:
     key = re.sub(r"\[\d+\]", "", key)
     leaf = key.rsplit(".", 1)[-1]
     return leaf in _IDENTITY_AND_SCOPE_KEYS
+
+
+def _is_study_plan_link_line(line: str) -> bool:
+    if ":" in line:
+        key = normalize_arabic(line.split(":", 1)[0]).lower().replace(" ", "_")
+        key = re.sub(r"\[\d+\]", "", key)
+        if key.rsplit(".", 1)[-1] in _STUDY_PLAN_LINK_LEAVES:
+            return "http://" in line.lower() or "https://" in line.lower()
+    normalized = normalize_arabic(line)
+    return bool(
+        ("http://" in line.lower() or "https://" in line.lower())
+        and "خطه" in normalized
+    )
+
+
+def _is_program_scope_line(line: str) -> bool:
+    normalized = normalize_arabic(line)
+    return normalized.startswith("النطاق:") and "program:" in line.lower()
+
+
+def _needs_study_plan_link_projection(plan: QueryPlan | None) -> bool:
+    return bool(
+        plan
+        and query_rewrite.is_academic_study_plan_request(
+            str(getattr(plan, "original_question", "") or "")
+        )
+        and any(
+            getattr(claim, "canonical_field", None) == "link"
+            for claim in (getattr(plan, "claims", None) or [])
+        )
+    )
 
 
 @dataclass(slots=True)
@@ -101,6 +137,7 @@ def project_structured_evidence(
     chunks: list[str],
     *,
     max_lines: int = 80,
+    plan: QueryPlan | None = None,
 ) -> list[str]:
     """Extract exact relevant lines while retaining each source header."""
     if not route.structured_first or not chunks:
@@ -112,6 +149,7 @@ def project_structured_evidence(
     )
     if not markers:
         return []
+    keep_study_plan_link = _needs_study_plan_link_projection(plan)
     selected: list[str] = []
     for chunk in chunks:
         lines = [line.strip() for line in chunk.splitlines() if line.strip()]
@@ -120,6 +158,8 @@ def project_structured_evidence(
             line for line in lines[1:]
             if (
                 _is_identity_or_scope_line(line)
+                or (keep_study_plan_link and _is_program_scope_line(line))
+                or (keep_study_plan_link and _is_study_plan_link_line(line))
                 or any(marker in normalize_arabic(line) for marker in markers)
             )
         ]

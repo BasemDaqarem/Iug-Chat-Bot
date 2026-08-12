@@ -304,6 +304,50 @@ class NameVocabulary:
             result.append(spellings[0] if spellings else program)
         return result
 
+    def unique_program_in_scope(
+        self, surface: object, *, faculty: object, degree: object,
+    ) -> str | None:
+        """Resolve a spelling variant inside one unambiguous degree scope.
+
+        Semantic models sometimes omit Arabic definite articles (for example
+        ``هندسة معمارية`` for ``الهندسة المعمارية (عام)``).  Treating that as
+        a global alias is unsafe when bachelor and postgraduate programmes, or
+        sibling variants, share the same lexical core.  The degree is required;
+        a validated faculty narrows it further when present.  Exactly one
+        corpus child must match after removing articles and a trailing category
+        marker.
+        """
+        if not str(degree or "").strip():
+            return None
+        wanted = _articleless_program_key(surface)
+        if not wanted:
+            return None
+        matches: list[str] = []
+        faculties = (
+            [faculty]
+            if str(faculty or "").strip()
+            else [
+                spellings[0] if spellings else canonical
+                for canonical, spellings in self.spellings_by_kind_canonical
+                .get("faculty", {}).items()
+            ]
+        )
+        for scoped_faculty in faculties:
+            for program in self.programs_of_faculty(scoped_faculty, degree):
+                if _articleless_program_key(program) != wanted:
+                    continue
+                canonical = self.resolve_as(program, "program") or _key(program)
+                if canonical not in matches:
+                    matches.append(canonical)
+        if len(matches) != 1:
+            return None
+        spellings = (
+            self.spellings_by_kind_canonical.get("program", {}).get(
+                matches[0], ()
+            )
+        )
+        return spellings[0] if spellings else matches[0]
+
     def resolve(self, surface: object) -> str | None:
         """The official name for a surface form, or None when unrecognised."""
         key = _key(surface)
@@ -512,6 +556,15 @@ def _without_trailing_category(name: str) -> str:
     while tokens and tokens[-1] in _CATEGORY_ONLY:
         tokens.pop()
     return " ".join(tokens)
+
+
+def _articleless_program_key(value: object) -> str:
+    """Narrow comparison key used only by ``unique_program_in_scope``."""
+    tokens = _without_trailing_category(_key(value)).split()
+    return " ".join(
+        token[2:] if token.startswith("ال") and len(token) > 4 else token
+        for token in tokens
+    )
 
 
 def _declitic_forms(token: str) -> tuple[str, ...]:

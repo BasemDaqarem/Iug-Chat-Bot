@@ -2939,7 +2939,11 @@ class IUGChatbot:
                 and str(turn.get("user") or "").strip()
             ]
             semantic_planner = run_semantic_planner(
-                question=question,
+                question=(
+                    conversation_question
+                    if query_rewrite.is_academic_study_plan_request(question)
+                    else question
+                ),
                 deterministic_plan=deterministic_plan,
                 conversation_frame=deterministic_frame,
                 recent_user_turns=recent_user_turns,
@@ -3935,13 +3939,23 @@ class IUGChatbot:
         )
 
         structured_projection = project_structured_evidence(
-            domain_route, relevant_chunks
+            domain_route, relevant_chunks, plan=plan
         )
         if structured_projection:
-            authoritative.append(
+            projection_header = (
                 "[إسقاط حقلي من المقاطع؛ القيم منقولة حرفياً]\n"
-                + "\n\n".join(structured_projection)
             )
+            if query_rewrite.is_academic_study_plan_request(
+                plan.original_question
+            ):
+                authoritative.extend(
+                    projection_header + item
+                    for item in structured_projection
+                )
+            else:
+                authoritative.append(
+                    projection_header + "\n\n".join(structured_projection)
+                )
 
         source_metadata_extracted = bool(
             history

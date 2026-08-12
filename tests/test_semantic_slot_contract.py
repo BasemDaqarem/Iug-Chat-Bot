@@ -9,6 +9,7 @@ from app.semantic_slot_contract import (
     _clear_stale_plan_slots,
     _result_set_operation,
     _role_hint,
+    _validated_model_academic_entities,
     reconcile_semantic_slots,
 )
 
@@ -44,6 +45,90 @@ def _install_it_collision_vocabulary():
         },
     ]
     name_vocabulary.install(name_vocabulary.build(records))
+
+
+def _install_architecture_variant_vocabulary():
+    records = [
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "الهندسة المعمارية (عام)",
+                "degree_level": "bachelor",
+            },
+        },
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "الهندسة المعمارية / تصميم داخلي",
+                "degree_level": "bachelor",
+            },
+        },
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "الهندسة المعمارية",
+                "degree_level": "masters",
+            },
+        },
+    ]
+    name_vocabulary.install(name_vocabulary.build(records))
+
+
+def test_articleless_program_name_resolves_only_in_unique_faculty_degree_scope():
+    _install_architecture_variant_vocabulary()
+    vocabulary = name_vocabulary.installed()
+
+    assert vocabulary.unique_program_in_scope(
+        "هندسة معمارية",
+        faculty="كلية الهندسة",
+        degree="bachelor",
+    ) == "الهندسة المعمارية (عام)"
+    assert vocabulary.unique_program_in_scope(
+        "هندسة معمارية",
+        faculty=None,
+        degree="bachelor",
+    ) == "الهندسة المعمارية (عام)"
+    assert vocabulary.unique_program_in_scope(
+        "هندسة معمارية",
+        faculty="كلية الهندسة",
+        degree=None,
+    ) is None
+    assert vocabulary.unique_program_in_scope(
+        "هندسة معمارية داخلية",
+        faculty="كلية الهندسة",
+        degree="bachelor",
+    ) is None
+
+
+def test_semantic_model_articleless_program_keeps_program_claim_binding():
+    _install_architecture_variant_vocabulary()
+    effective = {
+        "semantic_contract": {"action": "current"},
+        "entities": {
+            "faculty": "كلية الهندسة",
+            "degree_level": "bachelor",
+        },
+        "claims": [],
+    }
+    raw_model = {
+        "entities": {
+            "faculty": "كلية الهندسة",
+            "program": "هندسة معمارية",
+            "degree_level": "bachelor",
+        },
+    }
+
+    entities = _validated_model_academic_entities(
+        raw_model,
+        effective,
+        question=(
+            "ايش بلزمني عشان اسجل هندسة معمارية من معدل وسعر وشروط "
+            "ورابط التسجيل؟"
+        ),
+    )
+
+    assert entities["program"] == "الهندسة المعمارية (عام)"
+    assert entities["faculty"] == "كلية الهندسة"
 
 
 def _semantic_it_lookup():

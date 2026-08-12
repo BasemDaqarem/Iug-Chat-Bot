@@ -1369,7 +1369,11 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                     metadata_filters[key] = bounded
 
         claims = []
-        for item in parsed.get("claims") or []:
+        raw_claim_items = [
+            item for item in (parsed.get("claims") or [])
+            if isinstance(item, dict)
+        ]
+        for item in raw_claim_items:
             if not isinstance(item, dict):
                 continue
             field_name = str(item.get("canonical_field") or "")
@@ -1420,6 +1424,48 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 "confidence": _confidence(item.get("confidence")),
                 "refined_query": refined_query,
             })
+        if not claims and requested_fields and len(raw_claim_items) == 1:
+            # Some JSON-mode models copy the schema's pipe-separated enum into
+            # one canonical_field instead of returning one claim per field.
+            # The independently validated requested_fields still preserve the
+            # intended claim set, so expand only that exact malformed shape.
+            template = raw_claim_items[0]
+            combined_fields = {
+                value.strip()
+                for value in str(template.get("canonical_field") or "").split("|")
+                if value.strip() in _ALLOWED_FIELDS
+            }
+            if set(requested_fields).issubset(combined_fields):
+                raw_claim_entity = (
+                    _bounded_text(template.get("entity"), 160)
+                    if template.get("entity") not in (None, "") else None
+                )
+                grounded_claim_entity = (
+                    raw_claim_entity
+                    if raw_claim_entity
+                    and semantic_entity_is_grounded(
+                        raw_claim_entity, grounding_texts
+                    )
+                    else None
+                )
+                refined_query = _preserve_program_granularity(
+                    template.get("refined_query"),
+                    question=question,
+                    granularity=program_granularity,
+                    max_chars=600,
+                )
+                claims = [{
+                    "surface_text": _bounded_text(
+                        template.get("surface_text") or question, 500
+                    ),
+                    "canonical_field": field_name,
+                    "entity": grounded_claim_entity,
+                    "answer_type": _bounded_text(
+                        template.get("answer_type") or "text", 60
+                    ),
+                    "confidence": _confidence(template.get("confidence")),
+                    "refined_query": refined_query,
+                } for field_name in requested_fields]
         if operation == "compare" and len(comparison_entities) >= 2:
             fields_to_expand = list(dict.fromkeys(
                 [
