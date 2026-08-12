@@ -54,6 +54,12 @@ def _index_name(collection_name: str, *, version: str | None = None) -> str:
 # corpus spells more than one way.  Everything else in the filter is a code
 # value and stays an exact comparison.
 _NAME_FIELDS = frozenset({"faculty", "program"})
+_STUDY_PLAN_DATA_LINES = tuple(
+    f"data.{field}:"
+    for field in (
+        "study_plan_url", "study_plan_link", "plan_url", "plan_link",
+    )
+)
 
 
 def _canonical_name(value: object, *, scan_text: bool = False) -> str | None:
@@ -1239,6 +1245,73 @@ class UploadedFilesStore:
                 if item["collection"] in permitted
             ]
             return enrich_source_catalog(catalog)
+
+    def study_plan_evidence(
+        self,
+        question: str,
+        *,
+        degree_level: str = "bachelor",
+        allowed_collections: Optional[set[str]] = None,
+    ) -> List[str]:
+        """Return the one exact programme record behind a study-plan claim.
+
+        This is a corpus lookup, not an answer shortcut: the selected record
+        is still passed to the final LLM.  Requiring one canonical programme
+        and degree prevents a URL from a sibling programme or language
+        variant from becoming evidence for the user's programme.
+        """
+        vocabulary = name_vocabulary.installed()
+        program = vocabulary.official_name_in_as(question, "program")
+        expected = vocabulary.resolve_as(program, "program") if program else None
+        if not expected:
+            return []
+
+        wanted_degree = normalize_arabic(str(degree_level or ""))
+        with self._state_lock:
+            permitted = (
+                set(self._chunks)
+                if allowed_collections is None
+                else set(allowed_collections)
+            )
+            matches: list[tuple[str, str]] = []
+            for collection_name in sorted(permitted):
+                chunks = self._chunks.get(collection_name, [])
+                metadata = self._v2_meta.get(collection_name, [])
+                for chunk, item in zip(chunks, metadata):
+                    if item.get("record_type") != "academic_program":
+                        continue
+                    actual = vocabulary.resolve_as(
+                        item.get("program"), "program"
+                    )
+                    if actual != expected:
+                        continue
+                    actual_degree = normalize_arabic(str(
+                        item.get("degree_level") or ""
+                    ))
+                    if (
+                        wanted_degree
+                        and actual_degree
+                        and actual_degree != wanted_degree
+                    ):
+                        continue
+                    identity = str(
+                        item.get("canonical_id")
+                        or item.get("record_id")
+                        or hashlib.sha256(chunk.encode("utf-8")).hexdigest()
+                    )
+                    matches.append((identity, chunk))
+
+        identities = {identity for identity, _chunk in matches}
+        if len(identities) != 1:
+            return []
+        chunks = list(dict.fromkeys(
+            chunk for _identity, chunk in matches
+        ))
+        linked = [
+            chunk for chunk in chunks
+            if any(marker in chunk for marker in _STUDY_PLAN_DATA_LINES)
+        ]
+        return linked[:1] or chunks[:1]
 
     def _usable_index(self, collection_name: str) -> Optional[np.ndarray]:
         """The file's index, only if it exists and still matches its chunks."""

@@ -3122,6 +3122,27 @@ class IUGChatbot:
             # policy directive only, never the private subject identifier.
             plan.claims = []
             plan.unresolved_clauses = []
+        study_plan_link_only = bool(
+            {
+                claim.canonical_field for claim in plan.claims
+            } == {"link"}
+            and (
+                query_rewrite.is_academic_study_plan_request(
+                    plan.original_question
+                )
+                or (
+                    plan.is_followup
+                    and query_rewrite.is_academic_study_plan_request(
+                        plan.standalone_query
+                    )
+                )
+            )
+        )
+        if study_plan_link_only:
+            # A programme is the link's entity, not a second requested field.
+            # Some planners route URLs through both contacts and programmes;
+            # that must not turn one exact claim into a compound retrieval.
+            plan.is_compound = False
         domain_route = route_query(plan, frame)
         authoritative = list(authoritative_evidence or [])
         list_scope_followup = False
@@ -3171,6 +3192,42 @@ class IUGChatbot:
                 + trusted_answer
             )
             structured_source = "trusted_fact_llm"
+
+        study_plan_lookup = getattr(
+            self._uploaded, "study_plan_evidence", None
+        )
+        study_plan_claim = study_plan_link_only
+        if callable(study_plan_lookup) and study_plan_claim:
+            plan_entities = (
+                plan.entities if isinstance(plan.entities, dict) else {}
+            )
+            study_plan_chunks = study_plan_lookup(
+                plan.original_question,
+                degree_level=(
+                    query_rewrite.detect_degree_level(plan.standalone_query)
+                    or frame.degree_level
+                    or plan_entities.get("degree_level")
+                    or "bachelor"
+                ),
+                allowed_collections=allowed_collections,
+            )
+            if not study_plan_chunks and plan.is_followup:
+                study_plan_chunks = study_plan_lookup(
+                    plan.standalone_query,
+                    degree_level=(
+                        query_rewrite.detect_degree_level(
+                            plan.standalone_query
+                        )
+                        or frame.degree_level
+                        or plan_entities.get("degree_level")
+                        or "bachelor"
+                    ),
+                    allowed_collections=allowed_collections,
+                )
+            if study_plan_chunks:
+                authoritative.extend(study_plan_chunks)
+                structured_chunks.extend(study_plan_chunks)
+                structured_source = "structured_study_plan_llm"
 
         agent_plan = plan_rag_actions(
             plan,
@@ -3941,7 +3998,10 @@ class IUGChatbot:
         structured_projection = project_structured_evidence(
             domain_route, relevant_chunks, plan=plan
         )
-        if structured_projection:
+        if (
+            structured_projection
+            and structured_source != "structured_study_plan_llm"
+        ):
             projection_header = (
                 "[إسقاط حقلي من المقاطع؛ القيم منقولة حرفياً]\n"
             )
