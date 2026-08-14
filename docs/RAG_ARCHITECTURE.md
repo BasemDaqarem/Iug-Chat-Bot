@@ -1,126 +1,177 @@
-# معمارية RAG الحالية
+# معمارية RAG v2
 
-هذا هو المرجع التنفيذي لتعديل رحلة السؤال. الغرض الأساسي من المعمارية هو أن
-يكون لكل قرار مالك واحد، وألا يعتمد السلوك على ترتيب الاستيراد أو تركيب
-`wrappers` فوق بعضها.
+هذا الملف هو المرجع التنفيذي لرحلة السؤال. الهدف أن يكون لكل قرار مالك واحد،
+وألا يتغير السلوك بسبب ترتيب imports أو استدعاء installers.
 
-## رحلة السؤال
+## رحلة الدور
 
 ```mermaid
 flowchart LR
-    Q[سؤال + حالة محادثة موثقة] --> S[Semantic Pipeline]
-    S --> D[Final Semantic Decision مقفل]
-    D --> P[QueryPlan]
-    P --> R[RAG Lifecycle]
-    R --> H[Hybrid Retrieval]
-    H --> E[Evidence Map]
-    E --> C[Context Builder]
-    C --> L[Answer LLM]
-    L --> V[Integrity + Trace]
-    V --> T[حالة الدور التالية]
+    Q[سؤال + Conversation State موثقة] --> S[SemanticPipeline]
+    S --> D[final_semantic_decision مقفل]
+    D --> P[QueryPlan typed projection]
+    P --> R[Retrieval execution]
+    R --> E[EvidenceMap field × entity × variant]
+    E --> C[Context projection + budget]
+    C --> A[Answer LLM]
+    A --> V[Validation + bounded integrity repair]
+    V --> T[Trace + next structured state]
 ```
 
-### 1. Semantic Pipeline
+`app/rag_orchestrator.py` هو منسق الدور المشترك بين blocking وstreaming.
+النقل المتدفق يمرر callbacks إلى نداء التوليد نفسه؛ لا يملك مسار تحضير أو
+استرجاع أو تحقق منفصلًا.
 
-المالك الوحيد هو `app/semantic_pipeline.py`. ينادي Semantic LLM مرة واحدة،
-ثم يشغّل سياسات الفهم بترتيب ثابت:
+## Composition root
 
-1. صحة عقد النموذج.
-2. معنى المجموعة الأكاديمية.
-3. استمرارية التوضيح.
-4. معايرة الإحالات.
-5. إغلاق مصفوفة المقارنة.
-6. إغلاق الحقول والكيانات والقيم الصريحة.
-7. اتساق النطاق وحالة المحادثة.
-8. استمرارية مفهوم المزايا.
-9. التشخيص فقط.
+`app/api/__init__.py` يبني `RAGArchitecture` صراحةً مرة واحدة عند إنشاء
+التطبيق ويمرره إلى `IUGChatbot`. أما `app/api/deps.py` فيقرأ الكائن من
+`app.state` فقط؛ استيراده لا يثبت contracts ولا يعيد تعيين methods.
 
-الناتج `final_semantic_decision` نسخة مقفلة ببصمة SHA-256. إسقاط `QueryPlan`
-يقرأ هذه النسخة؛ لا يحق لطبقة لاحقة إعادة تفسير سؤال المستخدم.
+```text
+create_app
+└── build_rag_architecture
+    ├── SemanticPipeline (immutable stage set)
+    └── RAGLifecycle   (immutable policy set)
+```
 
-قواعد السلطة:
+`IUGChatbot` façade للـpublic API وحالة الفهارس والجلسات. التنفيذ التفصيلي
+موزع على خدمات ذات حدود واضحة، ويمكن حقن architecture بديلة في الاختبارات.
 
-- Semantic LLM يملك معنى اللغة عندما يكون قراره كاملًا ومتسقًا.
-- الكود الحتمي يتحقق من الاسم الرسمي والقيم الصريحة والعلاقات، ولا يستبدل
-  معنى صحيحًا بقراءة كلمات مفتاحية قديمة.
-- invariant بنيوي مثل «الخطة الأكاديمية مورد رابط» يجوز له تصحيح حقل
-  `programs/documents` إلى `link`، مع إبقاء اسم البرنامج entity.
-- المقارنة تُغلق إلى claims من نوع `field × entity` قبل إغلاق القرار.
+## مالك كل طبقة
 
-### 2. QueryPlan
+### 1. Conversation State
 
-`QueryPlan` هو عقد التنفيذ، وليس محل فهم ثانٍ. يحتوي claims مستقلة، entities،
-نطاقات المصدر، ونوع الجواب. كل claim يحدد: الحقل، الكيان، scope، نوع الجواب،
-واستعلام الاسترجاع.
+`app/sessions.py` والعقود الدلالية يحفظان القيود والكيانات والمجموعات بصورة
+مهيكلة. `members` و`unique_count` وfilters ونسخة الفهرس وبصمة الصلاحية هي
+مصدر `كم عددهم؟` و`في غيرهم؟`، لا نص جواب المساعد.
 
-### 3. RAG Lifecycle
+تغيير المعدل أو الفرع أو المرحلة يبطل result set السابقة أو يفرض إعادة
+حسابها. استرجاع سجل المحادثة في `app/conversation_history_contract.py`
+يسقط transcript مهيكلًا داخل prompt؛ لا يحوله إلى دليل جامعي ولا يولد جوابًا
+جاهزًا.
 
-المالك الوحيد للدوال المشتركة هو `app/rag_lifecycle.py`:
+### 2. Semantic Pipeline
 
-| المرحلة | مسؤوليتها |
-|---|---|
-| `prepare` | تنفيذ الخطة، ربط result-set موثق، وبناء تعليمات السياق |
-| `search` | دمج الأدلة المنظمة مع البحث الهجين الأصلي |
-| `generate` | نداء Answer LLM الواحد ثم فحص سلامة الناتج |
-| `trace` | تجميع تشخيص آمن دون تغيير السلوك |
+`app/semantic_pipeline.py` هو المالك الوحيد لترتيب مراحل فهم اللغة. ينادي
+Semantic LLM مرة واحدة عند الحاجة، ثم يشغل المراحل بترتيب ثابت:
 
-العقود تسجّل hooks مسماة. لا يجوز لها إعادة تعيين
-`_prepare_all_files` أو `_search_claims_for_plan` أو
-`_generate_validated_answer` أو `_build_trace_summary`.
+1. contract validation؛
+2. set semantics؛
+3. clarification continuity/calibration؛
+4. comparison closure؛
+5. slot/entity closure؛
+6. runtime scope/state invariants؛
+7. advantage continuity؛
+8. diagnostics.
 
-ترتيب hooks ثابت داخل المالك ولا يتغير بترتيب installers. دوال
-`install_*_contract` القديمة واجهات توافق للاختبارات/المستدعين الخارجيين؛
-الإنتاج يثبت orchestratorين فقط من `app/api/deps.py`، ثم adapterين محدودين
-لحدود direct-route وmetadata/store.
+الناتج `final_semantic_decision` snapshot ببصمة SHA-256. الإسقاط يقرأ نسخة
+منه، وأي تعديل داخل envelope بعد القفل يرفع خطأ واضحًا. لا تنفذ هذه الطبقة
+retrieval ولا تبني context.
+
+### 3. QueryPlan
+
+العقود typed موجودة في `app/conversation_frame.py`: `QueryPlan` و
+`ClaimRequirement` و`ConversationFrame`. كل claim يحمل field وentity وscope
+وanswer type وretrieval query. `SemanticPipeline.project` يطبق القرار المقفل
+على الخطة؛ طبقات retrieval وcontext لا تعيد تفسير القرار الدلالي.
 
 ### 4. Retrieval
 
-الاسترجاع الهجين في `app/chatbot.py` و`app/uploaded_files.py` يبقى مسؤولًا عن
-dense embeddings وBM25 وRRF وreranking. طبقة المعنى لا تغيّر top-k أو العتبات.
-الأدلة المنظمة يمكنها الإجابة عن مجموعة موثقة كاملة أو تُضاف قبل نتائج البحث،
-لكنها لا تُخلط مع برنامج/variant آخر.
+`app/rag_retrieval.py` ينفذ الاستعلامات الموجودة في QueryPlan، ويملك quota
+لكل claim ودمج النتائج وترشيحات metadata. `app/uploaded_files.py` يملك تنفيذ
+dense embeddings + BM25 + RRF والفلاتر الصلبة. reranker يبقى في مكانه وبنفس
+thresholds. تفضيلات Semantic للمصدر soft ordering hints ولا تصبح allow-list.
 
-### 5. Evidence Map
+لا تغير v2 corpus أو embeddings أو BM25 أو RRF أو top-k أو reranker limits.
 
-`app/evidence_contract.py` يربط كل claim بدليل صالح:
+### 5. Evidence Contract
 
-- رابط خطة برنامج لا يُسند إلا بسجل الرابط لنفس البرنامج.
-- رسم برنامج يمكن أن يرث من كلية أم وحيدة فقط بعلاقة vocabulary موثقة.
-- claim عام داخل مقارنة يحتاج دليلًا يذكر طرفه؛ وجود نص أو URL لأي طرف آخر
-  لا يجعل المقارنة `SUPPORTED`.
-- evidence map وصفي/تشخيصي؛ الخصوصية والصلاحيات بوابات صلبة قبله.
+`app/evidence_contract.py` يربط الدليل بكل claim حسب field × entity × variant:
 
-### 6. Conversation State
+- رابط عام لا يسند رابط خطة برنامج بعينه؛
+- variant إنجليزي لا يسند البرنامج العربي والعكس؛
+- المقارنة تحتاج دليلًا مستقلًا لكل طرف؛
+- diagnostics تصف النقص ولا تعدل النتيجة.
 
-الحالة المرجعية ليست نص جواب المساعد. ملخص الدور يخزن result-set منظمًا مع:
+### 6. Context projection
 
-- authority/evaluator version؛
-- filters (المعدل، الفرع، المرحلة)؛
-- members و`unique_count`؛
-- completeness وindex/access fingerprints.
+`app/rag_context.py` يستقبل أدلة مختارة مسبقًا، ويرتب الوحدات الكاملة حسب
+تغطية claims، ثم يطبق character budget. لا يبحث ولا يصحح semantic plan ولا
+يتحقق من الجواب. `app/context_builder.py` مختلف: يبني private RBAC context
+المصرح للمستخدم فقط.
 
-`كم عددهم؟` و`في غيرهم؟` تعملان على هذه الحالة. تغيير قيد مثل الفرع يبطل
-الأعضاء القديمة ويطلب إعادة الحساب؛ لا يعيد استخدام إجابة المساعد كنص دليل.
+### 7. Pre-generation coordinator
 
-## كيف تضيف سلوكًا بأمان
+`app/rag_preparation.py` ينسق الخدمات السابقة ويبني `PreparedTurn`: النظام،
+المقاطع المحدودة، مقاطع التحقق الكاملة، metadata، وحالة النتيجة الموثقة.
+لا يستدعي Answer LLM ولا يعيد جوابًا جامعيًا ظاهرًا للمستخدم.
 
-1. حدّد أول طبقة خاطئة من trace.
-2. إن كان الخطأ معنى لغة، أضف policy داخل Semantic Pipeline.
-3. إن كان تنفيذًا بعد QueryPlan، أضف hook صغيرًا داخل RAG Lifecycle.
-4. لا تضف wrapper جديدًا للدوال المشتركة.
-5. لا تجعل diagnostics أو context يعيدان تفسير القرار المقفل.
-6. أضف حالة إلى `eval/golden_conversation_contracts.json` عندما يكون السلوك
-   حواريًا أو عابرًا للطبقات.
-7. شغّل `python -m pytest -q` كاملًا قبل الدمج.
+### 8. Answer generation
+
+`app/answer_generation.py` يملك نداء Answer LLM الواحد وبصمة prompt وحساب
+حالة الدور. لا ينفذ retrieval ولا يبني QueryPlan. فحوص `answer_check` هنا
+advisory؛ لا يوجد verifier LLM أو retry توليد ثانٍ.
+
+الحد الطبيعي للدور الجامعي:
+
+- Semantic LLM: صفر أو واحد؛
+- Answer LLM: واحد؛
+- Semantic verifier: صفر.
+
+استثناء مقصود للزمن: سؤال عام مستقل، خارج نطاق الجامعة، منخفض المخاطر، وذو
+ثقة عالية قد يستخدم `semantic_planner_direct_llm`. هذا المسار يعرض الجواب
+العام من نداء Semantic الواحد ولا ينادي Answer LLM. بوابته الصلبة تمنع
+الخصوصية، الغموض، السياق الجامعي، والمعلومات الحية/عالية المخاطر. هذا
+الاستثناء محفوظ بقرار المنتج؛ إجابات RAG الجامعية لا تستخدمه.
+
+### 9. Validation and integrity
+
+`app/structured_answer_integrity.py` يملك فحص وإصلاح الجواب المهيكل، بينما
+`app/semantic_runtime_contract.py` و`app/stage3_reliability_contract.py`
+يوصلان سياسات ما بعد التوليد بترتيب صريح داخل `RAGLifecycle`. التحقق لا يعيد
+تفسير السؤال ولا ينادي نموذجًا آخر. عند تعارض جواب LLM مع result set موثقة،
+يسمح فقط بإصلاح bounded للقيمة المنظمة المتعارضة؛ لا يستبدل الجواب كاملًا
+بقالب جاهز.
+
+### 10. Trace
+
+`app/rag_trace.py` دوال إسقاط/redaction وتجميع timings بعد اكتمال المراحل.
+Trace لا يغير QueryPlan أو EvidenceMap أو الجواب أو conversation state.
+
+## التوافق المرحلي
+
+دوال `install_*_contract` و`register_*_component` باقية فقط للاختبارات
+المعزولة ولمستدعين قدامى يبنون modules وهمية. الإنتاج لا يستدعيها. adapters
+تتعرف إلى `IUGChatbot` ذي architecture الصريحة فلا تركب pass ثانية، ولا
+تستخدم `__wrapped__` أو registries عامة أو تعتمد على ترتيب الاستيراد.
+
+يمكن حذف هذه الواجهات لاحقًا بعد ترحيل المستدعين الخارجيين؛ حذفها الآن يغير
+سطح التوافق دون حاجة.
+
+## إضافة سلوك جديد
+
+1. حدد أول طبقة خاطئة من trace.
+2. معنى اللغة أو الإحالة: policy دلالية داخل `SemanticPipeline`.
+3. تنفيذ استعلام موجود في QueryPlan: `rag_retrieval`.
+4. صلاحية الدليل لكيان/variant: `evidence_contract`.
+5. ترتيب الأدلة والميزانية: `rag_context`.
+6. سلامة جواب مولد: validation policy محدودة بعد Answer LLM.
+7. لا تضف wrapper أو installer إنتاجي أو جوابًا جاهزًا لسؤال/برنامج.
 
 ## بوابات منع التراجع
 
-- `tests/test_rag_architecture_contract.py`: يفشل عند تكديس wrappers أو نقص
-  registry إنتاجي.
-- `tests/test_golden_conversation_contracts.py`: خطط + عدّ + exhaustiveness +
-  تغيير قيود عبر عدة أدوار.
-- `tests/test_comparison_evidence_binding.py`: دليل مستقل لكل طرف مقارنة.
-- `tests/test_study_plan_link_regressions.py`: exact programme/variant link.
+- `tests/test_rag_architecture_contract.py`: composition صريح، لا wrappers أو
+  registries، القرار الدلالي مقفل، واسترجاع المحادثة يمر عبر Answer LLM.
+- `tests/test_golden_conversation_contracts.py`: plans، count، exhaustiveness،
+  وتغيير القيود عبر الأدوار.
+- `tests/test_comparison_evidence_binding.py`: دليل مستقل لطرفي المقارنة.
+- `tests/test_study_plan_link_regressions.py` و
+  `tests/test_study_plan_context_projection.py`: رابط البرنامج/variant الصحيح
+  وبقاؤه داخل context budget.
+- `tests/test_streaming_transport.py`: deltas حقيقية والنتيجة النهائية من
+  orchestrator نفسه.
 
-أي تغيير في embeddings أو BM25/RRF أو top-k أو corpus يحتاج benchmark مستقل؛
-ليس إصلاحًا دلاليًا جانبيًا.
+أي تغيير في corpus أو embeddings أو BM25/RRF أو top-k أو النماذج أو
+temperature أو context budgets يحتاج benchmark مستقل، وليس جزءًا من refactor
+معماري.

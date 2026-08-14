@@ -18,7 +18,6 @@ from app.semantic_runtime_contract import (
     _access_scope_fingerprint,
     _attach_structured_answer_contract,
     _enrich_prepared_active_result_set,
-    _enforce_structured_answer_integrity,
     _execute_bound_result_set_operation,
     _structured_answer_contract,
     install_semantic_runtime_contract,
@@ -26,6 +25,9 @@ from app.semantic_runtime_contract import (
 from app.semantic_slot_contract import (
     _is_result_set_reference,
     reconcile_semantic_slots,
+)
+from app.structured_answer_integrity import (
+    enforce_structured_answer_integrity as _enforce_structured_answer_integrity,
 )
 
 

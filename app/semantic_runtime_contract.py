@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import time
 from typing import Any
 
@@ -31,6 +30,9 @@ from app.admissions import (
 )
 from app.semantic_rag import question_claims_this_university
 from app.semantic_slot_contract import _record_semantic_override
+from app.structured_answer_integrity import (
+    enforce_structured_answer_integrity as _enforce_structured_answer_integrity,
+)
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -1269,195 +1271,6 @@ def _attach_structured_answer_contract(
     return contract
 
 
-_STRUCTURED_UNKNOWN_MARKERS = tuple(
-    _norm(value) for value in (
-        "غير محدد", "غير مذكور", "غير معروف", "لا أعرف",
-        "لا يمكن تحديد العدد", "لا تتوفر معلومات عن العدد",
-    )
-)
-_STRUCTURED_COMPLETE_MARKERS = tuple(
-    _norm(value) for value in (
-        "لا توجد", "لا يوجد", "ما في", "المجموعة مكتملة",
-        "هذه كل", "هؤلاء كل", "جميع البرامج", "فقط هذه",
-    )
-)
-_STRUCTURED_INCOMPLETE_MARKERS = tuple(
-    _norm(value) for value in (
-        "لا يمكن التحقق", "غير مكتملة", "غير مكتمل",
-        "غير متحقق", "غير محسوم", "لا يمكن نفي",
-    )
-)
-
-
-def _structured_answer_mismatches(
-    answer: str, contract: dict[str, Any],
-) -> list[str]:
-    operation = str(contract.get("operation") or "")
-    normalized = _norm(answer).casefold()
-    reasons = []
-    if operation == "count":
-        value = int(contract.get("value") or 0)
-        numbers = {
-            int(item) for item in re.findall(
-                r"(?<!\d)\d+(?!\d)", str(answer).translate(_DIGIT_TRANS)
-            )
-        }
-        # Be contradiction-based when the model verbalizes a number in words:
-        # an absent digit is not itself proof of a bad answer.  Any explicit
-        # numeric claim must still equal the authoritative value, and the
-        # unknown markers below remain a deterministic mismatch.
-        if numbers and value not in numbers:
-            reasons.append("authoritative_count_changed")
-        if any(marker in normalized for marker in _STRUCTURED_UNKNOWN_MARKERS):
-            reasons.append("authoritative_count_reported_unknown")
-    elif operation == "list":
-        normalized_values = [
-            _norm(value).casefold()
-            for value in (contract.get("values") or [])
-        ]
-        missing = [
-            value for value, normalized_value in zip(
-                contract.get("values") or [], normalized_values
-            )
-            if normalized_value not in normalized
-        ]
-        if missing:
-            reasons.append("authoritative_members_missing_or_replaced")
-        bullet_items = [
-            _norm(line.lstrip()[2:]).casefold()
-            for line in str(answer).splitlines()
-            if line.lstrip().startswith(("- ", "• "))
-        ]
-        if any(
-            item and not any(value in item for value in normalized_values)
-            for item in bullet_items
-        ):
-            reasons.append("non_authoritative_list_members_added")
-        if any(marker in normalized for marker in _STRUCTURED_UNKNOWN_MARKERS):
-            reasons.append("authoritative_members_reported_unknown")
-    elif operation == "exhaustiveness":
-        complete = bool(contract.get("completeness_verified"))
-        if complete:
-            if any(
-                marker in normalized for marker in _STRUCTURED_UNKNOWN_MARKERS
-            ):
-                reasons.append("verified_completeness_reported_unknown")
-            if any(
-                marker in normalized
-                for marker in _STRUCTURED_INCOMPLETE_MARKERS
-            ):
-                reasons.append("verified_completeness_contradicted")
-        elif any(
-            marker in normalized for marker in _STRUCTURED_COMPLETE_MARKERS
-        ):
-            reasons.append("unverified_completeness_overstated")
-    return list(dict.fromkeys(reasons))
-
-
-def _drop_conflicting_sentences(
-    answer: str, markers: tuple[str, ...],
-) -> str:
-    parts = re.split(r"(?<=[.!؟?])\s+|\n+", str(answer))
-    kept = [
-        part.strip()
-        for part in parts
-        if part.strip()
-        and not any(marker in _norm(part).casefold() for marker in markers)
-    ]
-    return " ".join(kept).strip()
-
-
-def _bounded_structured_repair(
-    answer: str,
-    contract: dict[str, Any],
-) -> str:
-    """Repair only contradicted structured values in the Answer-LLM text.
-
-    This preserves the model response and never substitutes a canned answer.
-    Inserted values come exclusively from the validated result-set contract.
-    """
-    operation = str(contract.get("operation") or "")
-    count = int(contract.get("unique_count") or 0)
-    if operation == "count":
-        repaired = re.sub(
-            r"(?<!\d)\d+(?!\d)", str(count), str(answer).translate(_DIGIT_TRANS)
-        )
-        repaired = _drop_conflicting_sentences(
-            repaired, _STRUCTURED_UNKNOWN_MARKERS
-        )
-        if str(count) not in repaired:
-            repaired = (repaired + f" العدد الموثق هو {count}.").strip()
-        return repaired
-    if operation == "list":
-        records = list(contract.get("member_records") or [])
-        values = [
-            str(record.get("value") or "").strip()
-            for record in records
-            if str(record.get("value") or "").strip()
-        ]
-        normalized_values = [_norm(value).casefold() for value in values]
-        lines = []
-        for line in str(answer).splitlines():
-            stripped = line.lstrip()
-            if stripped.startswith(("- ", "• ")):
-                item = _norm(stripped[2:]).casefold()
-                if not any(value in item for value in normalized_values):
-                    continue
-            lines.append(line)
-        repaired = _drop_conflicting_sentences(
-            "\n".join(lines), _STRUCTURED_UNKNOWN_MARKERS
-        )
-        normalized_repaired = _norm(repaired).casefold()
-        missing = [
-            value for value, normalized in zip(values, normalized_values)
-            if normalized not in normalized_repaired
-        ]
-        if missing:
-            repaired = "\n".join([
-                repaired,
-                *(f"- {value}" for value in missing),
-            ]).strip()
-        return repaired
-    if contract.get("completeness_verified"):
-        repaired = _drop_conflicting_sentences(
-            answer,
-            (*_STRUCTURED_UNKNOWN_MARKERS, *_STRUCTURED_INCOMPLETE_MARKERS),
-        )
-        return (repaired + " المجموعة مكتملة وفق الحالة الموثقة.").strip()
-    repaired = _drop_conflicting_sentences(
-        answer, _STRUCTURED_COMPLETE_MARKERS
-    )
-    return (repaired + " اكتمال المجموعة غير متحقق.").strip()
-
-
-def _enforce_structured_answer_integrity(
-    answer: str, contract: dict[str, Any] | None,
-) -> tuple[str, dict[str, Any]]:
-    if not isinstance(contract, dict) or not contract.get("authoritative"):
-        return answer, {
-            "checked": False,
-            "matched": None,
-            "mismatch_reasons": [],
-            "handling": "not_applicable",
-        }
-    mismatches = _structured_answer_mismatches(answer, contract)
-    if not mismatches:
-        return answer, {
-            "checked": True,
-            "matched": True,
-            "operation": contract.get("operation"),
-            "mismatch_reasons": [],
-            "handling": "accepted_llm_verbalization",
-        }
-    return _bounded_structured_repair(answer, contract), {
-        "checked": True,
-        "matched": False,
-        "operation": contract.get("operation"),
-        "mismatch_reasons": mismatches,
-        "handling": "bounded_structured_repair",
-    }
-
-
 def _access_scope_value(
     allowed_collections: set[str] | None,
     *,
@@ -2143,8 +1956,6 @@ __all__ = [
     "_verified_set",
     "_structured_answer_contract",
     "_attach_structured_answer_contract",
-    "_structured_answer_mismatches",
-    "_deterministic_structured_answer",
     "_enforce_structured_answer_integrity",
     "_execute_bound_result_set_operation",
     "_enrich_prepared_active_result_set",

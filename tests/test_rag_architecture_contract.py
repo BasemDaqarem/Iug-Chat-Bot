@@ -126,3 +126,23 @@ def test_conversation_recall_projects_state_for_answer_llm():
     assert result["source"] == "conversation_history_state_llm"
     assert "جواب سابق" in result["system"]
     assert "answer" not in result
+
+
+def test_low_risk_general_direct_route_keeps_single_semantic_call(monkeypatch):
+    bot = chatbot_module.IUGChatbot.__new__(chatbot_module.IUGChatbot)
+    monkeypatch.setattr(
+        chatbot_module.embeddings, "embed_query", lambda _question: None
+    )
+    prepared = {
+        "answer": "جواب عام من المخطط",
+        "retrieval_metadata": {"semantic_planner_call_count": 1},
+    }
+
+    answer, _vector, metadata = bot._accept_direct_planner_answer(
+        prepared, "سؤال عام منخفض المخاطر"
+    )
+
+    assert answer == "جواب عام من المخطط"
+    assert metadata["final_answer_origin"] == "semantic_planner_direct"
+    assert metadata["llm_call_count"] == 1
+    assert metadata["generation_latency_ms"] == 0
