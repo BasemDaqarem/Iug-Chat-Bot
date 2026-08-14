@@ -35,7 +35,7 @@
   const role = auth.role || "student";
   const MAX_QUESTIONS = 20;
   const RESET_READING_SECONDS = 7;
-  const TYPEWRITER_DELAY_MS = 9;
+  const TYPEWRITER_DELAY_MS = 4.5;
   const questionCountKey = `iug_question_count:${role}:${auth.user_id || auth.student_id || "guest"}`;
   let completedQuestions = 0;
   let limitResetInProgress = false;
