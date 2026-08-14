@@ -570,6 +570,9 @@ _STUDY_PLAN_LINK_MARKERS = (
     "رابط", "وين", "اين", "الاقي", "بلاقي", "اجد",
 )
 _STUDY_PLAN_SURFACE_RE = re.compile(r"(?<!\w)((?:ال)?خط[ةه])(?!\w)")
+_STUDY_PLAN_REFERENCE_RE = re.compile(
+    r"(?<!\w)(?:ال)?خط(?:تها|ته|تهم|تهن)(?!\w)"
+)
 _STUDY_PLAN_SUBJECT_NOISE = frozenset({
     "دراسه", "الدراسه", "دراسيه", "الدراسيه", "برنامج", "البرنامج",
     "تخصص", "التخصص", "رابط", "الرابط", "رسمي", "رسميه", "الرسمي",
@@ -617,17 +620,43 @@ def resolve_study_plan_program(
     subject = _study_plan_subject(text)
     if not subject:
         return None
-    return vocabulary.unique_program_fragment_in_scope(
+    resolved = vocabulary.unique_program_fragment_in_scope(
+        subject,
+        degree=degree_level or detect_degree_level(text) or "bachelor",
+    )
+    if resolved:
+        return resolved
+    return vocabulary.unique_program_approximate_in_scope(
         subject,
         degree=degree_level or detect_degree_level(text) or "bachelor",
     )
 
 
+def is_study_plan_reference(text: str) -> bool:
+    """Whether the current turn refers to an already named academic plan."""
+    return bool(_STUDY_PLAN_REFERENCE_RE.search(normalize_arabic(text)))
+
+
+def study_plan_entity_kind(
+    text: str, *, program: str | None = None,
+) -> str | None:
+    """Return the typed owner of an academic-plan resource when known."""
+    normalized = normalize_arabic(text)
+    if any(marker in normalized for marker in _STUDY_PLAN_COURSE_MARKERS):
+        return "course"
+    if program or resolve_study_plan_program(text):
+        return "program"
+    return None
+
+
 def is_academic_study_plan_request(text: str) -> bool:
     """Whether ``خطة`` names a programme/course academic-plan resource."""
     norm = normalize_arabic(text)
-    if "خطه" not in norm:
+    plan_reference = is_study_plan_reference(text)
+    if "خطه" not in norm and not plan_reference:
         return False
+    if plan_reference:
+        return any(marker in norm for marker in _STUDY_PLAN_LINK_MARKERS)
     if any(marker in norm for marker in _ACADEMIC_STUDY_PLAN_MARKERS):
         return True
     return bool(resolve_study_plan_program(text))

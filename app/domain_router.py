@@ -11,7 +11,6 @@ from dataclasses import asdict, dataclass
 import re
 from typing import Any
 
-from app import query_rewrite
 from app.conversation_frame import ConversationFrame, QueryPlan
 from app.text_norm import normalize_arabic
 
@@ -85,11 +84,9 @@ def _is_program_scope_line(line: str) -> bool:
 def _needs_study_plan_link_projection(plan: QueryPlan | None) -> bool:
     return bool(
         plan
-        and query_rewrite.is_academic_study_plan_request(
-            str(getattr(plan, "original_question", "") or "")
-        )
         and any(
             getattr(claim, "canonical_field", None) == "link"
+            and getattr(claim, "resource_type", None) == "study_plan"
             for claim in (getattr(plan, "claims", None) or [])
         )
     )

@@ -12,7 +12,7 @@ import hashlib
 import re
 from typing import Any
 
-from app import name_vocabulary, query_rewrite
+from app import name_vocabulary
 from app.conversation_frame import ConversationFrame, QueryPlan
 from app.text_norm import normalize_arabic, tokenize
 
@@ -353,6 +353,10 @@ def _claim_entity_role(plan: QueryPlan, claim: Any) -> str | None:
     entities = getattr(plan, "entities", {}) or {}
     if not value or not isinstance(entities, dict):
         return None
+    typed_role = str(getattr(claim, "entity_kind", "") or "").strip()
+    if typed_role in {"program", "faculty"}:
+        if name_vocabulary.installed().resolve_as(value, typed_role):
+            return typed_role
     vocabulary = name_vocabulary.installed()
     for role in ("program", "faculty"):
         expected = str(entities.get(role) or "").strip()
@@ -773,17 +777,17 @@ def build_evidence_map(
             relationship_unresolved = False
             if (
                 claim.canonical_field == "link"
-                and claim_role == "program"
-                and query_rewrite.is_academic_study_plan_request(
-                    plan.original_question
-                )
+                and getattr(claim, "resource_type", None) == "study_plan"
             ):
-                indexes = [
-                    index for index in indexes
-                    if _study_plan_link_matches_program(
-                        all_evidence[index], claim.entity
-                    )
-                ]
+                if claim_role == "program" and claim.entity:
+                    indexes = [
+                        index for index in indexes
+                        if _study_plan_link_matches_program(
+                            all_evidence[index], claim.entity
+                        )
+                    ]
+                elif getattr(claim, "entity_kind", None) != "course":
+                    indexes = []
                 if not indexes and _has_exact_field_candidate(
                     "link", all_evidence
                 ):

@@ -888,6 +888,8 @@ def semantic_planning_summary(semantic: dict[str, Any]) -> dict[str, Any]:
         {
             "canonical_field": item.get("canonical_field"),
             "entity": item.get("entity"),
+            "resource_type": item.get("resource_type"),
+            "entity_kind": item.get("entity_kind"),
         }
         for item in (semantic.get("claims") or [])
         if isinstance(item, dict)

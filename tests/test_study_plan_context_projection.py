@@ -40,7 +40,10 @@ def _route():
 def _plan(question, field="link"):
     return SimpleNamespace(
         original_question=question,
-        claims=[SimpleNamespace(canonical_field=field)],
+        claims=[SimpleNamespace(
+            canonical_field=field,
+            resource_type=("study_plan" if field == "link" else None),
+        )],
     )
 
 
@@ -93,6 +96,8 @@ def _link_plan(program):
         answer_type="exact_link",
         time_state="indexed",
         retrieval_query=f"رابط خطة {program}",
+        resource_type="study_plan",
+        entity_kind="program",
     )
     frame = ConversationFrame(
         intent="programs",
@@ -164,6 +169,57 @@ def test_study_plan_link_is_supported_only_by_same_program_record():
     assert correct.evidence_state == SUPPORTED
     assert wrong.evidence_state == RELATIONSHIP_UNRESOLVED
     assert wrong.claim_coverage["claim_link"]["matched_parent_entity"] is None
+
+
+def test_typed_plan_followup_does_not_depend_on_original_surface_wording():
+    name_vocabulary.install(name_vocabulary.build([{
+        "scope": {
+            "faculty": "كلية الهندسة",
+            "program": "الهندسة المعمارية",
+            "degree_level": "bachelor",
+        },
+    }]))
+    frame, plan = _link_plan("الهندسة المعمارية")
+    plan.original_question = "رابط خطتها؟"
+
+    evidence = build_evidence_map(
+        plan,
+        frame,
+        [_program_evidence(
+            "الهندسة المعمارية", "https://example.test/architecture"
+        )],
+    )
+
+    assert evidence.evidence_state == SUPPORTED
+
+
+def test_entityless_program_plan_url_is_never_supported():
+    claim = ClaimRequirement(
+        claim_id="claim_link",
+        surface_text="رابط خطتها؟",
+        canonical_field="link",
+        entity=None,
+        scope={"degree_level": "bachelor"},
+        answer_type="exact_link",
+        time_state="indexed",
+        retrieval_query="رابط خطة البرنامج",
+        resource_type="study_plan",
+        entity_kind="program",
+    )
+    frame, plan = _link_plan("الهندسة المعمارية")
+    plan.claims = [claim]
+    plan.entities.pop("program", None)
+
+    evidence = build_evidence_map(
+        plan,
+        frame,
+        [_program_evidence(
+            "برنامج آخر", "https://example.test/another-program"
+        )],
+    )
+
+    assert evidence.evidence_state == RELATIONSHIP_UNRESOLVED
+    assert evidence.claim_coverage["claim_link"]["resolved"] is False
 
 
 def test_general_business_plan_never_binds_english_variant_url():

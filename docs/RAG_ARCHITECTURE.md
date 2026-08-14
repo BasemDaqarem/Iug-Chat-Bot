@@ -83,8 +83,10 @@ retrieval ولا تبني context.
 
 العقود typed موجودة في `app/conversation_frame.py`: `QueryPlan` و
 `ClaimRequirement` و`ConversationFrame`. كل claim يحمل field وentity وscope
-وanswer type وretrieval query. `SemanticPipeline.project` يطبق القرار المقفل
-على الخطة؛ طبقات retrieval وcontext لا تعيد تفسير القرار الدلالي.
+وanswer type وretrieval query، ويحمل `resource_type` و`entity_kind` عندما
+يطلب المستخدم مورداً مرتبطاً بكيان (مثل رابط خطة برنامج). يثبت
+`SemanticPipeline.project` هذا النوع في القرار المقفل؛ طبقات retrieval
+وevidence وcontext تستهلكه ولا تعيد تفسير ألفاظ السؤال لتخمين نوع المورد.
 
 ### 4. Retrieval
 

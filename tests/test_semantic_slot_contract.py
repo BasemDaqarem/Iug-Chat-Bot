@@ -705,9 +705,96 @@ def test_study_plan_resource_contract_restores_link_as_the_primary_claim():
         "link",
     ]
     assert result["claims"][0]["entity"] == "الطب البشري"
+    assert result["claims"][0]["resource_type"] == "study_plan"
+    assert result["claims"][0]["entity_kind"] == "program"
     contract = result["semantic_slot_contract"]["study_plan_link"]
     assert contract["applied"] is True
     assert contract["program"] == "الطب البشري"
+
+
+def test_plan_link_followup_keeps_current_field_and_inherits_only_program():
+    name_vocabulary.install(name_vocabulary.build([{
+        "scope": {
+            "faculty": "كلية الهندسة",
+            "program": "الهندسة المعمارية",
+            "degree_level": "bachelor",
+        },
+    }]))
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "confidence": 0.96,
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["admissions", "fees", "procedures"],
+        "requested_fields": [
+            "admission_cutoff", "fee", "requirements",
+        ],
+        "entities": {
+            "program": "الهندسة المعمارية",
+            "degree_level": "bachelor",
+        },
+        "standalone_query": (
+            "معدل ورسوم وشروط برنامج الهندسة المعمارية"
+        ),
+        "claims": [
+            {
+                "surface_text": "معدل الهندسة المعمارية",
+                "canonical_field": "admission_cutoff",
+                "entity": "الهندسة المعمارية",
+                "answer_type": "exact_value",
+                "confidence": 0.96,
+                "refined_query": "معدل الهندسة المعمارية",
+            },
+            {
+                "surface_text": "رسوم الهندسة المعمارية",
+                "canonical_field": "fee",
+                "entity": "الهندسة المعمارية",
+                "answer_type": "exact_value",
+                "confidence": 0.96,
+                "refined_query": "رسوم الهندسة المعمارية",
+            },
+            {
+                "surface_text": "شروط الهندسة المعمارية",
+                "canonical_field": "requirements",
+                "entity": "الهندسة المعمارية",
+                "answer_type": "list",
+                "confidence": 0.96,
+                "refined_query": "شروط الهندسة المعمارية",
+            },
+        ],
+        "needs_clarification": False,
+        "unresolved_clauses": [],
+    }
+    raw_model = {
+        **semantic,
+        "entities": dict(semantic["entities"]),
+        "claims": [dict(claim) for claim in semantic["claims"]],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="رابط خطتها؟",
+        raw_model=raw_model,
+    )
+
+    assert result["context_mode"] == "followup"
+    assert result["requested_fields"] == ["link"]
+    assert result["standalone_query"] == "رابط خطة الهندسة المعمارية"
+    assert result["entities"]["program"] == "الهندسة المعمارية"
+    assert len(result["claims"]) == 1
+    assert result["claims"][0] == {
+        "surface_text": "رابط خطتها؟",
+        "canonical_field": "link",
+        "entity": "الهندسة المعمارية",
+        "resource_type": "study_plan",
+        "entity_kind": "program",
+        "answer_type": "exact_link",
+        "confidence": 0.96,
+        "refined_query": "رابط خطة الهندسة المعمارية",
+    }
 
 
 def test_study_plan_resource_contract_keeps_explicit_additional_documents():

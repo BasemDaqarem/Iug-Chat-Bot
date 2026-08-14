@@ -30,6 +30,7 @@ from app.conversation_frame import (
     CANONICAL_DOMAINS,
     ClaimRequirement,
     _transfer_scope,
+    explicit_requested_fields,
 )
 from app.semantic_rag import inherited_outside_scope
 from app.text_norm import normalize_arabic, tokenize
@@ -367,7 +368,16 @@ def _enforce_study_plan_link_semantics(
     entity/resource and cannot replace ``link``.  Explicit additional requests
     (for example actual documents or a programme list) remain independent.
     """
-    if not query_rewrite.is_academic_study_plan_request(question):
+    entities = _semantic_entities(semantic)
+    semantic_program = _bounded(entities.get("program"), 240) or None
+    resource_reference = bool(
+        query_rewrite.is_study_plan_reference(question)
+        and semantic_program
+    )
+    if not (
+        query_rewrite.is_academic_study_plan_request(question)
+        or resource_reference
+    ):
         return None
     normalized_question = _norm(question)
     # Once the current wording itself proves an academic-plan resource, link
@@ -384,30 +394,19 @@ def _enforce_study_plan_link_semantics(
         marker in normalized_question
         for marker in ("وثايق", "اوراق", "مستندات")
     )
-    suppressed = {"general"}
+    # Additional claims survive only when their field is stated in the current
+    # turn.  This prevents a semantic rewrite of «رابط خطتها؟» from carrying
+    # the prior turn's rate/fee/requirements back into the new QueryPlan.
+    # Singular «برنامج/تخصص» identifies the plan owner; only a plural marker is
+    # an actual request for a programme list.
+    current_fields = explicit_requested_fields(question)
     if not explicit_program_list:
-        suppressed.add("programs")
+        current_fields = [field for field in current_fields if field != "programs"]
     if not explicit_documents:
-        suppressed.add("documents")
-
-    ordered_fields = [
-        str(value)
-        for value in (semantic.get("requested_fields") or [])
-        if str(value) in _ALLOWED_FIELDS
-    ]
-    ordered_fields.extend(
-        str(item.get("canonical_field") or "")
-        for item in (semantic.get("claims") or [])
-        if isinstance(item, dict)
-        and str(item.get("canonical_field") or "") in _ALLOWED_FIELDS
-    )
-    fields = ["link", *(
-        field for field in ordered_fields
-        if field != "link" and field not in suppressed
-    )]
+        current_fields = [field for field in current_fields if field != "documents"]
+    fields = ["link", *(field for field in current_fields if field != "link")]
     fields = list(dict.fromkeys(fields))
 
-    entities = _semantic_entities(semantic)
     program = query_rewrite.resolve_study_plan_program(
         question,
         degree_level=str(entities.get("degree_level") or "bachelor"),
@@ -423,7 +422,6 @@ def _enforce_study_plan_link_semantics(
         item for item in existing_claims
         if item.get("canonical_field") == "link"
     ), {})
-    semantic_program = _bounded(entities.get("program"), 240) or None
     existing_program = next((
         _bounded(item.get("entity"), 240)
         for item in existing_claims
@@ -436,23 +434,40 @@ def _enforce_study_plan_link_semantics(
         )
     except (TypeError, ValueError):
         confidence = 1.0
+    bound_program = (
+        program
+        or semantic_program
+        or _bounded(link_template.get("entity"), 240)
+        or existing_program
+    )
+    if bound_program:
+        canonical = name_vocabulary.installed().official_name_as(
+            bound_program, "program"
+        )
+        if canonical:
+            bound_program = canonical
+            entities["program"] = canonical
+    entity_kind = query_rewrite.study_plan_entity_kind(
+        question, program=bound_program,
+    )
+    resource_query = (
+        f"رابط خطة {bound_program}"
+        if bound_program else query_rewrite.canonicalize_study_plan_request(
+            question
+        )
+    )
     link_claim = {
         "surface_text": _bounded(
             link_template.get("surface_text") or question, 500,
         ),
         "canonical_field": "link",
-        "entity": (
-            program
-            or semantic_program
-            or _bounded(link_template.get("entity"), 240)
-            or existing_program
-        ),
+        "entity": bound_program,
+        "resource_type": "study_plan",
+        "entity_kind": entity_kind,
         "answer_type": "exact_link",
         "confidence": max(confidence, _semantic_threshold()),
         "refined_query": _bounded(
-            link_template.get("refined_query")
-            or semantic.get("standalone_query")
-            or query_rewrite.canonicalize_study_plan_request(question),
+            resource_query,
             800,
         ),
     }
@@ -479,7 +494,10 @@ def _enforce_study_plan_link_semantics(
         "expected_answer_type": (
             "exact_link" if fields == ["link"] else "multipart"
         ),
+        "standalone_query": resource_query,
     }
+    if resource_reference:
+        changes["context_mode"] = "followup"
     changed: list[str] = []
     for field, value in changes.items():
         before = semantic.get(field)
@@ -507,11 +525,16 @@ def _enforce_study_plan_link_semantics(
                 role for role in _ACADEMIC_ENTITY_ROLES if entities.get(role)
             ],
             "expected_answer_type": changes["expected_answer_type"],
+            "context_mode": str(
+                semantic.get("context_mode") or "independent"
+            ),
         })
     return {
         "applied": bool(changed),
         "changed_fields": changed,
-        "program": program,
+        "program": bound_program,
+        "resource_type": "study_plan",
+        "entity_kind": entity_kind,
     }
 
 
@@ -2211,6 +2234,8 @@ def _project_semantic_claims(plan: Any, semantic: dict[str, Any]) -> None:
             ),
             resolution_source="semantic_slot_contract",
             confidence=confidence,
+            resource_type=_bounded(item.get("resource_type"), 80) or None,
+            entity_kind=_bounded(item.get("entity_kind"), 80) or None,
         ))
     if not projected:
         return

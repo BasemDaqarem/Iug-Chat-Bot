@@ -616,16 +616,9 @@ def prepare_all_files(
             {
                 claim.canonical_field for claim in plan.claims
             } == {"link"}
-            and (
-                query_rewrite.is_academic_study_plan_request(
-                    plan.original_question
-                )
-                or (
-                    plan.is_followup
-                    and query_rewrite.is_academic_study_plan_request(
-                        plan.standalone_query
-                    )
-                )
+            and any(
+                getattr(claim, "resource_type", None) == "study_plan"
+                for claim in plan.claims
             )
         )
         if study_plan_link_only:
@@ -1325,7 +1318,7 @@ def prepare_all_files(
                        or query_rewrite.detect_degree_level(search_question))
         if (
             asked_level is None
-            and query_rewrite.is_study_plan_query(base_question)
+            and study_plan_link_only
         ):
             asked_level = "bachelor"
 
@@ -1496,9 +1489,7 @@ def prepare_all_files(
             projection_header = (
                 "[إسقاط حقلي من المقاطع؛ القيم منقولة حرفياً]\n"
             )
-            if query_rewrite.is_academic_study_plan_request(
-                plan.original_question
-            ):
+            if study_plan_link_only:
                 authoritative.extend(
                     projection_header + item
                     for item in structured_projection

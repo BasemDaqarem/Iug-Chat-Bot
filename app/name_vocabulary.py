@@ -27,6 +27,7 @@ from __future__ import annotations
 import re
 import threading
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 from app.text_norm import normalize_arabic
 
@@ -424,6 +425,75 @@ class NameVocabulary:
         ):
             return None
         return general_name
+
+    def unique_program_approximate_in_scope(
+        self, surface: object, *, faculty: object = None, degree: object,
+        min_similarity: float = 0.82, min_margin: float = 0.06,
+    ) -> str | None:
+        """Resolve one conservative colloquial spelling inside a typed scope.
+
+        Exact names and whole-token fragments must be attempted first.  This
+        resource-only path requires two words, a shared programme word, one
+        uniquely best corpus programme, and a clear score margin.  It accepts
+        derivational wording such as ``هندسة الكهرباء`` for ``الهندسة
+        الكهربائية`` without creating a global alias or mixing variants.
+        """
+        if not str(degree or "").strip():
+            return None
+        wanted = _articleless_program_key(surface)
+        wanted_tokens = wanted.split()
+        if len(wanted_tokens) < 2:
+            return None
+
+        candidates: list[tuple[float, str, str]] = []
+        faculties = (
+            [faculty]
+            if str(faculty or "").strip()
+            else [
+                spellings[0] if spellings else canonical
+                for canonical, spellings in self.spellings_by_kind_canonical
+                .get("faculty", {}).items()
+            ]
+        )
+        seen: set[str] = set()
+        for scoped_faculty in faculties:
+            for program in self.programs_of_faculty(scoped_faculty, degree):
+                canonical = self.resolve_as(program, "program") or _key(program)
+                if canonical in seen:
+                    continue
+                seen.add(canonical)
+                candidate = _articleless_program_key(program)
+                candidate_tokens = candidate.split()
+                if not candidate_tokens:
+                    continue
+                if (
+                    wanted_tokens[0] != candidate_tokens[0]
+                    and not set(wanted_tokens).intersection(candidate_tokens)
+                ):
+                    continue
+                score = SequenceMatcher(None, wanted, candidate).ratio()
+                if score < min_similarity:
+                    continue
+                spellings = (
+                    self.spellings_by_kind_canonical.get("program", {}).get(
+                        canonical, ()
+                    )
+                )
+                candidates.append((
+                    score,
+                    canonical,
+                    spellings[0] if spellings else program,
+                ))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if not candidates:
+            return None
+        if (
+            len(candidates) > 1
+            and candidates[0][0] - candidates[1][0] < min_margin
+        ):
+            return None
+        return candidates[0][2]
 
     def resolve(self, surface: object) -> str | None:
         """The official name for a surface form, or None when unrecognised."""
