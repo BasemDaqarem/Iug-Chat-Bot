@@ -4,7 +4,9 @@ from pathlib import Path
 import pytest
 
 from app import name_vocabulary, query_rewrite
-from app.chatbot import _pack_claim_context
+from app.rag_context import pack_claim_context
+
+_pack_claim_context = pack_claim_context
 from app.conversation_frame import build_query_plan
 from app.evidence_contract import RELATIONSHIP_UNRESOLVED, SUPPORTED, build_evidence_map
 from app.kb_v2 import build_evidence_text, build_projection

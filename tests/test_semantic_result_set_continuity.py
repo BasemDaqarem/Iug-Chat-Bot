@@ -529,7 +529,7 @@ def _prepared(operation: str = "count") -> dict:
         (
             "العدد غير محدد في الأدلة.",
             False,
-            "deterministic_structured_answer_fallback",
+            "llm_with_bounded_structured_repair",
         ),
     ],
 )
@@ -570,7 +570,7 @@ def test_structured_count_integrity_passes_correct_answer_and_repairs_mismatch(
         assert "غير محدد" not in answer
 
 
-def test_partial_list_answer_falls_back_to_every_authoritative_member():
+def test_partial_list_answer_is_boundedly_repaired_with_missing_members():
     prepared = _prepared("list")
     contract = _attach_structured_answer_contract(prepared)
 
@@ -579,7 +579,7 @@ def test_partial_list_answer_falls_back_to_every_authoritative_member():
     )
 
     assert integrity["matched"] is False
-    assert integrity["handling"] == "deterministic_structured_answer_fallback"
+    assert integrity["handling"] == "bounded_structured_repair"
     assert "التمريض" in answer
     assert "الهندسة المدنية" in answer
 
@@ -612,7 +612,7 @@ def test_exhaustiveness_integrity_is_contradiction_based_not_overstrict():
     assert correct == "نعم، هي كلها."
     assert accepted["matched"] is True
     assert rejected["matched"] is False
-    assert rejected["handling"] == "deterministic_structured_answer_fallback"
+    assert rejected["handling"] == "bounded_structured_repair"
     assert "المجموعة مكتملة" in repaired
 
 

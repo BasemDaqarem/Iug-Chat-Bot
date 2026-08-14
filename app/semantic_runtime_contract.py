@@ -17,7 +17,6 @@ the already-selected semantic decision executable:
 
 from __future__ import annotations
 
-from functools import wraps
 import hashlib
 import json
 import re
@@ -1355,40 +1354,80 @@ def _structured_answer_mismatches(
     return list(dict.fromkeys(reasons))
 
 
-def _deterministic_structured_answer(contract: dict[str, Any]) -> str:
+def _drop_conflicting_sentences(
+    answer: str, markers: tuple[str, ...],
+) -> str:
+    parts = re.split(r"(?<=[.!؟?])\s+|\n+", str(answer))
+    kept = [
+        part.strip()
+        for part in parts
+        if part.strip()
+        and not any(marker in _norm(part).casefold() for marker in markers)
+    ]
+    return " ".join(kept).strip()
+
+
+def _bounded_structured_repair(
+    answer: str,
+    contract: dict[str, Any],
+) -> str:
+    """Repair only contradicted structured values in the Answer-LLM text.
+
+    This preserves the model response and never substitutes a canned answer.
+    Inserted values come exclusively from the validated result-set contract.
+    """
     operation = str(contract.get("operation") or "")
     count = int(contract.get("unique_count") or 0)
-    field = str(contract.get("field") or "")
-    label = "البرامج" if field == "programs" else "العناصر"
     if operation == "count":
-        qualifier = (
-            "" if contract.get("completeness_verified") else " المؤكدة"
+        repaired = re.sub(
+            r"(?<!\d)\d+(?!\d)", str(count), str(answer).translate(_DIGIT_TRANS)
         )
-        return f"عدد {label}{qualifier} في المجموعة الموثقة هو {count}."
+        repaired = _drop_conflicting_sentences(
+            repaired, _STRUCTURED_UNKNOWN_MARKERS
+        )
+        if str(count) not in repaired:
+            repaired = (repaired + f" العدد الموثق هو {count}.").strip()
+        return repaired
     if operation == "list":
         records = list(contract.get("member_records") or [])
-        if not records:
-            return f"لا توجد {label} في المجموعة الموثقة."
-        lines = [f"{label} في المجموعة الموثقة ({count}):"]
-        for record in records:
-            value = str(record.get("value") or "").strip()
-            context = str(record.get("context") or "").strip()
-            lines.append(
-                f"- {value}" + (f" — {context}" if context else "")
-            )
-        return "\n".join(lines)
-    if contract.get("completeness_verified"):
-        return (
-            f"لا توجد {label} مطابقة إضافية خارج المجموعة الموثقة؛ "
-            f"المجموعة مكتملة وتضم {count}."
+        values = [
+            str(record.get("value") or "").strip()
+            for record in records
+            if str(record.get("value") or "").strip()
+        ]
+        normalized_values = [_norm(value).casefold() for value in values]
+        lines = []
+        for line in str(answer).splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith(("- ", "• ")):
+                item = _norm(stripped[2:]).casefold()
+                if not any(value in item for value in normalized_values):
+                    continue
+            lines.append(line)
+        repaired = _drop_conflicting_sentences(
+            "\n".join(lines), _STRUCTURED_UNKNOWN_MARKERS
         )
-    return (
-        f"لا يمكن التحقق من وجود {label} مطابقة أخرى أو نفيها لأن "
-        "اكتمال المجموعة غير متحقق. تحتوي الحالة على "
-        f"{count} مؤكدة، و{int(contract.get('indeterminate_count') or 0)} "
-        "غير محسومة، و"
-        f"{int(contract.get('unevaluated_count') or 0)} بلا قاعدة كافية."
+        normalized_repaired = _norm(repaired).casefold()
+        missing = [
+            value for value, normalized in zip(values, normalized_values)
+            if normalized not in normalized_repaired
+        ]
+        if missing:
+            repaired = "\n".join([
+                repaired,
+                *(f"- {value}" for value in missing),
+            ]).strip()
+        return repaired
+    if contract.get("completeness_verified"):
+        repaired = _drop_conflicting_sentences(
+            answer,
+            (*_STRUCTURED_UNKNOWN_MARKERS, *_STRUCTURED_INCOMPLETE_MARKERS),
+        )
+        return (repaired + " المجموعة مكتملة وفق الحالة الموثقة.").strip()
+    repaired = _drop_conflicting_sentences(
+        answer, _STRUCTURED_COMPLETE_MARKERS
     )
+    return (repaired + " اكتمال المجموعة غير متحقق.").strip()
 
 
 def _enforce_structured_answer_integrity(
@@ -1410,12 +1449,12 @@ def _enforce_structured_answer_integrity(
             "mismatch_reasons": [],
             "handling": "accepted_llm_verbalization",
         }
-    return _deterministic_structured_answer(contract), {
+    return _bounded_structured_repair(answer, contract), {
         "checked": True,
         "matched": False,
         "operation": contract.get("operation"),
         "mismatch_reasons": mismatches,
-        "handling": "deterministic_structured_answer_fallback",
+        "handling": "bounded_structured_repair",
     }
 
 
@@ -1906,10 +1945,10 @@ def postprocess_generated(
                 *list(metadata.get("answer_check_issues") or []), *reasons,
             ]))
             metadata["final_answer_origin"] = (
-                "deterministic_structured_answer_fallback"
+                "llm_with_bounded_structured_repair"
             )
             metadata["generation_outcome"] = (
-                "structured_answer_mismatch_fallback"
+                "structured_answer_bounded_repair"
             )
             metadata["verification_outcome"] = (
                 "structured_answer_integrity_repaired"
@@ -2016,42 +2055,50 @@ def augment_trace_summary(
     return summary
 
 
+def guarded_direct_answer_decision(
+    base, *args, **kwargs,
+):
+    """Apply direct-route invariants without replacing the route function."""
+    semantic = kwargs.get("semantic")
+    question = str(kwargs.get("question") or "")
+    if (
+        isinstance(semantic, dict)
+        and (
+            str(semantic.get("decision") or "") == "clarify"
+            or bool(semantic.get("needs_clarification"))
+        )
+    ):
+        kwargs = dict(kwargs)
+        kwargs["enabled"] = False
+        _runtime(semantic)["direct_route_blocked_by_clarification"] = True
+    if (
+        isinstance(semantic, dict)
+        and semantic.get("scope") == "outside_university"
+        and semantic.get("context_mode") == "independent"
+        and not question_claims_this_university(question)
+        and kwargs.get("university_context")
+    ):
+        kwargs = dict(kwargs)
+        kwargs["university_context"] = False
+        _runtime(semantic)[
+            "ignored_history_university_context_for_direct_route"
+        ] = True
+    return base(*args, **kwargs)
+
+
 def install_semantic_runtime_adapters(chatbot_module: Any) -> None:
-    """Install the two runtime adapters outside shared RAG lifecycle hooks."""
+    """Install legacy adapters for isolated callers outside production."""
     if getattr(chatbot_module, "_semantic_runtime_adapters_installed", False):
         return
 
     original_direct = getattr(chatbot_module, "direct_answer_decision", None)
-    if callable(original_direct):
-        @wraps(original_direct)
+    if callable(original_direct) and not getattr(
+        original_direct, "_explicit_runtime_guard", False
+    ):
         def direct_wrapped(*args, **kwargs):
-            semantic = kwargs.get("semantic")
-            question = str(kwargs.get("question") or "")
-            if (
-                isinstance(semantic, dict)
-                and (
-                    str(semantic.get("decision") or "") == "clarify"
-                    or bool(semantic.get("needs_clarification"))
-                )
-            ):
-                kwargs = dict(kwargs)
-                kwargs["enabled"] = False
-                _runtime(semantic)[
-                    "direct_route_blocked_by_clarification"
-                ] = True
-            if (
-                isinstance(semantic, dict)
-                and semantic.get("scope") == "outside_university"
-                and semantic.get("context_mode") == "independent"
-                and not question_claims_this_university(question)
-                and kwargs.get("university_context")
-            ):
-                kwargs = dict(kwargs)
-                kwargs["university_context"] = False
-                _runtime(semantic)[
-                    "ignored_history_university_context_for_direct_route"
-                ] = True
-            return original_direct(*args, **kwargs)
+            return guarded_direct_answer_decision(
+                original_direct, *args, **kwargs
+            )
         chatbot_module.direct_answer_decision = direct_wrapped
 
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
@@ -2087,6 +2134,7 @@ def install_semantic_runtime_contract(chatbot_module: Any) -> None:
 __all__ = [
     "install_semantic_runtime_contract",
     "install_semantic_runtime_adapters",
+    "guarded_direct_answer_decision",
     "reconcile_runtime_semantics",
     "_eligible_fact_rows",
     "_filtered_eligible_program_set",

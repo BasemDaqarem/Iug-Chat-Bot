@@ -5,8 +5,15 @@ mutable registries, or import-order installers. New behavior belongs in a named
 pipeline stage or policy.
 """
 
+import inspect
+
+import pytest
+
 from app import chatbot as chatbot_module
+from app.api import deps
+from app.conversation_history_contract import postprocess_prepared
 from app.rag_architecture import DEFAULT_RAG_ARCHITECTURE
+from app.semantic_pipeline import _decision_snapshot, final_semantic_view
 
 
 def _wrapper_depth(callable_object):
@@ -60,3 +67,62 @@ def test_production_composition_is_complete_immutable_and_declarative():
     assert not hasattr(chatbot_module, "_semantic_pipeline_registry")
     assert not hasattr(chatbot_module, "_rag_lifecycle_registry")
     assert chatbot_module.IUGChatbot._rag_architecture is architecture
+
+
+def test_api_dependencies_do_not_install_or_patch_rag_behavior():
+    source = inspect.getsource(deps)
+    assert "install_semantic" not in source
+    assert "install_rag" not in source
+    assert "register_rag_component" not in source
+    assert "register_semantic_component" not in source
+
+
+def test_locked_semantic_decision_rejects_later_mutation():
+    semantic = {
+        "status": "applied",
+        "scope": "this_university",
+        "entities": {"program": "برنامج تجريبي"},
+    }
+    semantic["final_semantic_decision"] = _decision_snapshot(semantic)
+    semantic["final_semantic_decision"]["decision"]["scope"] = (
+        "outside_university"
+    )
+
+    with pytest.raises(
+        ValueError, match="final_semantic_decision was modified"
+    ):
+        final_semantic_view(semantic)
+
+
+def test_conversation_recall_projects_state_for_answer_llm():
+    class Bot:
+        @staticmethod
+        def get_history(_session_id):
+            return [{"user": "سؤال سابق", "assistant": "جواب سابق"}]
+
+    prepared = {
+        "kind": "llm",
+        "system": "تعليمات",
+        "source": "uploaded_files_all_llm",
+        "retrieval_metadata": {
+            "semantic_planner": {
+                "status": "applied",
+                "operation": "conversation",
+            },
+        },
+    }
+
+    result = postprocess_prepared(
+        Bot(),
+        prepared,
+        question="هات السؤال والجواب السابق",
+        session_id="session-test",
+        kwargs={},
+    )
+
+    recall = result["retrieval_metadata"]["conversation_history_recall"]
+    assert recall["exact_recall_applied"] is True
+    assert recall["answer_llm_required"] is True
+    assert result["source"] == "conversation_history_state_llm"
+    assert "جواب سابق" in result["system"]
+    assert "answer" not in result

@@ -4,8 +4,8 @@ import pytest
 
 from app.admissions import AdmissionFact
 from app import config, semantic_rag
-from app.chatbot import (
-    IUGChatbot,
+from app.chatbot import IUGChatbot
+from app.rag_preparation import (
     _merge_admission_evidence,
     _verified_result_set_exhaustiveness_instruction,
 )

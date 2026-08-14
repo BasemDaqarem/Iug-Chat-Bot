@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from app import name_vocabulary, query_rewrite
-from app.chatbot import IUGChatbot, _merge_admission_evidence
+from app.chatbot import IUGChatbot
+from app.rag_preparation import _merge_admission_evidence
 from app.conversation_frame import (
     ClaimRequirement,
     CONTEXT_FOLLOWUP,

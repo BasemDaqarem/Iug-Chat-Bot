@@ -174,30 +174,23 @@ def _generate(
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
 ) -> Any:
-    exact = None
-    if "conversation_history" in components:
-        from app.conversation_history_contract import generate_exact_recall
+    runtime_contract = None
+    if "runtime" in components:
+        from app.semantic_runtime_contract import before_generation
 
-        exact = generate_exact_recall(prepared)
-    if exact is not None:
-        answer, q_vec, metadata = exact
-    else:
-        runtime_contract = None
-        if "runtime" in components:
-            from app.semantic_runtime_contract import before_generation
+        runtime_contract = before_generation(prepared)
 
-            runtime_contract = before_generation(prepared)
+    answer, q_vec, metadata = base(
+        bot, prepared, question, session_id, *args, **kwargs
+    )
+    streamed_answer = answer
 
-        answer, q_vec, metadata = base(
-            bot, prepared, question, session_id, *args, **kwargs
+    if "runtime" in components:
+        from app.semantic_runtime_contract import postprocess_generated
+
+        answer, q_vec, metadata = postprocess_generated(
+            answer, q_vec, metadata, contract=runtime_contract
         )
-
-        if "runtime" in components:
-            from app.semantic_runtime_contract import postprocess_generated
-
-            answer, q_vec, metadata = postprocess_generated(
-                answer, q_vec, metadata, contract=runtime_contract
-            )
 
     if "stage3" in components:
         from app.stage3_reliability_contract import postprocess_generated
@@ -212,6 +205,14 @@ def _generate(
         answer, q_vec, metadata = postprocess_generated(
             prepared, answer, q_vec, metadata
         )
+
+    if answer != streamed_answer:
+        reset_callback = kwargs.get("reset_callback")
+        delta_callback = kwargs.get("delta_callback")
+        if callable(reset_callback):
+            reset_callback()
+        if callable(delta_callback):
+            delta_callback(str(answer))
 
     return answer, q_vec, metadata
 

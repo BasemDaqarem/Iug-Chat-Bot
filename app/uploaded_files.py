@@ -1409,6 +1409,54 @@ class UploadedFilesStore:
         metadata_filter: Optional[dict] = None,
         query_vector: Optional[np.ndarray] = None,
     ) -> List[RetrievalCandidate]:
+        """Search with explicit metadata policies at the store boundary."""
+        strict_degree = bool(
+            isinstance(metadata_filter, dict)
+            and metadata_filter.get("strict_degree_level")
+            and metadata_filter.get("degree_level")
+        )
+        if not strict_degree:
+            return self._search_all_candidates_core(
+                question,
+                top_k,
+                threshold,
+                allowed_collections,
+                metadata_filter,
+                query_vector,
+            )
+
+        base_filter = dict(metadata_filter)
+        base_filter.pop("strict_degree_level", None)
+        base_filter.pop("strict_degree_field", None)
+        expanded_k = max(int(top_k), min(40, int(top_k) * 4))
+        values = self._search_all_candidates_core(
+            question,
+            expanded_k,
+            threshold,
+            allowed_collections,
+            base_filter,
+            query_vector,
+        )
+        from app.stage3_reliability_contract import (
+            filter_strict_degree_candidates,
+        )
+
+        return filter_strict_degree_candidates(
+            self,
+            values,
+            metadata_filter=metadata_filter,
+            top_k=int(top_k),
+        )
+
+    def _search_all_candidates_core(
+        self,
+        question: str,
+        top_k: int = config.TOP_K,
+        threshold: float = config.SIM_THRESHOLD,
+        allowed_collections: Optional[set[str]] = None,
+        metadata_filter: Optional[dict] = None,
+        query_vector: Optional[np.ndarray] = None,
+    ) -> List[RetrievalCandidate]:
         q_vec = query_vector if query_vector is not None else embed_query(question)
         pool_chunks: List[str] = []
         pool_dense: List[np.ndarray] = []

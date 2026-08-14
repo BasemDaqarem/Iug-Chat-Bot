@@ -329,33 +329,91 @@ def postprocess_generated(
     return answer, q_vec, metadata
 
 
+def apply_strict_degree_metadata(
+    result: dict,
+    plan: Any,
+    claim: Any = None,
+) -> dict:
+    """Project the strict-degree policy into a retrieval metadata filter."""
+    value = dict(result or {})
+    field = str(getattr(claim, "canonical_field", "") or "")
+    entities = getattr(plan, "entities", {}) or {}
+    degree = (
+        entities.get("degree_level")
+        if isinstance(entities, dict) else None
+    )
+    if degree and field in _STRICT_DEGREE_FIELDS:
+        value["degree_level"] = degree
+        value["strict_degree_level"] = True
+        value["strict_degree_field"] = field
+    return value
+
+
+def filter_strict_degree_candidates(
+    store: Any,
+    candidates: list[Any],
+    *,
+    metadata_filter: dict | None,
+    top_k: int,
+) -> list[Any]:
+    """Keep only candidates that prove the requested degree level."""
+    strict = bool(
+        isinstance(metadata_filter, dict)
+        and metadata_filter.get("strict_degree_level")
+        and metadata_filter.get("degree_level")
+    )
+    if not strict:
+        return list(candidates or [])[: int(top_k)]
+    requested = _normalized_degree(metadata_filter.get("degree_level"))
+    field = str(metadata_filter.get("strict_degree_field") or "")
+    metadata = store.candidate_metadata_for_chunks(
+        [candidate.text for candidate in candidates]
+    )
+    kept = [
+        candidate
+        for position, candidate in enumerate(candidates)
+        if _candidate_supports_degree(
+            metadata[position] if position < len(metadata) else {},
+            candidate.text,
+            requested_degree=requested,
+            field=field,
+        )
+    ]
+    retrieval.record_trace({
+        "scope": "strict_degree_evidence",
+        "requested_degree": requested,
+        "field": field,
+        "candidates_before": len(candidates),
+        "candidates_after": len(kept),
+        "unscoped_fallback_blocked": True,
+    })
+    return kept[: int(top_k)]
+
+
 def install_stage3_retrieval_guards(chatbot_module: Any) -> None:
-    """Install strict degree adapters at metadata and store boundaries."""
+    """Install strict-degree compatibility adapters outside production."""
     if getattr(chatbot_module, "_stage3_retrieval_guards_installed", False):
         return
 
     chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    if chatbot_class is not None:
+    if (
+        chatbot_class is not None
+        and not hasattr(chatbot_class, "_rag_architecture")
+    ):
         original_filter = getattr(chatbot_class, "_metadata_filter_for_claim", None)
         if callable(original_filter):
             @wraps(original_filter)
             def metadata_filter_wrapped(plan, claim=None):
-                result = dict(original_filter(plan, claim) or {})
-                field = str(getattr(claim, "canonical_field", "") or "")
-                entities = getattr(plan, "entities", {}) or {}
-                degree = (
-                    entities.get("degree_level")
-                    if isinstance(entities, dict) else None
+                return apply_strict_degree_metadata(
+                    original_filter(plan, claim), plan, claim
                 )
-                if degree and field in _STRICT_DEGREE_FIELDS:
-                    result["degree_level"] = degree
-                    result["strict_degree_level"] = True
-                    result["strict_degree_field"] = field
-                return result
             chatbot_class._metadata_filter_for_claim = staticmethod(metadata_filter_wrapped)
 
     original_store_search = getattr(UploadedFilesStore, "search_all_candidates", None)
-    if callable(original_store_search):
+    if (
+        callable(original_store_search)
+        and not hasattr(UploadedFilesStore, "_search_all_candidates_core")
+    ):
         @wraps(original_store_search)
         def strict_degree_search(
             self,
@@ -381,8 +439,6 @@ def install_stage3_retrieval_guards(chatbot_module: Any) -> None:
                     metadata_filter,
                     query_vector,
                 )
-            requested = _normalized_degree(metadata_filter.get("degree_level"))
-            field = str(metadata_filter.get("strict_degree_field") or "")
             base_filter = dict(metadata_filter)
             base_filter.pop("strict_degree_level", None)
             base_filter.pop("strict_degree_field", None)
@@ -396,28 +452,12 @@ def install_stage3_retrieval_guards(chatbot_module: Any) -> None:
                 base_filter,
                 query_vector,
             )
-            metadata = self.candidate_metadata_for_chunks(
-                [candidate.text for candidate in values]
+            return filter_strict_degree_candidates(
+                self,
+                values,
+                metadata_filter=metadata_filter,
+                top_k=int(top_k),
             )
-            kept = [
-                candidate
-                for position, candidate in enumerate(values)
-                if _candidate_supports_degree(
-                    metadata[position] if position < len(metadata) else {},
-                    candidate.text,
-                    requested_degree=requested,
-                    field=field,
-                )
-            ]
-            retrieval.record_trace({
-                "scope": "strict_degree_evidence",
-                "requested_degree": requested,
-                "field": field,
-                "candidates_before": len(values),
-                "candidates_after": len(kept),
-                "unscoped_fallback_blocked": True,
-            })
-            return kept[: int(top_k)]
         UploadedFilesStore.search_all_candidates = strict_degree_search
 
     chatbot_module._stage3_retrieval_guards_installed = True
@@ -441,4 +481,6 @@ __all__ = [
     "_incomplete_initial_result_set",
     "postprocess_prepared",
     "postprocess_generated",
+    "apply_strict_degree_metadata",
+    "filter_strict_degree_candidates",
 ]
