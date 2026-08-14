@@ -11,7 +11,7 @@ import hmac
 
 from fastapi import Request
 
-from app import auth, chatbot as chatbot_mod, config, tokens
+from app import auth, config, tokens
 from app.api.errors import (
     ForbiddenError,
     ServiceUnavailableError,
@@ -19,21 +19,9 @@ from app.api.errors import (
     UnauthorizedError,
 )
 from app.chatbot import IUGChatbot
-from app.rag_lifecycle import install_rag_lifecycle
 from app.ratelimit import RateLimiter
-from app.semantic_pipeline import install_semantic_pipeline
-from app.semantic_runtime_contract import install_semantic_runtime_adapters
-from app.stage3_reliability_contract import install_stage3_retrieval_guards
 from app.tokens import InvalidTokenError
 from app.rbac import Principal, Role
-
-# Shared lifecycle methods have exactly two owners: Semantic produces one
-# immutable decision, then RAG executes its QueryPlan.  The two adapters guard
-# distinct direct-route/metadata-store boundaries and never reinterpret meaning.
-install_semantic_pipeline(chatbot_mod)
-install_rag_lifecycle(chatbot_mod)
-install_semantic_runtime_adapters(chatbot_mod)
-install_stage3_retrieval_guards(chatbot_mod)
 
 _chat_limiter = RateLimiter(config.RATE_LIMIT_CHAT_PER_MIN)
 _login_limiter = RateLimiter(config.RATE_LIMIT_LOGIN_PER_MIN)

@@ -10,6 +10,7 @@ import hmac
 import json
 import queue
 import re
+import sys
 import threading
 import time
 from datetime import date
@@ -69,23 +70,46 @@ from app.uploaded_files import UploadedFilesStore
 from app.context_builder import build_private_context
 from app.rbac import Principal, Role, prompt_for
 from app.rag_agent import plan_rag_actions
+from app.rag_architecture import (
+    DEFAULT_RAG_ARCHITECTURE,
+    RAGArchitecture,
+)
 from app.semantic_rag import (
     direct_answer_decision,
     ground_semantic_entities,
-    merge_planning_summary,
+    merge_planning_summary as _merge_planning_summary_base,
     planner_comparison,
     planner_execution_policy,
     planner_trace_metadata,
     question_claims_this_university,
     recall_turn_plan,
     remember_turn_plan,
-    run_semantic_planner,
+    run_semantic_planner as _run_semantic_planner_base,
     semantic_entity_is_grounded,
-    semantic_planning_summary,
+    semantic_planning_summary as _semantic_planning_summary_base,
     turn_plan_key,
 )
 
 log = get_logger("chatbot")
+
+
+def run_semantic_planner(*args, **kwargs):
+    """Public semantic entry point backed by the explicit composition root."""
+    return DEFAULT_RAG_ARCHITECTURE.semantic.run(
+        _run_semantic_planner_base, *args, **kwargs
+    )
+
+
+def semantic_planning_summary(semantic):
+    return DEFAULT_RAG_ARCHITECTURE.semantic.summarize(
+        _semantic_planning_summary_base, semantic
+    )
+
+
+def merge_planning_summary(deterministic, semantic):
+    return DEFAULT_RAG_ARCHITECTURE.semantic.merge_summary(
+        _merge_planning_summary_base, deterministic, semantic
+    )
 
 
 def has_searchable_anchor(plan, frame) -> bool:
@@ -373,8 +397,15 @@ def _redact_trace_payload(value, replacement: str):
 class IUGChatbot:
 
     SENSITIVE_MARKER = SENSITIVE_MARKER
+    _rag_architecture = DEFAULT_RAG_ARCHITECTURE
 
-    def __init__(self, sessions=None):
+    def __init__(
+        self,
+        sessions=None,
+        *,
+        architecture: RAGArchitecture | None = None,
+    ):
+        self._rag_architecture = architecture or DEFAULT_RAG_ARCHITECTURE
         self._kb = KnowledgeBase()
         self._uploaded = UploadedFilesStore()
         # persistent (Mongo) by default; tests inject an in-memory store
@@ -569,6 +600,18 @@ class IUGChatbot:
         ok = self._uploaded.delete(collection_name)
         self._answer_cache.clear()
         return ok
+
+    def _resolve_bound_result_set_operation(
+        self, plan, allowed_collections=None,
+    ):
+        """Execute a semantic result-set operation through its typed state."""
+        from app.semantic_runtime_contract import (
+            _execute_bound_result_set_operation,
+        )
+
+        return _execute_bound_result_set_operation(
+            self, plan, allowed_collections
+        )
 
     # ═════════════════════════════════════════════════════════════════════
     #  CHAT ORCHESTRATION
@@ -1035,6 +1078,28 @@ class IUGChatbot:
         top_k: int,
         allowed_collections: set[str] | None = None,
     ) -> List[str]:
+        architecture = getattr(
+            self, "_rag_architecture", DEFAULT_RAG_ARCHITECTURE
+        )
+        base = getattr(
+            type(self),
+            "_search_claims_for_plan_base",
+            IUGChatbot._search_claims_for_plan_base,
+        )
+        return architecture.lifecycle.search(
+            base,
+            self,
+            plan,
+            top_k,
+            allowed_collections,
+        )
+
+    def _search_claims_for_plan_base(
+        self,
+        plan,
+        top_k: int,
+        allowed_collections: set[str] | None = None,
+    ) -> List[str]:
         """Retrieve a reserved quota for every requested claim.
 
         One search *wave* may contain several claim queries; it still counts as
@@ -1303,8 +1368,33 @@ class IUGChatbot:
         }
         return result
 
-    @staticmethod
+    @classmethod
     def _apply_semantic_plan(
+        cls,
+        plan,
+        frame,
+        semantic: dict,
+        *,
+        min_confidence: float = 0.82,
+    ) -> bool:
+        architecture = getattr(
+            cls, "_rag_architecture", DEFAULT_RAG_ARCHITECTURE
+        )
+        base = getattr(
+            cls,
+            "_apply_semantic_plan_base",
+            IUGChatbot._apply_semantic_plan_base,
+        )
+        return architecture.semantic.project(
+            base,
+            plan,
+            frame,
+            semantic,
+            min_confidence=min_confidence,
+        )
+
+    @staticmethod
+    def _apply_semantic_plan_base(
         plan,
         frame,
         semantic: dict,
@@ -1998,6 +2088,32 @@ class IUGChatbot:
         prepared: dict,
         question: str,
         session_id: str,
+        *args,
+        **kwargs,
+    ) -> tuple[str, np.ndarray | None, dict]:
+        architecture = getattr(
+            self, "_rag_architecture", DEFAULT_RAG_ARCHITECTURE
+        )
+        base = getattr(
+            type(self),
+            "_generate_validated_answer_base",
+            IUGChatbot._generate_validated_answer_base,
+        )
+        return architecture.lifecycle.generate(
+            base,
+            self,
+            prepared,
+            question,
+            session_id,
+            *args,
+            **kwargs,
+        )
+
+    def _generate_validated_answer_base(
+        self,
+        prepared: dict,
+        question: str,
+        session_id: str,
         *,
         client_history: list | None = None,
         delta_callback: Callable[[str], None] | None = None,
@@ -2349,7 +2465,23 @@ class IUGChatbot:
             "trace_event_count": len(events),
         }
 
-    def _build_trace_summary(
+    def _build_trace_summary(self, *args, **kwargs) -> dict:
+        architecture = getattr(
+            self, "_rag_architecture", DEFAULT_RAG_ARCHITECTURE
+        )
+        base = getattr(
+            type(self),
+            "_build_trace_summary_base",
+            IUGChatbot._build_trace_summary_base,
+        )
+        return architecture.lifecycle.trace(
+            base,
+            self,
+            *args,
+            **kwargs,
+        )
+
+    def _build_trace_summary_base(
         self,
         *,
         trace_id: str,
@@ -2783,6 +2915,33 @@ class IUGChatbot:
         return result
 
     def _prepare_all_files(
+        self,
+        question: str,
+        session_id: str,
+        top_k: int = config.TOP_K,
+        *args,
+        **kwargs,
+    ) -> dict:
+        architecture = getattr(
+            self, "_rag_architecture", DEFAULT_RAG_ARCHITECTURE
+        )
+        base = getattr(
+            type(self),
+            "_prepare_all_files_base",
+            IUGChatbot._prepare_all_files_base,
+        )
+        return architecture.lifecycle.prepare(
+            base,
+            sys.modules[__name__],
+            self,
+            question,
+            session_id,
+            top_k,
+            *args,
+            **kwargs,
+        )
+
+    def _prepare_all_files_base(
         self,
         question: str,
         session_id: str,

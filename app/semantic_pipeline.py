@@ -15,9 +15,9 @@ old compatibility installers are removed completely.
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 import hashlib
 import json
-from functools import wraps
 from types import SimpleNamespace
 from typing import Any, Callable
 
@@ -66,26 +66,12 @@ _DECISION_KEYS = (
 )
 
 
-def _registry(module: Any) -> dict[str, Any]:
-    value = getattr(module, "_semantic_pipeline_registry", None)
-    if isinstance(value, dict):
-        return value
-    value = {
-        "components": set(),
-        "planner_base": None,
-        "apply_base": None,
-    }
-    module._semantic_pipeline_registry = value
-    return value
-
-
 def _capture_completion(
     completion: Any, raw_holder: dict[str, str],
 ) -> Any:
     if not callable(completion):
         return completion
 
-    @wraps(completion)
     def captured(*args, **kwargs):
         raw = completion(*args, **kwargs)
         raw_holder["raw"] = str(raw or "")
@@ -264,6 +250,13 @@ def final_semantic_view(semantic: Any) -> dict[str, Any]:
     decision = envelope.get("decision")
     if not isinstance(decision, dict):
         return semantic
+    canonical = json.dumps(
+        decision, ensure_ascii=False, sort_keys=True, default=str,
+    )
+    actual = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    expected = str(envelope.get("sha256") or "")
+    if not expected or actual != expected:
+        raise ValueError("final_semantic_decision was modified after locking")
     view = dict(semantic)
     for key in _DECISION_KEYS:
         if key in decision:
@@ -445,14 +438,13 @@ def _project_calibrated_reference(
 
 def _apply_registered_projection(
     base: Callable[..., Any],
-    registry: dict[str, Any],
+    components: frozenset[str],
     plan: Any,
     frame: Any,
     semantic: dict[str, Any],
     *,
     min_confidence: float,
 ) -> Any:
-    components = set(registry["components"])
     decision = final_semantic_view(semantic)
 
     comparison_diagnostics = None
@@ -525,142 +517,198 @@ def _apply_registered_projection(
     return applied
 
 
-def _install_once(module: Any, registry: dict[str, Any]) -> None:
-    if registry.get("installed"):
-        return
+@dataclass(frozen=True, slots=True)
+class SemanticPipeline:
+    """Explicit, immutable semantic composition.
 
-    planner = getattr(module, "run_semantic_planner", None)
-    if getattr(planner, "_semantic_pipeline_stage", None) == "planner":
-        registry["planner_installed"] = True
-    elif callable(planner):
-        registry["planner_base"] = planner
+    Production calls this object directly.  It never rewrites module or class
+    attributes, so behavior cannot depend on import or installer order.
+    """
 
-        @wraps(planner)
-        def planned(*args, **kwargs):
-            components = set(registry["components"])
-            question = str(kwargs.get("question") or "")
-            recent_dialogue = kwargs.get("recent_dialogue") or []
-            recent_user_turns = kwargs.get("recent_user_turns") or []
-            raw_holder: dict[str, str] = {}
-            call_kwargs = dict(kwargs)
-            call_kwargs["completion"] = _prepare_completion(
-                kwargs.get("completion"),
-                question=question,
-                recent_dialogue=recent_dialogue,
-                raw_holder=raw_holder,
-                components=components,
+    components: frozenset[str]
+    version: str = "explicit-semantic-pipeline-v2"
+
+    @classmethod
+    def complete(cls) -> "SemanticPipeline":
+        return cls(frozenset(_COMPONENT_ORDER))
+
+    @property
+    def stages(self) -> tuple[str, ...]:
+        return tuple(
+            name for name in _COMPONENT_ORDER if name in self.components
+        )
+
+    def with_component(self, component: str) -> "SemanticPipeline":
+        if component not in _COMPONENT_ORDER:
+            raise ValueError(
+                f"unknown semantic pipeline component: {component}"
             )
-            result = planner(*args, **call_kwargs)
-            if not isinstance(result, dict):
-                return result
-            raw_model = _parse_raw(raw_holder.get("raw", ""))
-            _run_stages(
-                result,
-                raw_model=raw_model,
-                question=question,
-                recent_user_turns=recent_user_turns,
-                recent_dialogue=recent_dialogue,
-                deterministic_plan=kwargs.get("deterministic_plan") or {},
-                components=components,
-                planner_kwargs=kwargs,
-            )
-            result["semantic_pipeline"] = {
-                "version": "single-owner-semantic-pipeline-v1",
-                "stages": [
-                    name for name in _COMPONENT_ORDER if name in components
-                ],
-            }
-            result["final_semantic_decision"] = _decision_snapshot(result)
+        return SemanticPipeline(self.components | {component}, self.version)
+
+    def run(self, base: Callable[..., Any], *args, **kwargs) -> Any:
+        question = str(kwargs.get("question") or "")
+        recent_dialogue = kwargs.get("recent_dialogue") or []
+        recent_user_turns = kwargs.get("recent_user_turns") or []
+        raw_holder: dict[str, str] = {}
+        call_kwargs = dict(kwargs)
+        call_kwargs["completion"] = _prepare_completion(
+            kwargs.get("completion"),
+            question=question,
+            recent_dialogue=recent_dialogue,
+            raw_holder=raw_holder,
+            components=set(self.components),
+        )
+        result = base(*args, **call_kwargs)
+        if not isinstance(result, dict):
             return result
+        raw_model = _parse_raw(raw_holder.get("raw", ""))
+        _run_stages(
+            result,
+            raw_model=raw_model,
+            question=question,
+            recent_user_turns=recent_user_turns,
+            recent_dialogue=recent_dialogue,
+            deterministic_plan=kwargs.get("deterministic_plan") or {},
+            components=set(self.components),
+            planner_kwargs=kwargs,
+        )
+        result["semantic_pipeline"] = {
+            "version": self.version,
+            "stages": list(self.stages),
+        }
+        result["final_semantic_decision"] = _decision_snapshot(result)
+        return result
 
-        planned._semantic_pipeline_stage = "planner"
-        module.run_semantic_planner = planned
-        registry["planner_installed"] = True
+    def project(
+        self,
+        base: Callable[..., Any],
+        plan: Any,
+        frame: Any,
+        semantic: dict[str, Any],
+        *,
+        min_confidence: float = 0.82,
+    ) -> Any:
+        return _apply_registered_projection(
+            base,
+            self.components,
+            plan,
+            frame,
+            semantic,
+            min_confidence=min_confidence,
+        )
+
+    def summarize(
+        self, base: Callable[[Any], Any], semantic: Any,
+    ) -> Any:
+        return _semantic_summary(base, semantic, set(self.components))
+
+    def merge_summary(
+        self,
+        base: Callable[[Any, Any], Any],
+        deterministic: Any,
+        semantic: Any,
+    ) -> Any:
+        return _merge_summary_state(
+            base,
+            deterministic,
+            semantic,
+            set(self.components),
+        )
+
+
+DEFAULT_SEMANTIC_PIPELINE = SemanticPipeline.complete()
+
+
+@dataclass(slots=True)
+class _CompatibilityAdapter:
+    """Legacy installer state for isolated external/test modules only."""
+
+    pipeline: SemanticPipeline
+    planner_base: Callable[..., Any] | None = None
+    projection_base: Callable[..., Any] | None = None
+    summary_base: Callable[..., Any] | None = None
+    merge_base: Callable[..., Any] | None = None
+
+
+def _install_compatibility(
+    module: Any, pipeline: SemanticPipeline,
+) -> _CompatibilityAdapter:
+    state = getattr(module, "_semantic_pipeline_compatibility", None)
+    if isinstance(state, _CompatibilityAdapter):
+        state.pipeline = pipeline
+        return state
 
     chatbot_class = getattr(module, "IUGChatbot", None)
-    apply = getattr(chatbot_class, "_apply_semantic_plan", None)
-    if getattr(apply, "_semantic_pipeline_stage", None) == "projection":
-        if (
-            chatbot_class is not None
-            and "_apply_semantic_plan" in chatbot_class.__dict__
-        ):
-            registry["apply_installed"] = True
-        else:
-            apply = getattr(apply, "_semantic_pipeline_base", apply)
-    if not registry.get("apply_installed") and callable(apply):
-        registry["apply_base"] = apply
+    explicit_chatbot = bool(
+        chatbot_class is not None
+        and hasattr(chatbot_class, "_rag_architecture")
+    )
+    state = _CompatibilityAdapter(
+        pipeline=pipeline,
+        planner_base=getattr(module, "run_semantic_planner", None),
+        projection_base=(
+            None
+            if explicit_chatbot
+            else getattr(chatbot_class, "_apply_semantic_plan", None)
+        ),
+        summary_base=getattr(module, "semantic_planning_summary", None),
+        merge_base=getattr(module, "merge_planning_summary", None),
+    )
+    module._semantic_pipeline_compatibility = state
 
-        @wraps(apply)
+    if callable(state.planner_base):
+        def planned(*args, **kwargs):
+            return state.pipeline.run(state.planner_base, *args, **kwargs)
+
+        module.run_semantic_planner = planned
+
+    if chatbot_class is not None and callable(state.projection_base):
         def projected(plan, frame, semantic, *, min_confidence=0.82):
-            return _apply_registered_projection(
-                apply,
-                registry,
+            return state.pipeline.project(
+                state.projection_base,
                 plan,
                 frame,
                 semantic,
                 min_confidence=min_confidence,
             )
 
-        projected._semantic_pipeline_stage = "projection"
-        projected._semantic_pipeline_base = apply
         chatbot_class._apply_semantic_plan = staticmethod(projected)
-        registry["apply_installed"] = True
 
-    summary = getattr(module, "semantic_planning_summary", None)
-    if getattr(summary, "_semantic_pipeline_stage", None) == "summary":
-        registry["summary_installed"] = True
-    elif callable(summary):
-        registry["summary_base"] = summary
-
-        @wraps(summary)
+    if callable(state.summary_base):
         def summarized(semantic):
-            return _semantic_summary(
-                summary, semantic, set(registry["components"])
-            )
+            return state.pipeline.summarize(state.summary_base, semantic)
 
-        summarized._semantic_pipeline_stage = "summary"
         module.semantic_planning_summary = summarized
-        registry["summary_installed"] = True
 
-    merge = getattr(module, "merge_planning_summary", None)
-    if getattr(merge, "_semantic_pipeline_stage", None) == "merge":
-        registry["merge_installed"] = True
-    elif callable(merge):
-        registry["merge_base"] = merge
-
-        @wraps(merge)
+    if callable(state.merge_base):
         def merged(deterministic, semantic):
-            return _merge_summary_state(
-                merge,
-                deterministic,
-                semantic,
-                set(registry["components"]),
+            return state.pipeline.merge_summary(
+                state.merge_base, deterministic, semantic
             )
 
-        merged._semantic_pipeline_stage = "merge"
         module.merge_planning_summary = merged
-        registry["merge_installed"] = True
-
-    registry["installed"] = True
+    return state
 
 
 def register_semantic_component(module: Any, component: str) -> None:
-    if component not in _COMPONENT_ORDER:
-        raise ValueError(f"unknown semantic pipeline component: {component}")
-    registry = _registry(module)
-    registry["components"].add(component)
-    _install_once(module, registry)
+    state = getattr(module, "_semantic_pipeline_compatibility", None)
+    pipeline = (
+        state.pipeline
+        if isinstance(state, _CompatibilityAdapter)
+        else SemanticPipeline(frozenset())
+    ).with_component(component)
+    _install_compatibility(module, pipeline)
 
 
 def install_semantic_pipeline(module: Any) -> None:
-    """Install the complete production pipeline through one lifecycle owner."""
-    registry = _registry(module)
-    registry["components"].update(_COMPONENT_ORDER)
-    _install_once(module, registry)
+    """Compatibility adapter; production uses ``DEFAULT_SEMANTIC_PIPELINE``."""
+    _install_compatibility(module, DEFAULT_SEMANTIC_PIPELINE)
 
 
 __all__ = [
     "install_semantic_pipeline",
     "register_semantic_component",
     "final_semantic_view",
+    "SemanticPipeline",
+    "DEFAULT_SEMANTIC_PIPELINE",
 ]

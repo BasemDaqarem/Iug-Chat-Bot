@@ -11,11 +11,11 @@ starts only after a QueryPlan exists.  It does not add retrieval or LLM calls.
 
 from __future__ import annotations
 
-from functools import wraps
+from dataclasses import dataclass
 from typing import Any
 
 
-_COMPONENTS = {
+_COMPONENT_ORDER = (
     "set",
     "runtime",
     "conversation_history",
@@ -23,16 +23,7 @@ _COMPONENTS = {
     "clarification_continuity",
     "advantage",
     "diagnostics",
-}
-
-
-def _registry(module: Any) -> dict[str, Any]:
-    registry = getattr(module, "_rag_lifecycle_registry", None)
-    if isinstance(registry, dict):
-        return registry
-    registry = {"components": set()}
-    module._rag_lifecycle_registry = registry
-    return registry
+)
 
 
 def _dedupe(values: list[Any]) -> list[Any]:
@@ -256,145 +247,231 @@ def _trace(base, components: set[str], bot: Any, args, kwargs):
     return summary
 
 
-def _install_once(module: Any, registry: dict[str, Any]) -> None:
+@dataclass(frozen=True, slots=True)
+class RAGLifecycle:
+    """Explicit post-semantic pipeline with a fixed policy order."""
+
+    components: frozenset[str]
+    version: str = "explicit-rag-lifecycle-v2"
+
+    @classmethod
+    def complete(cls) -> "RAGLifecycle":
+        return cls(frozenset(_COMPONENT_ORDER))
+
+    @property
+    def stages(self) -> tuple[str, ...]:
+        return tuple(
+            name for name in _COMPONENT_ORDER if name in self.components
+        )
+
+    def with_component(self, component: str) -> "RAGLifecycle":
+        if component not in _COMPONENT_ORDER:
+            raise ValueError(f"unknown RAG lifecycle component: {component}")
+        return RAGLifecycle(self.components | {component}, self.version)
+
+    def prepare(
+        self,
+        base,
+        module: Any,
+        bot: Any,
+        question: str,
+        session_id: str,
+        *args,
+        **kwargs,
+    ) -> Any:
+        return _prepare(
+            base,
+            module,
+            set(self.components),
+            bot,
+            question,
+            session_id,
+            args,
+            kwargs,
+        )
+
+    def search(
+        self,
+        base,
+        bot: Any,
+        plan: Any,
+        top_k: int,
+        allowed_collections: Any = None,
+    ) -> list[Any]:
+        return _search(
+            base,
+            set(self.components),
+            bot,
+            plan,
+            top_k,
+            allowed_collections,
+        )
+
+    def generate(
+        self,
+        base,
+        bot: Any,
+        prepared: Any,
+        question: str,
+        session_id: str,
+        *args,
+        **kwargs,
+    ) -> Any:
+        return _generate(
+            base,
+            set(self.components),
+            bot,
+            prepared,
+            question,
+            session_id,
+            args,
+            kwargs,
+        )
+
+    def trace(self, base, bot: Any, *args, **kwargs) -> Any:
+        return _trace(base, set(self.components), bot, args, kwargs)
+
+
+DEFAULT_RAG_LIFECYCLE = RAGLifecycle.complete()
+
+
+@dataclass(slots=True)
+class _CompatibilityAdapter:
+    """Legacy installer state; never used by production composition."""
+
+    lifecycle: RAGLifecycle
+    module: Any
+    prepare_base: Any = None
+    search_base: Any = None
+    generate_base: Any = None
+    trace_base: Any = None
+    prepare_installed: bool = False
+    search_installed: bool = False
+    generate_installed: bool = False
+    trace_installed: bool = False
+
+
+def _install_compatibility(
+    module: Any, lifecycle: RAGLifecycle,
+) -> _CompatibilityAdapter | None:
     chatbot_class = getattr(module, "IUGChatbot", None)
     if chatbot_class is None:
-        return
-    components = set(registry["components"])
+        return None
+    # A real IUGChatbot subclass already executes this lifecycle explicitly.
+    # Legacy installers must not compose a second pass around inherited stage
+    # methods merely because a focused test or external adapter calls them.
+    if hasattr(chatbot_class, "_rag_architecture"):
+        return None
+    state = getattr(module, "_rag_lifecycle_compatibility", None)
+    if not isinstance(state, _CompatibilityAdapter):
+        state = _CompatibilityAdapter(
+            lifecycle=lifecycle,
+            module=module,
+            prepare_base=getattr(chatbot_class, "_prepare_all_files", None),
+            search_base=getattr(chatbot_class, "_search_claims_for_plan", None),
+            generate_base=getattr(
+                chatbot_class, "_generate_validated_answer", None
+            ),
+            trace_base=getattr(chatbot_class, "_build_trace_summary", None),
+        )
+        module._rag_lifecycle_compatibility = state
+    else:
+        state.lifecycle = lifecycle
 
-    prepare = getattr(chatbot_class, "_prepare_all_files", None)
-    if getattr(prepare, "_rag_lifecycle_stage", None) == "prepare":
-        if "_prepare_all_files" in chatbot_class.__dict__:
-            registry["prepare_installed"] = True
-        else:
-            prepare = getattr(prepare, "_rag_lifecycle_base", prepare)
+    components = lifecycle.components
     if (
-        not registry.get("prepare_installed")
-        and callable(prepare)
+        not state.prepare_installed
+        and callable(state.prepare_base)
         and components & {
             "runtime", "conversation_history", "stage3",
             "clarification_continuity", "advantage",
         }
     ):
-        registry["prepare_base"] = prepare
-
-        @wraps(prepare)
         def prepared(bot, question, session_id, *args, **kwargs):
-            return _prepare(
-                prepare,
-                module,
-                set(registry["components"]),
+            return state.lifecycle.prepare(
+                state.prepare_base,
+                state.module,
                 bot,
                 question,
                 session_id,
-                args,
-                kwargs,
+                *args,
+                **kwargs,
             )
 
-        prepared._rag_lifecycle_stage = "prepare"
-        prepared._rag_lifecycle_base = prepare
         chatbot_class._prepare_all_files = prepared
-        registry["prepare_installed"] = True
+        state.prepare_installed = True
 
-    search = getattr(chatbot_class, "_search_claims_for_plan", None)
-    if getattr(search, "_rag_lifecycle_stage", None) == "search":
-        if "_search_claims_for_plan" in chatbot_class.__dict__:
-            registry["search_installed"] = True
-        else:
-            search = getattr(search, "_rag_lifecycle_base", search)
     if (
-        not registry.get("search_installed")
-        and callable(search)
+        not state.search_installed
+        and callable(state.search_base)
         and components & {"set", "runtime"}
     ):
-        registry["search_base"] = search
-
-        @wraps(search)
         def searched(bot, plan, top_k, allowed_collections=None):
-            return _search(
-                search,
-                set(registry["components"]),
+            return state.lifecycle.search(
+                state.search_base,
                 bot,
                 plan,
                 top_k,
                 allowed_collections,
             )
 
-        searched._rag_lifecycle_stage = "search"
-        searched._rag_lifecycle_base = search
         chatbot_class._search_claims_for_plan = searched
-        registry["search_installed"] = True
+        state.search_installed = True
 
-    generate = getattr(chatbot_class, "_generate_validated_answer", None)
-    if getattr(generate, "_rag_lifecycle_stage", None) == "generate":
-        if "_generate_validated_answer" in chatbot_class.__dict__:
-            registry["generate_installed"] = True
-        else:
-            generate = getattr(generate, "_rag_lifecycle_base", generate)
     if (
-        not registry.get("generate_installed")
-        and callable(generate)
+        not state.generate_installed
+        and callable(state.generate_base)
         and components & {
             "runtime", "conversation_history", "stage3", "advantage",
         }
     ):
-        registry["generate_base"] = generate
-
-        @wraps(generate)
         def generated(bot, prepared, question, session_id, *args, **kwargs):
-            return _generate(
-                generate,
-                set(registry["components"]),
+            return state.lifecycle.generate(
+                state.generate_base,
                 bot,
                 prepared,
                 question,
                 session_id,
-                args,
-                kwargs,
+                *args,
+                **kwargs,
             )
 
-        generated._rag_lifecycle_stage = "generate"
-        generated._rag_lifecycle_base = generate
         chatbot_class._generate_validated_answer = generated
-        registry["generate_installed"] = True
+        state.generate_installed = True
 
-    trace = getattr(chatbot_class, "_build_trace_summary", None)
-    if getattr(trace, "_rag_lifecycle_stage", None) == "trace":
-        if "_build_trace_summary" in chatbot_class.__dict__:
-            registry["trace_installed"] = True
-        else:
-            trace = getattr(trace, "_rag_lifecycle_base", trace)
     if (
-        not registry.get("trace_installed")
-        and callable(trace)
+        not state.trace_installed
+        and callable(state.trace_base)
         and components & {"runtime", "advantage", "diagnostics"}
     ):
-        registry["trace_base"] = trace
-
-        @wraps(trace)
         def traced(bot, *args, **kwargs):
-            return _trace(
-                trace, set(registry["components"]), bot, args, kwargs
+            return state.lifecycle.trace(
+                state.trace_base, bot, *args, **kwargs
             )
 
-        traced._rag_lifecycle_stage = "trace"
-        traced._rag_lifecycle_base = trace
         chatbot_class._build_trace_summary = traced
-        registry["trace_installed"] = True
+        state.trace_installed = True
+    return state
 
 
 def register_rag_component(module: Any, component: str) -> None:
-    if component not in _COMPONENTS:
-        raise ValueError(f"unknown RAG lifecycle component: {component}")
-    registry = _registry(module)
-    registry["components"].add(component)
-    _install_once(module, registry)
+    state = getattr(module, "_rag_lifecycle_compatibility", None)
+    lifecycle = (
+        state.lifecycle
+        if isinstance(state, _CompatibilityAdapter)
+        else RAGLifecycle(frozenset())
+    ).with_component(component)
+    _install_compatibility(module, lifecycle)
 
 
 def install_rag_lifecycle(module: Any) -> None:
-    registry = _registry(module)
-    registry["components"].update(_COMPONENTS)
-    _install_once(module, registry)
+    """Compatibility adapter; production calls ``DEFAULT_RAG_LIFECYCLE``."""
+    _install_compatibility(module, DEFAULT_RAG_LIFECYCLE)
 
 
-__all__ = ["install_rag_lifecycle", "register_rag_component"]
+__all__ = [
+    "RAGLifecycle",
+    "DEFAULT_RAG_LIFECYCLE",
+    "install_rag_lifecycle",
+    "register_rag_component",
+]

@@ -10,6 +10,9 @@ from app.admissions import (
 )
 from app.chatbot import IUGChatbot
 from app.conversation_frame import build_query_plan
+from app.rag_architecture import RAGArchitecture
+from app.rag_lifecycle import DEFAULT_RAG_LIFECYCLE
+from app.semantic_pipeline import SemanticPipeline
 from app.semantic_rag import planner_trace_metadata
 from app.semantic_runtime_contract import (
     _access_scope_fingerprint,
@@ -792,6 +795,13 @@ def test_bound_set_prepare_path_uses_zero_general_retrieval(monkeypatch):
             raise AssertionError("validated result set should be reused")
 
     class PipelineBot(IUGChatbot):
+        # This focused fixture supplies a post-reconciliation semantic result
+        # directly, so it needs only the runtime projection stage.
+        _rag_architecture = RAGArchitecture(
+            semantic=SemanticPipeline(frozenset({"runtime"})),
+            lifecycle=DEFAULT_RAG_LIFECYCLE,
+        )
+
         def __init__(self):
             self._uploaded = Store()
             self.search_calls = 0
