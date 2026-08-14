@@ -131,6 +131,14 @@ def run_rag_turn(
                         **generation_kwargs,
                     )
                 )
+            # Conversation state is committed only after a successful Answer
+            # LLM turn.  This overwrites the preliminary semantic cache entry
+            # with the enriched result-set/list state used by the next turn.
+            from app.conversation_state import finalize_turn_state
+
+            validation_metadata = finalize_turn_state(
+                prepared, answer, validation_metadata
+            )
     except Exception as exc:
         events = retrieval.end_trace(trace_token)
         trace_summary = self._build_trace_summary(

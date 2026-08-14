@@ -728,6 +728,114 @@ def test_iug_comparison_scope_cannot_randomly_flip_outside():
     assert result["semantic_runtime_contract"]["scope_stabilization"]["to"] == "university"
 
 
+def test_host_university_choice_reason_closes_semantic_clarification():
+    semantic = {
+        "status": "applied",
+        "decision": "clarify",
+        "scope": "ambiguous",
+        "answer_mode": "clarify",
+        "context_mode": "ambiguous",
+        "operation": "clarify",
+        "domains": ["general"],
+        "requested_fields": [],
+        "entities": {},
+        "claims": [],
+        "needs_clarification": True,
+        "confidence": 0.7,
+    }
+
+    result = reconcile_runtime_semantics(
+        semantic,
+        question="ليس اختار الجامعة الإسلامية وما اختار جامعة ثانية؟",
+    )
+
+    assert result["decision"] == "planned"
+    assert result["scope"] == "university"
+    assert result["answer_mode"] == "rag"
+    assert result["operation"] == "explain"
+    assert result["requested_fields"] == ["general"]
+    assert result["claims"][0]["canonical_field"] == "general"
+    assert result["claims"][0]["entity"] is None
+    assert result["needs_clarification"] is False
+    assert result["semantic_runtime_contract"]["active_concept"][
+        "concept"
+    ] == "advantages"
+
+
+def test_registration_trouble_is_not_reclassified_as_advantages():
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "independent",
+        "operation": "procedure",
+        "domains": ["procedures"],
+        "requested_fields": ["procedures"],
+        "entities": {},
+        "claims": [{"canonical_field": "procedures", "entity": None}],
+        "needs_clarification": False,
+    }
+
+    result = reconcile_runtime_semantics(
+        semantic,
+        question="ليش ما بقدر أسجل في الجامعة؟",
+    )
+
+    assert result["operation"] == "procedure"
+    assert result["requested_fields"] == ["procedures"]
+    assert "active_concept" not in result["semantic_runtime_contract"]
+
+
+def test_count_binds_immediately_previous_rendered_general_list():
+    state = {
+        "version": "presented-list-state-v1",
+        "kind": "presented_items",
+        "field": "general",
+        "concept": "advantages",
+        "subject": "الجامعة الإسلامية بغزة",
+        "item_count": 3,
+        "item_fingerprints": ["a" * 64, "b" * 64, "c" * 64],
+        "answer_sha256": "d" * 64,
+        "collection_semantics": "rendered_complete_top_level_list",
+        "state_authority": "rendered_answer_structure",
+        "assistant_prose_used_for_university_facts": False,
+    }
+    semantic = {
+        "status": "applied",
+        "decision": "clarify",
+        "scope": "ambiguous",
+        "answer_mode": "clarify",
+        "context_mode": "ambiguous",
+        "operation": "clarify",
+        "domains": ["general"],
+        "requested_fields": [],
+        "entities": {},
+        "claims": [],
+        "needs_clarification": True,
+    }
+
+    result = reconcile_runtime_semantics(
+        semantic,
+        question="كم عددهم؟",
+        recent_dialogue=[{
+            "role": "user",
+            "text": "ايش في مميزات ثانية؟",
+            "planning_summary": {"presented_list_state": state},
+        }],
+    )
+
+    assert result["decision"] == "planned"
+    assert result["operation"] == "count"
+    assert result["expected_answer_type"] == "number"
+    assert result["claims"][0]["answer_type"] == "count"
+    referenced = result["semantic_runtime_contract"][
+        "referenced_presented_list"
+    ]
+    assert referenced["item_count"] == 3
+    assert referenced["state_authority"] == "rendered_answer_structure"
+
+
 def test_exact_contact_missing_evidence_is_advisory_not_a_generation_gate():
     prepared = {
         "chunks": [],

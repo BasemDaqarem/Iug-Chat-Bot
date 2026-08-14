@@ -22,6 +22,7 @@ _COMPONENT_ORDER = (
     "stage3",
     "clarification_continuity",
     "advantage",
+    "conversation_state",
     "diagnostics",
 )
 
@@ -84,7 +85,6 @@ def _prepare(
         from app.semantic_runtime_contract import postprocess_prepared
 
         prepared = postprocess_prepared(
-            module,
             bot,
             prepared,
             question=effective_question,
@@ -117,6 +117,17 @@ def _prepare(
 
     if "advantage" in components:
         from app.advantage_continuity_contract import postprocess_prepared
+
+        prepared = postprocess_prepared(
+            bot,
+            prepared,
+            question=question,
+            session_id=session_id,
+            kwargs=kwargs,
+        )
+
+    if "conversation_state" in components:
+        from app.conversation_state import postprocess_prepared
 
         prepared = postprocess_prepared(
             bot,
@@ -385,7 +396,7 @@ def _install_compatibility(
         and callable(state.prepare_base)
         and components & {
             "runtime", "conversation_history", "stage3",
-            "clarification_continuity", "advantage",
+            "clarification_continuity", "advantage", "conversation_state",
         }
     ):
         def prepared(bot, question, session_id, *args, **kwargs):

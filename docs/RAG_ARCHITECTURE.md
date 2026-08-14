@@ -42,9 +42,18 @@ create_app
 
 ### 1. Conversation State
 
-`app/sessions.py` والعقود الدلالية يحفظان القيود والكيانات والمجموعات بصورة
-مهيكلة. `members` و`unique_count` وfilters ونسخة الفهرس وبصمة الصلاحية هي
-مصدر `كم عددهم؟` و`في غيرهم؟`، لا نص جواب المساعد.
+`app/sessions.py` يحفظ الأدوار، و`app/conversation_state.py` هو المالك الوحيد
+لإسقاط حالة الدور النهائية بعد نجاح Answer LLM. يحفظ القيود والكيانات
+والمجموعات بصورة مهيكلة؛ `members` و`unique_count` وfilters ونسخة الفهرس
+وبصمة الصلاحية هي مصدر `كم عددهم؟` و`في غيرهم؟` الأكاديميتين، لا نص جواب
+المساعد. الحفظ النهائي بعد التوليد يستبدل أي semantic summary مبكرة، ولذلك
+لا تعتمد استمرارية guest على imports موجودة مصادفةً في `chatbot.py`.
+
+للقوائم العامة المفتوحة يوجد `presented_list_state` منفصل: يستخرج فقط عدد
+بنود Markdown العليا وبصماتها من الجواب النهائي، من دون حفظ نص البنود. هذه
+حالة عرض محادثة وليست دليلاً جامعياً، ولا تتغلب على `active_result_set`
+الأكاديمية. سؤال العد اللاحق يُربط بهذه الحالة ثم يصوغه Answer LLM المعتاد؛
+لا يوجد جواب جاهز أو نداء نموذج إضافي.
 
 تغيير المعدل أو الفرع أو المرحلة يبطل result set السابقة أو يفرض إعادة
 حسابها. استرجاع سجل المحادثة في `app/conversation_history_contract.py`
@@ -61,8 +70,9 @@ Semantic LLM مرة واحدة عند الحاجة، ثم يشغل المراح�
 3. clarification continuity/calibration؛
 4. comparison closure؛
 5. slot/entity closure؛
-6. runtime scope/state invariants؛
-7. advantage continuity؛
+6. runtime scope/state invariants، ومنها إغلاق مفهوم مميزات الجامعة وربط
+   قائمة عامة معروضة مباشرةً؛
+7. advantage evidence continuity؛
 8. diagnostics.
 
 الناتج `final_semantic_decision` snapshot ببصمة SHA-256. الإسقاط يقرأ نسخة
@@ -163,6 +173,8 @@ Trace لا يغير QueryPlan أو EvidenceMap أو الجواب أو conversati
 
 - `tests/test_rag_architecture_contract.py`: composition صريح، لا wrappers أو
   registries، القرار الدلالي مقفل، واسترجاع المحادثة يمر عبر Answer LLM.
+- `tests/test_conversation_state.py`: الحفظ النهائي للمجموعة المهيكلة، وحالة
+  القائمة المعروضة، وربط عدّها عبر عقد Answer LLM.
 - `tests/test_golden_conversation_contracts.py`: plans، count، exhaustiveness،
   وتغيير القيود عبر الأدوار.
 - `tests/test_comparison_evidence_binding.py`: دليل مستقل لطرفي المقارنة.

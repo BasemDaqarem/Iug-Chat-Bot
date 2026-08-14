@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 from typing import Any
 
 from app import name_vocabulary, retrieval
@@ -74,8 +73,10 @@ _PROGRAM_MARKERS = {
     "انقبل", "بتقبلني", "تقبلني", "بيناسبني",
 }
 _ADVANTAGE_MARKERS = {
-    "مميزات", "مميزه", "مميزة", "ميزة", "مزايا", "ليش اختار", "ليش اسجل",
+    "مميزات", "مميزه", "مميزة", "ميزة", "مزايا",
 }
+_REASON_MARKERS = {"ليش", "ليه", "لماذا", "لمذا", "لشو", "علاش", "لايه", "ليس"}
+_CHOICE_MARKERS = {"اختار", "اختيار", "اسجل", "سجل", "التحق", "ادرس"}
 _CONTINUE_MARKERS = {
     "غيرها", "غيرهم", "غيره", "اخرى", "أخرى", "كمان", "زيادة", "زياده",
 }
@@ -129,9 +130,81 @@ def _evidence_contract(prepared: Any) -> dict[str, Any]:
 
 def _concept_from_question(question: str) -> str | None:
     text = _norm(question)
-    if any(_norm(marker) in text for marker in _ADVANTAGE_MARKERS):
+    tokens = set(tokenize(text))
+    explicit_advantage = any(
+        _norm(marker) in text for marker in _ADVANTAGE_MARKERS
+    )
+    reasoned_choice = bool(
+        tokens & {_norm(value) for value in _REASON_MARKERS}
+        and any(_norm(value) in text for value in _CHOICE_MARKERS)
+    )
+    procedural_trouble = any(value in text for value in (
+        "ما بقدر", "مش قادر", "لا استطيع", "لا أستطيع", "فشل", "رفض",
+        "مشكله", "خطا", "عالق", "متعطل",
+    ))
+    if explicit_advantage or (reasoned_choice and not procedural_trouble):
         return "advantages"
     return None
+
+
+def _names_host_university(question: str) -> bool:
+    text = _norm(question).casefold()
+    names_an_institution = "جامع" in text or "iug" in text
+    return bool(
+        names_an_institution
+        and question_claims_this_university(question)
+        and not name_vocabulary.installed().foreign_institutions_in(question)
+    )
+
+
+def _project_advantage_request(
+    semantic: dict[str, Any],
+    *,
+    question: str,
+    query: str,
+    context_mode: str,
+    operation: str,
+    source: str,
+) -> None:
+    projection = {
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": context_mode,
+        "operation": operation,
+        "decision": "planned",
+        "needs_clarification": False,
+        "domains": ["general"],
+        "requested_fields": ["general"],
+        "expected_answer_type": "list",
+    }
+    for key, value in projection.items():
+        old_value = semantic.get(key)
+        if old_value != value:
+            _record_semantic_override(
+                semantic,
+                field=key,
+                before=old_value,
+                after=value,
+                source=source,
+                reason="resolved_host_university_advantage_intent",
+                applied=True,
+            )
+        semantic[key] = value
+    semantic["direct_answer"] = None
+    semantic["direct_answer_available"] = False
+    semantic["entities"] = {}
+    semantic["metadata_filters"] = {}
+    semantic["standalone_query"] = query
+    semantic["unresolved_clauses"] = []
+    semantic["clarification_question"] = ""
+    semantic["claims"] = [{
+        "surface_text": question,
+        "canonical_field": "general",
+        "entity": None,
+        "answer_type": "list",
+        "refined_query": query,
+        "confidence": 1.0,
+    }]
 
 
 def _is_advantage_reference(question: str) -> bool:
@@ -215,7 +288,43 @@ def _apply_general_reference(
     semantic: dict[str, Any], *, question: str, recent_dialogue: Any
 ) -> None:
     current_concept = _concept_from_question(question)
-    if current_concept and question_claims_this_university(question):
+    if current_concept and _names_host_university(question):
+        comparison_entities = [
+            str(value).strip()
+            for value in (semantic.get("comparison_entities") or [])
+            if str(value).strip()
+        ]
+        closed_comparison = bool(
+            semantic.get("decision") == "planned"
+            and not semantic.get("needs_clarification")
+            and semantic.get("operation") == "compare"
+            and len(comparison_entities) >= 2
+        )
+        if closed_comparison:
+            # A complete two-sided Semantic comparison already expresses the
+            # user's choice question more precisely.  Record only continuity;
+            # never collapse it into the one-subject advantage projection.
+            _runtime(semantic)["active_concept"] = {
+                "concept": "advantages",
+                "subject": "الجامعة الإسلامية بغزة",
+                "collection_semantics": "open_concept_set",
+                "source": "current_turn",
+            }
+            return
+        query = "مميزات الجامعة الإسلامية بغزة وأسباب اختيارها للدراسة"
+        operation = (
+            "list"
+            if any(_norm(value) in _norm(question) for value in _ADVANTAGE_MARKERS)
+            else "explain"
+        )
+        _project_advantage_request(
+            semantic,
+            question=question,
+            query=query,
+            context_mode="independent",
+            operation=operation,
+            source="current_explicit",
+        )
         _runtime(semantic)["active_concept"] = {
             "concept": "advantages",
             "subject": "الجامعة الإسلامية بغزة",
@@ -244,41 +353,15 @@ def _apply_general_reference(
     if not active:
         return
 
-    reference_projection = {
-        "scope": "university",
-        "answer_mode": "rag",
-        "context_mode": "followup",
-        "operation": "list",
-        "decision": "planned",
-        "needs_clarification": False,
-        "domains": ["general"],
-        "requested_fields": ["general"],
-    }
-    for key, value in reference_projection.items():
-        old_value = semantic.get(key)
-        if old_value != value:
-            _record_semantic_override(
-                semantic,
-                field=key,
-                before=old_value,
-                after=value,
-                source="validated_active_reference",
-                reason="resolved_general_concept_reference",
-                applied=True,
-            )
-        semantic[key] = value
-    semantic["entities"] = {}
-    semantic["metadata_filters"] = {}
     query = "مميزات إضافية للجامعة الإسلامية بغزة غير المذكورة سابقًا"
-    semantic["standalone_query"] = query
-    semantic["claims"] = [{
-        "surface_text": question,
-        "canonical_field": "general",
-        "entity": None,
-        "answer_type": "list",
-        "refined_query": query,
-        "confidence": 1.0,
-    }]
+    _project_advantage_request(
+        semantic,
+        question=question,
+        query=query,
+        context_mode="followup",
+        operation="list",
+        source="validated_active_reference",
+    )
     runtime = _runtime(semantic)
     runtime["reference_resolution"] = {
         "kind": "concept",
@@ -292,6 +375,107 @@ def _apply_general_reference(
         "source": "validated_active_reference",
         "origin": "history_active_concept",
     }
+
+
+def _latest_presented_list(recent_dialogue: Any) -> dict[str, Any] | None:
+    from app.conversation_state import _valid_presented_list_state
+
+    for item in reversed(recent_dialogue or []):
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        summary = item.get("planning_summary")
+        state = (
+            summary.get("presented_list_state")
+            if isinstance(summary, dict) else None
+        )
+        valid = _valid_presented_list_state(state)
+        if valid:
+            return valid
+        if _norm(item.get("text")):
+            break
+    return None
+
+
+def _apply_presented_list_count_reference(
+    semantic: dict[str, Any], *, question: str, recent_dialogue: Any
+) -> bool:
+    text = _norm(question)
+    tokens = set(tokenize(text))
+    count_shape = bool(
+        "كم" in tokens
+        and any(token.startswith("عدد") for token in tokens)
+    )
+    if not count_shape:
+        return False
+    # Academic sets keep their stronger canonical evaluator contract.
+    if any(value in text for value in (
+        "تخصص", "برنامج", "كلية", "كليه", "معدل", "فرع", "رسوم"
+    )):
+        return False
+    slot = semantic.get("semantic_slot_contract")
+    referenced_set = (
+        slot.get("referenced_result_set")
+        if isinstance(slot, dict) else None
+    )
+    if isinstance(referenced_set, dict) and referenced_set.get("members") is not None:
+        return False
+    state = _latest_presented_list(recent_dialogue)
+    if not state or state.get("field") not in {
+        "general", "institution_type", "source"
+    }:
+        return False
+    has_reference = bool(
+        tokens & {"عددهم", "عددها", "عددهن", "هذول", "هدول", "هؤلاء"}
+        or (
+            state.get("concept") == "advantages"
+            and any(_norm(value) in text for value in _ADVANTAGE_MARKERS)
+        )
+    )
+    if not has_reference:
+        return False
+    query = "عدد العناصر المعروضة في القائمة السابقة"
+    projection = {
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "followup",
+        "operation": "count",
+        "decision": "planned",
+        "needs_clarification": False,
+        "domains": ["general"],
+        "requested_fields": [str(state.get("field") or "general")],
+        "expected_answer_type": "number",
+    }
+    for key, value in projection.items():
+        semantic[key] = value
+    semantic["entities"] = {}
+    semantic["metadata_filters"] = {}
+    semantic["standalone_query"] = query
+    semantic["unresolved_clauses"] = []
+    semantic["clarification_question"] = ""
+    semantic["claims"] = [{
+        "surface_text": question,
+        "canonical_field": str(state.get("field") or "general"),
+        "entity": None,
+        "answer_type": "count",
+        "refined_query": query,
+        "confidence": 1.0,
+    }]
+    runtime = _runtime(semantic)
+    runtime["referenced_presented_list"] = state
+    runtime["reference_resolution"] = {
+        "kind": "presented_list",
+        "source": "validated_active_reference",
+        "state_authority": state.get("state_authority"),
+        "assistant_prose_used_for_university_facts": False,
+    }
+    if state.get("concept") == "advantages":
+        runtime["active_concept"] = {
+            "concept": "advantages",
+            "subject": state.get("subject") or "الجامعة الإسلامية بغزة",
+            "collection_semantics": "open_concept_set",
+            "source": "validated_active_reference",
+        }
+    return True
 
 
 def _confidence_at_least(
@@ -541,10 +725,17 @@ def reconcile_runtime_semantics(
 ) -> dict[str, Any]:
     if not isinstance(semantic, dict) or semantic.get("status") != "applied":
         return semantic
-    ambiguous = _apply_cross_scope_ambiguity(
-        semantic, question=question, deterministic_plan=deterministic_plan
+    presented_reference = _apply_presented_list_count_reference(
+        semantic,
+        question=question,
+        recent_dialogue=recent_dialogue or [],
     )
-    if not ambiguous:
+    ambiguous = False
+    if not presented_reference:
+        ambiguous = _apply_cross_scope_ambiguity(
+            semantic, question=question, deterministic_plan=deterministic_plan
+        )
+    if not ambiguous and not presented_reference:
         _stabilize_scope(semantic, question)
         _apply_general_reference(
             semantic, question=question, recent_dialogue=recent_dialogue or []
@@ -1682,7 +1873,6 @@ def structured_eligibility_result(
 
 
 def postprocess_prepared(
-    chatbot_module: Any,
     chatbot: Any,
     prepared: Any,
     *,
@@ -1700,37 +1890,9 @@ def postprocess_prepared(
         allowed_collections=allowed_collections,
     )
     _attach_structured_answer_contract(prepared)
-    if not active:
-        return prepared
-    history = kwargs.get("client_history")
-    if history is None:
-        history = chatbot.get_history(session_id)
-    previous_user = ""
-    sessions_module = getattr(chatbot_module, "sessions_mod", None)
-    for turn in reversed(history or []):
-        if not isinstance(turn, dict):
-            continue
-        if sessions_module is not None and not sessions_module.is_fresh(turn):
-            continue
-        previous_user = str(turn.get("user") or "").strip()
-        if previous_user:
-            break
-    scope = _access_scope_value(
-        allowed_collections,
-        private_context=bool(kwargs.get("private_context")),
-        conversation_chain=kwargs.get("client_history") is not None,
-        session_id=str(session_id),
-    )
-    key_builder = getattr(chatbot_module, "turn_plan_key", None)
-    remember = getattr(chatbot_module, "remember_turn_plan", None)
-    config = getattr(chatbot_module, "config", None)
-    if callable(key_builder) and callable(remember) and config:
-        remember(
-            key_builder(previous_user, str(question), scope),
-            dict(prepared.get("planning_summary") or {}),
-            now=time.time(),
-            ttl_seconds=config.MEMORY_FRESH_MINUTES * 60,
-        )
+    # State persistence is owned by app.conversation_state and occurs only
+    # after Answer LLM completion.  Keeping it here used to depend on symbols
+    # reflected from app.chatbot and silently stopped working after refactor.
     return prepared
 
 

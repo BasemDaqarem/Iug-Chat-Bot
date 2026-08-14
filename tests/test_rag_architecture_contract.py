@@ -62,6 +62,7 @@ def test_production_composition_is_complete_immutable_and_declarative():
         "stage3",
         "clarification_continuity",
         "advantage",
+        "conversation_state",
         "diagnostics",
     }
     assert not hasattr(chatbot_module, "_semantic_pipeline_registry")

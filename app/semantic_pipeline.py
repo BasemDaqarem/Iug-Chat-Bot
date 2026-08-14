@@ -329,6 +329,14 @@ def _semantic_summary(
         )
         if isinstance(active, dict):
             summary["active_concept"] = copy.deepcopy(active)
+        referenced_list = (
+            runtime.get("referenced_presented_list")
+            if isinstance(runtime, dict) else None
+        )
+        if isinstance(referenced_list, dict):
+            summary["referenced_presented_list"] = copy.deepcopy(
+                referenced_list
+            )
 
     if "clarification_calibration" in components:
         if isinstance(semantic.get("request_scope"), dict):
@@ -389,6 +397,12 @@ def _merge_summary_state(
             if isinstance(active, dict):
                 merged["active_concept"] = copy.deepcopy(active)
                 break
+        for key in ("presented_list_state", "referenced_presented_list"):
+            for source in sources:
+                state = source.get(key)
+                if isinstance(state, dict):
+                    merged[key] = copy.deepcopy(state)
+                    break
 
     if "advantage" in components:
         from app.advantage_continuity_contract import _concept_state

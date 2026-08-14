@@ -29,7 +29,7 @@ from typing import Any
 
 from app import config, retrieval
 from app import sessions as sessions_mod
-from app.semantic_rag import recall_turn_plan, remember_turn_plan, turn_plan_key
+from app.semantic_rag import recall_turn_plan, turn_plan_key
 
 
 _VERSION = "advantage-evidence-continuity-v1"
@@ -233,31 +233,6 @@ def _latest_prior_summary(
     )
 
 
-def _current_turn_plan_key(
-    self: Any,
-    *,
-    question: str,
-    session_id: str,
-    client_history: list | None,
-    allowed_collections: Any,
-    private_context: Any,
-) -> str:
-    history = (
-        client_history if client_history is not None else self.get_history(session_id)
-    )
-    fresh = _fresh_user_turns(history)
-    previous_user = (
-        str(fresh[-1].get("user") or "").strip() if fresh else ""
-    )
-    scope = _turn_plan_access_scope(
-        session_id=session_id,
-        allowed_collections=allowed_collections,
-        private_context=private_context,
-        client_history=client_history,
-    )
-    return turn_plan_key(previous_user, question, scope)
-
-
 def _same_advantage_state(state: Any, active: dict[str, Any]) -> bool:
     if not isinstance(state, dict):
         return False
@@ -419,7 +394,8 @@ def _prepare_advantage_batch(
             "استخرج منها فقط أسباباً/مميزات مرتبطة بسؤال المستخدم. لا تقل إن "
             "لا توجد مميزات إضافية ما دامت هذه الدفعة غير فارغة. لا تستخدم "
             "نص جواب المساعد السابق كمصدر للحقائق، ولا تعِد مميزات من خارج "
-            "أدلة هذه الدفعة."
+            "أدلة هذه الدفعة. اعرض كل ميزة كبند Markdown مستقل في المستوى "
+            "الأعلى يبدأ بشرطة، كي تبقى بنية القائمة قابلة للإحالة والعد."
         )
     else:
         prepared["system"] += (
@@ -447,18 +423,6 @@ def _prepare_advantage_batch(
         metadata["candidate_metadata"] = (
             self._uploaded.candidate_metadata_for_chunks(selected_chunks)
         )
-
-    prepared["_advantage_turn_plan_key"] = _current_turn_plan_key(
-        self,
-        question=question,
-        session_id=session_id,
-        client_history=client_history,
-        allowed_collections=allowed_collections,
-        private_context=private_context,
-    )
-    prepared["_advantage_turn_plan_ttl"] = (
-        config.MEMORY_FRESH_MINUTES * 60
-    )
 
     retrieval.record_trace({
         "scope": "advantage_concept_continuity",
@@ -506,16 +470,6 @@ def _commit_advantage_state(
     planning = prepared.get("planning_summary")
     if isinstance(planning, dict):
         planning["concept_result_set"] = dict(state)
-
-    key = str(prepared.get("_advantage_turn_plan_key") or "")
-    ttl = prepared.get("_advantage_turn_plan_ttl")
-    if key and isinstance(planning, dict) and planning:
-        remember_turn_plan(
-            key,
-            dict(planning),
-            now=time.time(),
-            ttl_seconds=float(ttl or config.MEMORY_FRESH_MINUTES * 60),
-        )
 
     metadata["concept_result_set"] = {
         "version": state["version"],
