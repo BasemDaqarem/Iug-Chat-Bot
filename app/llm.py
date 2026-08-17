@@ -28,6 +28,10 @@ _sleep = time.sleep
 UsageCallback = Callable[[dict], None]
 
 
+class StreamTruncatedError(Exception):
+    """The provider ended a streamed draft because its token budget ran out."""
+
+
 class _HardRequestDeadlineExceeded(Exception):
     """The whole HTTP call exceeded its wall-clock budget (including DNS)."""
 
@@ -254,29 +258,43 @@ def chat_completion(
         )
 
 
-def stream_completion(
-    system: str, user_message: str, *, max_tokens: int | None = None
+def _stream_completion_once(
+    system: str,
+    user_message: str,
+    *,
+    max_tokens: int | None = None,
+    model: str | None = None,
+    url: str | None = None,
+    api_key: str | None = None,
+    reasoning_effort: str | None = None,
+    usage_callback: UsageCallback | None = None,
+    attempt: int = 1,
 ) -> Iterator[str]:
     """Stream the answer token-by-token from an OpenAI-compatible SSE endpoint.
 
-    Yields visible-content deltas only. Robust to two real-world quirks proven
-    live against gpt-oss on OpenRouter:
-      • the `delta.content` field is an empty string during the model's hidden
-        reasoning phase — those deltas are skipped, real text follows;
-      • `requests.iter_lines(decode_unicode=True)` can split a `data:` line
-        mid-JSON (and mid-multibyte Arabic) → we buffer BYTES and only decode
-        complete `\\n`-terminated lines, so JSON is never parsed half-formed.
+    Yields visible-content deltas only. Hidden-reasoning events with empty
+    content are skipped, and SSE framing is decoded only after iter_lines has
+    assembled a complete byte line so split Arabic UTF-8 stays intact.
     """
-    _require_config()
-    provider = _provider()
+    selected_url = url or config.CHAT_API_URL
+    selected_key = api_key or config.CHAT_API_KEY
+    _require_config(url=selected_url, api_key=selected_key)
+    provider = _provider(selected_url)
     payload = {
-        **_base_payload(system, user_message, max_tokens),
+        **_base_payload(
+            system,
+            user_message,
+            max_tokens,
+            model=model,
+            provider_url=selected_url,
+            reasoning_effort=reasoning_effort,
+        ),
         "stream": True,
     }
     try:
         resp = _post_with_hard_deadline(
-            url=config.CHAT_API_URL,
-            headers=_headers(),
+            url=selected_url,
+            headers=_headers(selected_key),
             json=payload,
             stream=True,
             timeout=config.LLM_REQUEST_TIMEOUT_SECONDS,
@@ -299,29 +317,132 @@ def stream_completion(
             details={"provider": provider, "status": resp.status_code},
         )
 
-    buf = b""
+    usage_payload = {}
+    finish_reason = None
+    emitted = False
     with resp:
-        for chunk in resp.iter_content(chunk_size=None):
-            if not chunk:
+        # SSE is line-framed. iter_lines releases each complete event as soon
+        # as it arrives while safely joining arbitrary network packet splits.
+        for raw in resp.iter_lines(chunk_size=64, decode_unicode=False):
+            if not raw:
                 continue
-            buf += chunk
-            while b"\n" in buf:
-                raw, buf = buf.split(b"\n", 1)
-                # A complete line is valid UTF-8; decoding it (not the arbitrary
-                # network chunk) is what avoids the mid-multibyte split.
-                line = raw.decode("utf-8", errors="ignore").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    return
-                try:
-                    delta = json.loads(data)["choices"][0].get("delta", {})
-                except (json.JSONDecodeError, KeyError, IndexError):
-                    continue  # keep-alive / partial / reasoning-only frames
-                content = delta.get("content")
-                if content:
-                    yield content
+            line = raw.decode("utf-8", errors="strict").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                event = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if event.get("error"):
+                detail = event["error"]
+                if isinstance(detail, dict):
+                    detail = detail.get("message") or detail.get("code") or detail
+                raise UpstreamServiceError(
+                    f"❌ {provider} أوقف البث: {detail}",
+                    details={"provider": provider},
+                )
+
+            # Official Responses API events carry a semantic type and delta.
+            # OpenAI-compatible Chat Completions carry choices[0].delta.content.
+            if event.get("type") == "response.output_text.delta":
+                content = event.get("delta")
+            elif event.get("type") == "response.completed":
+                response = event.get("response") or {}
+                if isinstance(response, dict) and isinstance(response.get("usage"), dict):
+                    usage_payload = {"usage": response["usage"]}
+                content = None
+            elif event.get("type") == "error":
+                raise UpstreamServiceError(
+                    f"❌ {provider} أوقف البث قبل اكتمال الإجابة.",
+                    details={"provider": provider},
+                )
+            else:
+                choices = event.get("choices") or []
+                choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                delta = choice.get("delta") or {}
+                content = delta.get("content") if isinstance(delta, dict) else None
+                if choice.get("finish_reason") is not None:
+                    finish_reason = choice.get("finish_reason")
+                if isinstance(event.get("usage"), dict):
+                    usage_payload = event
+            if isinstance(content, str) and content:
+                emitted = True
+                yield content
+
+    _emit_usage(
+        usage_callback,
+        usage_payload,
+        provider=provider,
+        model=str(payload.get("model") or ""),
+        attempt=attempt,
+        finish_reason=finish_reason,
+    )
+    if finish_reason == "length":
+        raise StreamTruncatedError
+    if not emitted:
+        raise UpstreamServiceError(
+            f"❌ {provider} لم يُرجع نصاً للإجابة — حاول مرة أخرى."
+        )
+
+
+def stream_completion(
+    system: str,
+    user_message: str,
+    *,
+    max_tokens: int | None = None,
+    model: str | None = None,
+    url: str | None = None,
+    api_key: str | None = None,
+    reasoning_effort: str | None = None,
+    usage_callback: UsageCallback | None = None,
+) -> Iterator[str]:
+    """Stream through the configured provider, falling back only pre-output.
+
+    Once any visible delta has reached the caller, another provider must not be
+    tried because it would repeat or replace text the user has already seen.
+    """
+    selected_url = url or config.CHAT_API_URL
+    selected_key = api_key or config.CHAT_API_KEY
+    _require_config(url=selected_url, api_key=selected_key)
+    providers = [(selected_url, selected_key, model or config.CHAT_API_MODEL)]
+    if config.CHAT_FALLBACK_URL and config.CHAT_FALLBACK_KEY:
+        providers.append((
+            config.CHAT_FALLBACK_URL,
+            config.CHAT_FALLBACK_KEY,
+            config.CHAT_FALLBACK_MODEL or model or config.CHAT_API_MODEL,
+        ))
+
+    for attempt, (target_url, target_key, target_model) in enumerate(
+        providers, start=1
+    ):
+        emitted = False
+        try:
+            for delta in _stream_completion_once(
+                system,
+                user_message,
+                max_tokens=max_tokens,
+                model=target_model,
+                url=target_url,
+                api_key=target_key,
+                reasoning_effort=reasoning_effort,
+                usage_callback=usage_callback,
+                attempt=attempt,
+            ):
+                emitted = True
+                yield delta
+            return
+        except UpstreamServiceError:
+            if emitted or attempt >= len(providers):
+                raise
+            log.warning(
+                "Streaming provider failed before visible output — switching to %s.",
+                provider_label(providers[attempt][0], "الاحتياطي"),
+            )
 
 
 def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = None,

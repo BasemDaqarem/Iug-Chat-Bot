@@ -353,6 +353,10 @@ def _claim_entity_role(plan: QueryPlan, claim: Any) -> str | None:
     entities = getattr(plan, "entities", {}) or {}
     if not value or not isinstance(entities, dict):
         return None
+    typed_role = str(getattr(claim, "entity_kind", "") or "").strip()
+    if typed_role in {"program", "faculty"}:
+        if name_vocabulary.installed().resolve_as(value, typed_role):
+            return typed_role
     vocabulary = name_vocabulary.installed()
     for role in ("program", "faculty"):
         expected = str(entities.get(role) or "").strip()
@@ -492,6 +496,7 @@ def _matching_evidence_indexes(
     entity_terms: list[str],
     *,
     require_all_entity_terms: bool = False,
+    require_entity: bool = False,
 ) -> list[int]:
     markers = _FIELD_MARKERS.get(field_name, (field_name,))
     matches = []
@@ -501,7 +506,10 @@ def _matching_evidence_indexes(
         if not _has_exact_value(field_name, item):
             continue
         # Source/privacy/general fields describe the evidence envelope itself.
-        needs_entity = field_name not in {"source", "privacy", "general"}
+        needs_entity = (
+            field_name not in {"source", "privacy", "general"}
+            or require_entity
+        )
         norm_item = normalize_arabic(item)
         if needs_entity and entity_terms:
             structured_fee_match = (
@@ -524,9 +532,53 @@ def _matching_evidence_indexes(
     return matches
 
 
+def _is_entity_bound_general_claim(plan: QueryPlan, claim: Any) -> bool:
+    """General comparison claims still require evidence for their own side."""
+    if (
+        str(getattr(claim, "canonical_field", "") or "") != "general"
+        or not str(getattr(claim, "entity", "") or "").strip()
+    ):
+        return False
+    answer_type = str(getattr(plan, "expected_answer_type", "") or "")
+    return answer_type in {"comparison", "comparison_advice"}
+
+
 _PROGRAM_IDENTITY_LEAVES = {
     "program", "program_name", "programme", "programme_name",
 }
+
+_SCOPE_PROGRAM_RE = re.compile(
+    r"(?:^|[؛;])\s*program\s*:\s*(?P<value>.*?)(?=\s*[؛;]|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _study_plan_link_matches_program(text: str, entity: object) -> bool:
+    """Bind a plan URL to the exact programme identity in one evidence unit."""
+    if not _URL_RE.search(text):
+        return False
+    vocabulary = name_vocabulary.installed()
+    expected = vocabulary.resolve_as(entity, "program")
+    if not expected:
+        return False
+    identities = [
+        match.group("value").strip()
+        for match in _STRUCTURED_LINE_RE.finditer(text)
+        if match.group("key").rsplit(".", 1)[-1].lower()
+        in _PROGRAM_IDENTITY_LEAVES
+        and match.group("value").strip()
+    ]
+    identities.extend(
+        match.group("value").strip()
+        for line in text.splitlines()
+        if normalize_arabic(line).startswith("النطاق:")
+        for match in _SCOPE_PROGRAM_RE.finditer(line)
+    )
+    for identity in identities:
+        actual = vocabulary.resolve_as(identity, "program")
+        if actual and actual == expected:
+            return True
+    return False
 
 
 def _matching_parent_fee_indexes(
@@ -688,6 +740,9 @@ def build_evidence_map(
                     all_evidence,
                     claim_terms,
                     require_all_entity_terms=False,
+                    require_entity=_is_entity_bound_general_claim(
+                        plan, claim
+                    ),
                 )
                 matched_blob = normalize_arabic(
                     "\n".join(all_evidence[index] for index in indexes)
@@ -715,8 +770,28 @@ def build_evidence_map(
                             "scholarship_rate", "scholarship_retention",
                         }
                     ),
+                    require_entity=_is_entity_bound_general_claim(
+                        plan, claim
+                    ),
                 )
             relationship_unresolved = False
+            if (
+                claim.canonical_field == "link"
+                and getattr(claim, "resource_type", None) == "study_plan"
+            ):
+                if claim_role == "program" and claim.entity:
+                    indexes = [
+                        index for index in indexes
+                        if _study_plan_link_matches_program(
+                            all_evidence[index], claim.entity
+                        )
+                    ]
+                elif getattr(claim, "entity_kind", None) != "course":
+                    indexes = []
+                if not indexes and _has_exact_field_candidate(
+                    "link", all_evidence
+                ):
+                    relationship_unresolved = True
             if (
                 not indexes
                 and claim.canonical_field == "fee"

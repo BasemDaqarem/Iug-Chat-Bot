@@ -54,6 +54,12 @@ def _index_name(collection_name: str, *, version: str | None = None) -> str:
 # corpus spells more than one way.  Everything else in the filter is a code
 # value and stays an exact comparison.
 _NAME_FIELDS = frozenset({"faculty", "program"})
+_STUDY_PLAN_DATA_LINES = tuple(
+    f"data.{field}:"
+    for field in (
+        "study_plan_url", "study_plan_link", "plan_url", "plan_link",
+    )
+)
 
 
 def _canonical_name(value: object, *, scan_text: bool = False) -> str | None:
@@ -1240,6 +1246,80 @@ class UploadedFilesStore:
             ]
             return enrich_source_catalog(catalog)
 
+    def study_plan_evidence(
+        self,
+        question: str,
+        *,
+        program: str | None = None,
+        degree_level: str = "bachelor",
+        allowed_collections: Optional[set[str]] = None,
+    ) -> List[str]:
+        """Return the one exact programme record behind a study-plan claim.
+
+        This is a corpus lookup, not an answer shortcut: the selected record
+        is still passed to the final LLM.  Requiring one canonical programme
+        and degree prevents a URL from a sibling programme or language
+        variant from becoming evidence for the user's programme.
+        """
+        vocabulary = name_vocabulary.installed()
+        requested_program = (
+            vocabulary.official_name_as(program, "program")
+            if program else vocabulary.official_name_in_as(question, "program")
+        )
+        expected = (
+            vocabulary.resolve_as(requested_program, "program")
+            if requested_program else None
+        )
+        if not expected:
+            return []
+
+        wanted_degree = normalize_arabic(str(degree_level or ""))
+        with self._state_lock:
+            permitted = (
+                set(self._chunks)
+                if allowed_collections is None
+                else set(allowed_collections)
+            )
+            matches: list[tuple[str, str]] = []
+            for collection_name in sorted(permitted):
+                chunks = self._chunks.get(collection_name, [])
+                metadata = self._v2_meta.get(collection_name, [])
+                for chunk, item in zip(chunks, metadata):
+                    if item.get("record_type") != "academic_program":
+                        continue
+                    actual = vocabulary.resolve_as(
+                        item.get("program"), "program"
+                    )
+                    if actual != expected:
+                        continue
+                    actual_degree = normalize_arabic(str(
+                        item.get("degree_level") or ""
+                    ))
+                    if (
+                        wanted_degree
+                        and actual_degree
+                        and actual_degree != wanted_degree
+                    ):
+                        continue
+                    identity = str(
+                        item.get("canonical_id")
+                        or item.get("record_id")
+                        or hashlib.sha256(chunk.encode("utf-8")).hexdigest()
+                    )
+                    matches.append((identity, chunk))
+
+        identities = {identity for identity, _chunk in matches}
+        if len(identities) != 1:
+            return []
+        chunks = list(dict.fromkeys(
+            chunk for _identity, chunk in matches
+        ))
+        linked = [
+            chunk for chunk in chunks
+            if any(marker in chunk for marker in _STUDY_PLAN_DATA_LINES)
+        ]
+        return linked[:1] or chunks[:1]
+
     def _usable_index(self, collection_name: str) -> Optional[np.ndarray]:
         """The file's index, only if it exists and still matches its chunks."""
         with self._state_lock:
@@ -1321,6 +1401,54 @@ class UploadedFilesStore:
         ]
 
     def search_all_candidates(
+        self,
+        question: str,
+        top_k: int = config.TOP_K,
+        threshold: float = config.SIM_THRESHOLD,
+        allowed_collections: Optional[set[str]] = None,
+        metadata_filter: Optional[dict] = None,
+        query_vector: Optional[np.ndarray] = None,
+    ) -> List[RetrievalCandidate]:
+        """Search with explicit metadata policies at the store boundary."""
+        strict_degree = bool(
+            isinstance(metadata_filter, dict)
+            and metadata_filter.get("strict_degree_level")
+            and metadata_filter.get("degree_level")
+        )
+        if not strict_degree:
+            return self._search_all_candidates_core(
+                question,
+                top_k,
+                threshold,
+                allowed_collections,
+                metadata_filter,
+                query_vector,
+            )
+
+        base_filter = dict(metadata_filter)
+        base_filter.pop("strict_degree_level", None)
+        base_filter.pop("strict_degree_field", None)
+        expanded_k = max(int(top_k), min(40, int(top_k) * 4))
+        values = self._search_all_candidates_core(
+            question,
+            expanded_k,
+            threshold,
+            allowed_collections,
+            base_filter,
+            query_vector,
+        )
+        from app.stage3_reliability_contract import (
+            filter_strict_degree_candidates,
+        )
+
+        return filter_strict_degree_candidates(
+            self,
+            values,
+            metadata_filter=metadata_filter,
+            top_k=int(top_k),
+        )
+
+    def _search_all_candidates_core(
         self,
         question: str,
         top_k: int = config.TOP_K,

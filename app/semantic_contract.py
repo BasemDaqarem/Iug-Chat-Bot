@@ -730,38 +730,9 @@ def _reconcile(
 def install_semantic_contract(chatbot_module: Any) -> None:
     if getattr(chatbot_module, "_semantic_contract_installed", False):
         return
-    original = getattr(chatbot_module, "run_semantic_planner", None)
-    if not callable(original):
-        return
+    from app.semantic_pipeline import register_semantic_component
 
-    @wraps(original)
-    def wrapped(*args, **kwargs):
-        question = str(kwargs.get("question") or "")
-        recent_dialogue = kwargs.get("recent_dialogue") or []
-        recent_user_turns = kwargs.get("recent_user_turns") or []
-        raw_holder: dict[str, str] = {}
-
-        call_kwargs = dict(kwargs)
-        call_kwargs["completion"] = _augment_completion(
-            kwargs.get("completion"),
-            question=question,
-            recent_dialogue=recent_dialogue,
-            raw_holder=raw_holder,
-        )
-        result = original(*args, **call_kwargs)
-        if not isinstance(result, dict):
-            return result
-
-        parsed = _extract_json(raw_holder.get("raw", ""))
-        return _reconcile(
-            result,
-            parsed=parsed,
-            question=question,
-            recent_user_turns=recent_user_turns,
-            recent_dialogue=recent_dialogue,
-        )
-
-    chatbot_module.run_semantic_planner = wrapped
+    register_semantic_component(chatbot_module, "contract")
     chatbot_module._semantic_contract_installed = True
 
 

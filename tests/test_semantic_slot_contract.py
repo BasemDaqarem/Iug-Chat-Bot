@@ -9,6 +9,7 @@ from app.semantic_slot_contract import (
     _clear_stale_plan_slots,
     _result_set_operation,
     _role_hint,
+    _validated_model_academic_entities,
     reconcile_semantic_slots,
 )
 
@@ -44,6 +45,90 @@ def _install_it_collision_vocabulary():
         },
     ]
     name_vocabulary.install(name_vocabulary.build(records))
+
+
+def _install_architecture_variant_vocabulary():
+    records = [
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "الهندسة المعمارية (عام)",
+                "degree_level": "bachelor",
+            },
+        },
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "الهندسة المعمارية / تصميم داخلي",
+                "degree_level": "bachelor",
+            },
+        },
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "الهندسة المعمارية",
+                "degree_level": "masters",
+            },
+        },
+    ]
+    name_vocabulary.install(name_vocabulary.build(records))
+
+
+def test_articleless_program_name_resolves_only_in_unique_faculty_degree_scope():
+    _install_architecture_variant_vocabulary()
+    vocabulary = name_vocabulary.installed()
+
+    assert vocabulary.unique_program_in_scope(
+        "هندسة معمارية",
+        faculty="كلية الهندسة",
+        degree="bachelor",
+    ) == "الهندسة المعمارية (عام)"
+    assert vocabulary.unique_program_in_scope(
+        "هندسة معمارية",
+        faculty=None,
+        degree="bachelor",
+    ) == "الهندسة المعمارية (عام)"
+    assert vocabulary.unique_program_in_scope(
+        "هندسة معمارية",
+        faculty="كلية الهندسة",
+        degree=None,
+    ) is None
+    assert vocabulary.unique_program_in_scope(
+        "هندسة معمارية داخلية",
+        faculty="كلية الهندسة",
+        degree="bachelor",
+    ) is None
+
+
+def test_semantic_model_articleless_program_keeps_program_claim_binding():
+    _install_architecture_variant_vocabulary()
+    effective = {
+        "semantic_contract": {"action": "current"},
+        "entities": {
+            "faculty": "كلية الهندسة",
+            "degree_level": "bachelor",
+        },
+        "claims": [],
+    }
+    raw_model = {
+        "entities": {
+            "faculty": "كلية الهندسة",
+            "program": "هندسة معمارية",
+            "degree_level": "bachelor",
+        },
+    }
+
+    entities = _validated_model_academic_entities(
+        raw_model,
+        effective,
+        question=(
+            "ايش بلزمني عشان اسجل هندسة معمارية من معدل وسعر وشروط "
+            "ورابط التسجيل؟"
+        ),
+    )
+
+    assert entities["program"] == "الهندسة المعمارية (عام)"
+    assert entities["faculty"] == "كلية الهندسة"
 
 
 def _semantic_it_lookup():
@@ -497,7 +582,18 @@ def test_explicit_current_rate_replaces_referenced_result_set_rate(question):
     assert "91%" not in result["standalone_query"]
 
 
-def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
+@pytest.mark.parametrize(
+    ("question", "expected_branch"),
+    [
+        ("ولو فرعي أدبي ونفس المعدل؟", "أدبي"),
+        ("طيب للفرع الأدبي؟", "أدبي"),
+        ("وبالنسبة للفرع الصناعي؟", "صناعي"),
+        ("فماذا عن الفرع الشرعي؟", "شرعي"),
+    ],
+)
+def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members(
+    question, expected_branch,
+):
     dialogue = [{
         "role": "user",
         "text": "معدلي 75 وفرعي علمي، شو التخصصات المناسبة؟",
@@ -530,6 +626,9 @@ def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
         "decision": "planned",
         "context_mode": "followup",
         "operation": "list",
+        "reference_target": "result_set",
+        "reference_confidence": 0.98,
+        "confidence": 0.98,
         "domains": ["programs", "admissions"],
         "requested_fields": ["programs", "admission_cutoff"],
         "entities": {},
@@ -542,20 +641,219 @@ def test_explicit_branch_change_reuses_rate_but_invalidates_previous_members():
 
     result = reconcile_semantic_slots(
         semantic,
-        question="ولو فرعي أدبي ونفس المعدل؟",
+        question=question,
         recent_dialogue=dialogue,
     )
 
     active = result["semantic_slot_contract"]["referenced_result_set"]
     assert result["entities"]["rate"] == 75.0
-    assert result["entities"]["branch"] == "أدبي"
+    assert result["entities"]["branch"] == expected_branch
     assert active["filters"]["rate"] == 75.0
-    assert active["filters"]["branch"] == "أدبي"
+    assert active["filters"]["branch"] == expected_branch
     assert active["requires_recompute"] is True
     assert active["invalidated_by_current_constraints"] == ["branch"]
     assert "members" not in active
     assert "لمعدل 75%" in result["standalone_query"]
-    assert "للفرع أدبي" in result["standalone_query"]
+    assert f"للفرع {expected_branch}" in result["standalone_query"]
+
+
+def test_study_plan_resource_contract_restores_link_as_the_primary_claim():
+    name_vocabulary.install(name_vocabulary.build([{
+        "scope": {
+            "faculty": "كلية الطب",
+            "program": "الطب البشري",
+            "degree_level": "bachelor",
+        },
+    }]))
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "confidence": 0.96,
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["programs", "documents"],
+        "requested_fields": ["programs", "documents"],
+        "entities": {},
+        "standalone_query": "بدي رابط خطة الطب",
+        "claims": [{
+            "surface_text": "بدي رابط خطة الطب",
+            "canonical_field": "documents",
+            "entity": "الطب",
+            "answer_type": "document_list",
+            "confidence": 0.96,
+            "refined_query": "خطة الطب",
+        }],
+    }
+
+    raw_model = {
+        **semantic,
+        "entities": dict(semantic["entities"]),
+        "claims": [dict(claim) for claim in semantic["claims"]],
+    }
+    result = reconcile_semantic_slots(
+        semantic,
+        question="بدي رابط خطة الطب",
+        raw_model=raw_model,
+    )
+
+    assert result["requested_fields"] == ["link"]
+    assert result["domains"] == ["contacts"]
+    assert result["entities"]["program"] == "الطب البشري"
+    assert [claim["canonical_field"] for claim in result["claims"]] == [
+        "link",
+    ]
+    assert result["claims"][0]["entity"] == "الطب البشري"
+    assert result["claims"][0]["resource_type"] == "study_plan"
+    assert result["claims"][0]["entity_kind"] == "program"
+    contract = result["semantic_slot_contract"]["study_plan_link"]
+    assert contract["applied"] is True
+    assert contract["program"] == "الطب البشري"
+
+
+def test_plan_link_followup_keeps_current_field_and_inherits_only_program():
+    name_vocabulary.install(name_vocabulary.build([{
+        "scope": {
+            "faculty": "كلية الهندسة",
+            "program": "الهندسة المعمارية",
+            "degree_level": "bachelor",
+        },
+    }]))
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "confidence": 0.96,
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["admissions", "fees", "procedures"],
+        "requested_fields": [
+            "admission_cutoff", "fee", "requirements",
+        ],
+        "entities": {
+            "program": "الهندسة المعمارية",
+            "degree_level": "bachelor",
+        },
+        "standalone_query": (
+            "معدل ورسوم وشروط برنامج الهندسة المعمارية"
+        ),
+        "claims": [
+            {
+                "surface_text": "معدل الهندسة المعمارية",
+                "canonical_field": "admission_cutoff",
+                "entity": "الهندسة المعمارية",
+                "answer_type": "exact_value",
+                "confidence": 0.96,
+                "refined_query": "معدل الهندسة المعمارية",
+            },
+            {
+                "surface_text": "رسوم الهندسة المعمارية",
+                "canonical_field": "fee",
+                "entity": "الهندسة المعمارية",
+                "answer_type": "exact_value",
+                "confidence": 0.96,
+                "refined_query": "رسوم الهندسة المعمارية",
+            },
+            {
+                "surface_text": "شروط الهندسة المعمارية",
+                "canonical_field": "requirements",
+                "entity": "الهندسة المعمارية",
+                "answer_type": "list",
+                "confidence": 0.96,
+                "refined_query": "شروط الهندسة المعمارية",
+            },
+        ],
+        "needs_clarification": False,
+        "unresolved_clauses": [],
+    }
+    raw_model = {
+        **semantic,
+        "entities": dict(semantic["entities"]),
+        "claims": [dict(claim) for claim in semantic["claims"]],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="رابط خطتها؟",
+        raw_model=raw_model,
+    )
+
+    assert result["context_mode"] == "followup"
+    assert result["requested_fields"] == ["link"]
+    assert result["standalone_query"] == "رابط خطة الهندسة المعمارية"
+    assert result["entities"]["program"] == "الهندسة المعمارية"
+    assert len(result["claims"]) == 1
+    assert result["claims"][0] == {
+        "surface_text": "رابط خطتها؟",
+        "canonical_field": "link",
+        "entity": "الهندسة المعمارية",
+        "resource_type": "study_plan",
+        "entity_kind": "program",
+        "answer_type": "exact_link",
+        "confidence": 0.96,
+        "refined_query": "رابط خطة الهندسة المعمارية",
+    }
+
+
+def test_study_plan_resource_contract_keeps_explicit_additional_documents():
+    name_vocabulary.install(name_vocabulary.build([{
+        "scope": {
+            "faculty": "كلية الطب",
+            "program": "الطب البشري",
+            "degree_level": "bachelor",
+        },
+    }]))
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "confidence": 0.96,
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["contacts", "programs", "documents"],
+        "requested_fields": ["link", "programs", "documents"],
+        "entities": {"program": "الطب البشري"},
+        "standalone_query": "بدي رابط خطة الطب البشري والوثائق المطلوبة",
+        "claims": [
+            {
+                "surface_text": "رابط خطة الطب البشري",
+                "canonical_field": "link",
+                "entity": "الطب البشري",
+                "answer_type": "exact_link",
+                "confidence": 0.96,
+                "refined_query": "رابط خطة الطب البشري",
+            },
+            {
+                "surface_text": "الوثائق المطلوبة",
+                "canonical_field": "documents",
+                "entity": "الطب البشري",
+                "answer_type": "document_list",
+                "confidence": 0.96,
+                "refined_query": "وثائق الطب البشري",
+            },
+            {
+                "surface_text": "برنامج الطب البشري",
+                "canonical_field": "programs",
+                "entity": "الطب البشري",
+                "answer_type": "program_or_list",
+                "confidence": 0.96,
+                "refined_query": "برنامج الطب البشري",
+            },
+        ],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question="بدي رابط خطة الطب البشري والوثائق المطلوبة",
+    )
+
+    assert result["requested_fields"] == ["link", "documents"]
+    assert [claim["canonical_field"] for claim in result["claims"]] == [
+        "link", "documents",
+    ]
 
 
 @pytest.mark.parametrize(

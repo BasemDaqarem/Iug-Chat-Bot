@@ -27,6 +27,7 @@ from __future__ import annotations
 import re
 import threading
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 from app.text_norm import normalize_arabic
 
@@ -304,6 +305,196 @@ class NameVocabulary:
             result.append(spellings[0] if spellings else program)
         return result
 
+    def unique_program_in_scope(
+        self, surface: object, *, faculty: object, degree: object,
+    ) -> str | None:
+        """Resolve a spelling variant inside one unambiguous degree scope.
+
+        Semantic models sometimes omit Arabic definite articles (for example
+        ``هندسة معمارية`` for ``الهندسة المعمارية (عام)``).  Treating that as
+        a global alias is unsafe when bachelor and postgraduate programmes, or
+        sibling variants, share the same lexical core.  The degree is required;
+        a validated faculty narrows it further when present.  Exactly one
+        corpus child must match after removing articles and a trailing category
+        marker.
+        """
+        if not str(degree or "").strip():
+            return None
+        wanted = _articleless_program_key(surface)
+        if not wanted:
+            return None
+        matches: list[str] = []
+        faculties = (
+            [faculty]
+            if str(faculty or "").strip()
+            else [
+                spellings[0] if spellings else canonical
+                for canonical, spellings in self.spellings_by_kind_canonical
+                .get("faculty", {}).items()
+            ]
+        )
+        for scoped_faculty in faculties:
+            for program in self.programs_of_faculty(scoped_faculty, degree):
+                if _articleless_program_key(program) != wanted:
+                    continue
+                canonical = self.resolve_as(program, "program") or _key(program)
+                if canonical not in matches:
+                    matches.append(canonical)
+        if len(matches) != 1:
+            return None
+        spellings = (
+            self.spellings_by_kind_canonical.get("program", {}).get(
+                matches[0], ()
+            )
+        )
+        return spellings[0] if spellings else matches[0]
+
+    def unique_program_fragment_in_scope(
+        self, surface: object, *, faculty: object = None, degree: object,
+    ) -> str | None:
+        """Resolve a shortened programme name only inside an academic scope.
+
+        This is intentionally stricter than the ordinary name recogniser and
+        exists for resource requests such as ``خطة الطب``.  A whole-token
+        fragment must identify exactly one corpus programme.  The sole
+        multi-match exception is a records-backed programme family with one
+        explicit ``(عام)`` parent and slash-delimited child variants; in that
+        case the parent is the unqualified programme.  Other variants remain
+        ambiguous, so a language track can never lend its link to another.
+        """
+        if not str(degree or "").strip():
+            return None
+        wanted_tokens = _articleless_program_key(surface).split()
+        if not wanted_tokens:
+            return None
+
+        candidates: list[tuple[str, str]] = []
+        faculties = (
+            [faculty]
+            if str(faculty or "").strip()
+            else [
+                spellings[0] if spellings else canonical
+                for canonical, spellings in self.spellings_by_kind_canonical
+                .get("faculty", {}).items()
+            ]
+        )
+        for scoped_faculty in faculties:
+            for program in self.programs_of_faculty(scoped_faculty, degree):
+                canonical = self.resolve_as(program, "program") or _key(program)
+                if any(existing == canonical for existing, _ in candidates):
+                    continue
+                program_tokens = _articleless_program_key(program).split()
+                width = len(wanted_tokens)
+                if not any(
+                    program_tokens[index:index + width] == wanted_tokens
+                    for index in range(len(program_tokens) - width + 1)
+                ):
+                    continue
+                spellings = (
+                    self.spellings_by_kind_canonical.get("program", {}).get(
+                        canonical, ()
+                    )
+                )
+                candidates.append((
+                    canonical, spellings[0] if spellings else program,
+                ))
+
+        if len(candidates) == 1:
+            return candidates[0][1]
+        # One word is too weak to choose a parent from a programme family.
+        if len(wanted_tokens) < 2:
+            return None
+        general = [
+            item for item in candidates
+            if re.search(r"\(\s*عام\s*\)\s*$", item[1])
+        ]
+        if len(general) != 1:
+            return None
+        general_name = general[0][1]
+        general_base = re.sub(
+            r"\s*\(\s*عام\s*\)\s*$", "", general_name,
+        ).strip()
+        general_key = _articleless_program_key(general_base)
+        if not general_key:
+            return None
+        children = [item for item in candidates if item != general[0]]
+        if not children or not all(
+            "/" in display
+            and _articleless_program_key(display.split("/", 1)[0]) == general_key
+            for _canonical, display in children
+        ):
+            return None
+        return general_name
+
+    def unique_program_approximate_in_scope(
+        self, surface: object, *, faculty: object = None, degree: object,
+        min_similarity: float = 0.82, min_margin: float = 0.06,
+    ) -> str | None:
+        """Resolve one conservative colloquial spelling inside a typed scope.
+
+        Exact names and whole-token fragments must be attempted first.  This
+        resource-only path requires two words, a shared programme word, one
+        uniquely best corpus programme, and a clear score margin.  It accepts
+        derivational wording such as ``هندسة الكهرباء`` for ``الهندسة
+        الكهربائية`` without creating a global alias or mixing variants.
+        """
+        if not str(degree or "").strip():
+            return None
+        wanted = _articleless_program_key(surface)
+        wanted_tokens = wanted.split()
+        if len(wanted_tokens) < 2:
+            return None
+
+        candidates: list[tuple[float, str, str]] = []
+        faculties = (
+            [faculty]
+            if str(faculty or "").strip()
+            else [
+                spellings[0] if spellings else canonical
+                for canonical, spellings in self.spellings_by_kind_canonical
+                .get("faculty", {}).items()
+            ]
+        )
+        seen: set[str] = set()
+        for scoped_faculty in faculties:
+            for program in self.programs_of_faculty(scoped_faculty, degree):
+                canonical = self.resolve_as(program, "program") or _key(program)
+                if canonical in seen:
+                    continue
+                seen.add(canonical)
+                candidate = _articleless_program_key(program)
+                candidate_tokens = candidate.split()
+                if not candidate_tokens:
+                    continue
+                if (
+                    wanted_tokens[0] != candidate_tokens[0]
+                    and not set(wanted_tokens).intersection(candidate_tokens)
+                ):
+                    continue
+                score = SequenceMatcher(None, wanted, candidate).ratio()
+                if score < min_similarity:
+                    continue
+                spellings = (
+                    self.spellings_by_kind_canonical.get("program", {}).get(
+                        canonical, ()
+                    )
+                )
+                candidates.append((
+                    score,
+                    canonical,
+                    spellings[0] if spellings else program,
+                ))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if not candidates:
+            return None
+        if (
+            len(candidates) > 1
+            and candidates[0][0] - candidates[1][0] < min_margin
+        ):
+            return None
+        return candidates[0][2]
+
     def resolve(self, surface: object) -> str | None:
         """The official name for a surface form, or None when unrecognised."""
         key = _key(surface)
@@ -512,6 +703,15 @@ def _without_trailing_category(name: str) -> str:
     while tokens and tokens[-1] in _CATEGORY_ONLY:
         tokens.pop()
     return " ".join(tokens)
+
+
+def _articleless_program_key(value: object) -> str:
+    """Narrow comparison key used only by ``unique_program_in_scope``."""
+    tokens = _without_trailing_category(_key(value)).split()
+    return " ".join(
+        token[2:] if token.startswith("ال") and len(token) > 4 else token
+        for token in tokens
+    )
 
 
 def _declitic_forms(token: str) -> tuple[str, ...]:

@@ -353,65 +353,11 @@ def install_semantic_clarification_calibration(chatbot_module: Any) -> None:
     if getattr(chatbot_module, "_semantic_clarification_calibration_installed", False):
         return
 
-    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
-    if callable(original_planner):
-        @wraps(original_planner)
-        def planner_wrapped(*args, **kwargs):
-            semantic = original_planner(*args, **kwargs)
-            return _calibrate(
-                semantic,
-                question=str(kwargs.get("question") or ""),
-                deterministic_plan=(kwargs.get("deterministic_plan") or {}),
-                recent_dialogue=(kwargs.get("recent_dialogue") or []),
-            )
-        chatbot_module.run_semantic_planner = planner_wrapped
+    from app.semantic_pipeline import register_semantic_component
 
-    original_summary = getattr(chatbot_module, "semantic_planning_summary", None)
-    if callable(original_summary):
-        @wraps(original_summary)
-        def summary_wrapped(semantic):
-            summary = dict(original_summary(semantic) or {})
-            if isinstance(semantic.get("request_scope"), dict):
-                summary["request_scope"] = dict(semantic["request_scope"])
-            if isinstance(semantic.get("clarification_calibration"), dict):
-                summary["clarification_calibration"] = dict(
-                    semantic["clarification_calibration"]
-                )
-            return summary
-        chatbot_module.semantic_planning_summary = summary_wrapped
-
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    original_apply = getattr(chatbot_class, "_apply_semantic_plan", None)
-    if callable(original_apply):
-        @wraps(original_apply)
-        def apply_wrapped(plan, frame, semantic, *args, **kwargs):
-            applied = original_apply(plan, frame, semantic, *args, **kwargs)
-            calibration = semantic.get("clarification_calibration") or {}
-            if not calibration.get("validated_reference_applied"):
-                return applied
-            key = str(calibration.get("anchor_key") or "")
-            entities = semantic.get("entities") or {}
-            anchor = str(entities.get(key) or "").strip() if isinstance(entities, dict) else ""
-            if not anchor:
-                return applied
-            plan.context_mode = "followup"
-            plan.is_followup = True
-            plan.is_ambiguous = False
-            frame.context_mode = "followup"
-            frame.followup = True
-            frame.ambiguous = False
-            frame.reference = anchor
-            frame.active_topic = anchor
-            if calibration.get("clarification_cleared"):
-                plan.requires_clarification = False
-            if not isinstance(plan.entities, dict):
-                plan.entities = {}
-            plan.entities[key] = anchor
-            for claim in plan.claims:
-                if claim.canonical_field not in {"scholarships", "scholarship_rate", "scholarship_retention"}:
-                    claim.entity = anchor
-            return applied
-        chatbot_class._apply_semantic_plan = staticmethod(apply_wrapped)
+    register_semantic_component(
+        chatbot_module, "clarification_calibration"
+    )
 
     chatbot_module._semantic_clarification_calibration_installed = True
 

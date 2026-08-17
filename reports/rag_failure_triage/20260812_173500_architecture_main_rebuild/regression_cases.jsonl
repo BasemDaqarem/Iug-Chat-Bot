@@ -1,0 +1,10 @@
+{"case":"architecture_multipart","expected":"80%, 28 JOD, scientific/industrial, architectural link","layer":"live end-to-end"}
+{"case":"electrical_plan","expected_url":"https://tinyurl.com/2ybtuzfk","layer":"corpus projection and evidence"}
+{"case":"smart_systems_plan","expected_url":"https://tinyurl.com/22ubzlgq","layer":"live and corpus"}
+{"case":"computer_science_plan","expected_url":"https://tinyurl.com/2d73yt6y","layer":"corpus projection and evidence"}
+{"case":"chemistry_bachelor_plan","expected_url":"https://tinyurl.com/25g7m3dq","layer":"corpus projection and evidence"}
+{"case":"software_development_plan","expected_url":"https://tinyurl.com/29wpjtgq","layer":"live and corpus"}
+{"case":"medicine_plan","expected_url":"https://tinyurl.com/2y9p6a36","layer":"corpus projection and evidence"}
+{"case":"computer_teaching_plan","expected_url":"https://tinyurl.com/2byst9ug","layer":"corpus projection and evidence"}
+{"case":"ai_plan","expected":"no study_plan_url; do not use smart-energy 28frfpoa","layer":"live and corpus"}
+{"case":"business_variants","expected":"Arabic/general variant must not inherit English 2dl6x5v2","layer":"live and corpus"}

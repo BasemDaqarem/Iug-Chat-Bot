@@ -5,7 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from app import name_vocabulary, query_rewrite
-from app.chatbot import IUGChatbot, _merge_admission_evidence
+from app.chatbot import IUGChatbot
+from app.rag_preparation import _merge_admission_evidence
 from app.conversation_frame import (
     ClaimRequirement,
     CONTEXT_FOLLOWUP,
@@ -329,6 +330,66 @@ def test_semantic_compare_decision_owns_context_fields_and_retrieval_queries():
         "مزايا الجامعة الإسلامية",
         "معايير مقارنة الجامعة الإسلامية بجامعة ثانية",
     ]
+
+
+def test_semantic_pipe_enum_claim_expands_valid_requested_fields():
+    question = (
+        "ايش بلزمني عشان اسجل هندسة معمارية من معدل وسعر وشروط "
+        "ورابط التسجيل؟"
+    )
+    frame, plan = build_query_plan(question, [])
+    semantic_json = {
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "direct_answer_safety": "not_eligible",
+        "confidence": 0.94,
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["admissions", "fees", "procedures", "programs"],
+        "requested_fields": [
+            "admission_cutoff", "fee", "requirements", "link",
+        ],
+        "entities": {
+            "program": "هندسة معمارية",
+            "degree_level": "bachelor",
+        },
+        "standalone_query": question,
+        "preferred_collections": [],
+        "preferred_record_types": [],
+        "metadata_filters": {},
+        "needs_clarification": False,
+        "claims": [{
+            "surface_text": question,
+            "canonical_field": "admission_cutoff|fee|requirements|link",
+            "entity": "هندسة معمارية",
+            "answer_type": "lookup",
+            "confidence": 0.9,
+            "refined_query": question,
+        }],
+        "unresolved_clauses": [],
+        "concept_resolutions": [],
+    }
+
+    semantic = run_semantic_planner(
+        question=question,
+        deterministic_plan=plan.as_metadata(),
+        conversation_frame=frame.as_metadata(),
+        recent_user_turns=[],
+        recent_dialogue=[],
+        source_catalog=[],
+        completion=lambda *_args, **_kwargs: json.dumps(
+            semantic_json, ensure_ascii=False
+        ),
+    )
+
+    assert [claim["canonical_field"] for claim in semantic["claims"]] == [
+        "admission_cutoff", "fee", "requirements", "link",
+    ]
+    assert all(
+        claim["entity"] == "هندسة معمارية"
+        for claim in semantic["claims"]
+    )
 
 
 def test_semantic_prompt_keeps_deterministic_plan_out_of_meaning_authority():

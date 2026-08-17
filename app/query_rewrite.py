@@ -561,12 +561,126 @@ def detect_degree_level(text: str) -> str | None:
     return found.pop() if len(found) == 1 else None
 
 
-def is_study_plan_query(text: str) -> bool:
-    norm = normalize_arabic(text)
-    return (
-        any(marker in norm for marker in ("خطه", "الخطة", "خطه دراسيه"))
-        and any(marker in norm for marker in ("رابط", "وين", "اين", "أين", "الاقي"))
+_ACADEMIC_STUDY_PLAN_MARKERS = (
+    "دراسيه", "برنامج", "تخصص", "مساق", "ماده", "مقرر",
+    "بكالوريوس", "ماجستير", "دكتوراه",
+)
+_STUDY_PLAN_COURSE_MARKERS = ("مساق", "ماده", "مقرر")
+_STUDY_PLAN_LINK_MARKERS = (
+    "رابط", "وين", "اين", "الاقي", "بلاقي", "اجد",
+)
+_STUDY_PLAN_SURFACE_RE = re.compile(r"(?<!\w)((?:ال)?خط[ةه])(?!\w)")
+_STUDY_PLAN_REFERENCE_RE = re.compile(
+    r"(?<!\w)(?:ال)?خط(?:تها|ته|تهم|تهن)(?!\w)"
+)
+_STUDY_PLAN_SUBJECT_NOISE = frozenset({
+    "دراسه", "الدراسه", "دراسيه", "الدراسيه", "برنامج", "البرنامج",
+    "تخصص", "التخصص", "رابط", "الرابط", "رسمي", "رسميه", "الرسمي",
+    "الرسميه", "مرحله", "المرحله", "بكالوريوس", "البكالوريوس",
+    "ماجستير", "الماجستير", "دكتوراه", "الدكتوراه",
+})
+
+
+def _study_plan_subject(text: str) -> str | None:
+    """The words after ``خطة`` that may name a programme resource."""
+    normalized = normalize_arabic(text)
+    match = _STUDY_PLAN_SURFACE_RE.search(normalized)
+    if not match:
+        return None
+    tail = normalized[match.end():]
+    tail = re.split(r"\s+في\s+(?:كليه|قسم)(?:\s|$)", tail, maxsplit=1)[0]
+    values: list[str] = []
+    for token in tokenize(tail):
+        value = normalize_arabic(token)
+        if value.startswith("لل") and len(value) > 3:
+            value = "ال" + value[2:]
+        if value in _STUDY_PLAN_SUBJECT_NOISE or value in values:
+            continue
+        values.append(value)
+    return " ".join(values).strip() or None
+
+
+def resolve_study_plan_program(
+    text: str, *, degree_level: str | None = None,
+) -> str | None:
+    """Resolve the programme behind a plan request without global aliases.
+
+    Full official names keep the existing vocabulary path.  A shortened name
+    is considered only for programme plans (not course plans), inside an
+    explicit/default degree, and only when the corpus-specific resolver proves
+    it is unique or the general parent of one documented programme family.
+    """
+    normalized = normalize_arabic(text)
+    if any(marker in normalized for marker in _STUDY_PLAN_COURSE_MARKERS):
+        return None
+    vocabulary = name_vocabulary.installed()
+    official = vocabulary.official_name_in_as(text, "program")
+    if official:
+        return official
+    subject = _study_plan_subject(text)
+    if not subject:
+        return None
+    resolved = vocabulary.unique_program_fragment_in_scope(
+        subject,
+        degree=degree_level or detect_degree_level(text) or "bachelor",
     )
+    if resolved:
+        return resolved
+    return vocabulary.unique_program_approximate_in_scope(
+        subject,
+        degree=degree_level or detect_degree_level(text) or "bachelor",
+    )
+
+
+def is_study_plan_reference(text: str) -> bool:
+    """Whether the current turn refers to an already named academic plan."""
+    return bool(_STUDY_PLAN_REFERENCE_RE.search(normalize_arabic(text)))
+
+
+def study_plan_entity_kind(
+    text: str, *, program: str | None = None,
+) -> str | None:
+    """Return the typed owner of an academic-plan resource when known."""
+    normalized = normalize_arabic(text)
+    if any(marker in normalized for marker in _STUDY_PLAN_COURSE_MARKERS):
+        return "course"
+    if program or resolve_study_plan_program(text):
+        return "program"
+    return None
+
+
+def is_academic_study_plan_request(text: str) -> bool:
+    """Whether ``خطة`` names a programme/course academic-plan resource."""
+    norm = normalize_arabic(text)
+    plan_reference = is_study_plan_reference(text)
+    if "خطه" not in norm and not plan_reference:
+        return False
+    if plan_reference:
+        return any(marker in norm for marker in _STUDY_PLAN_LINK_MARKERS)
+    if any(marker in norm for marker in _ACADEMIC_STUDY_PLAN_MARKERS):
+        return True
+    return bool(resolve_study_plan_program(text))
+
+
+def is_study_plan_query(text: str) -> bool:
+    """Compatibility predicate for existing study-plan retrieval behavior."""
+    norm = normalize_arabic(text)
+    return bool(
+        is_academic_study_plan_request(text)
+        or (
+            "خطه" in norm
+            and any(marker in norm for marker in _STUDY_PLAN_LINK_MARKERS)
+        )
+    )
+
+
+def canonicalize_study_plan_request(question: str) -> str:
+    """Expose the stored study-plan URL intent to planning, not to the user."""
+    if not is_academic_study_plan_request(question):
+        return question
+    if "رابط" in normalize_arabic(question):
+        return question
+    return _STUDY_PLAN_SURFACE_RE.sub(r"رابط \1", question, count=1)
 
 
 _BRANCH_ALIASES = (
@@ -625,7 +739,10 @@ def effective_conversation_question(
     question: str,
     retrieval_question: str | None,
 ) -> str:
-    """Let the LLM see the expanded intent only for a strictly bare rate."""
+    """Expose only validated implicit intent to planning and conversation."""
+    study_plan_question = canonicalize_study_plan_request(question)
+    if study_plan_question != question:
+        return study_plan_question
     if retrieval_question and is_bare_admission_rate_statement(question):
         return retrieval_question
     return question

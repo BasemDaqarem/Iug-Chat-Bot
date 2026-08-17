@@ -23,6 +23,7 @@ from app.conversation_frame import (
     CONTEXT_MODES,
 )
 from app.semantic_contract import _valid_history_anchors
+from app.prompts import PROJECT_AUTHORSHIP_SUMMARY
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -695,6 +696,11 @@ def direct_answer_decision(
     code.  A rejected direct answer simply falls back to the normal pipeline.
     """
     reason = "eligible"
+    answer = _bounded_text(semantic.get("direct_answer"), max_chars)
+    # Project authorship is a benign code-owned identity policy.  It may
+    # override only stale/inherited university context; a university named in
+    # the current question still forces RAG for the documented team details.
+    project_authorship_answer = answer == PROJECT_AUTHORSHIP_SUMMARY
     # A question that names some other university is exactly the case the
     # planner's «outside_university» is for.  Answering «لا توجد معلومات في
     # ملفات الجامعة الإسلامية حول جامعة الأزهر» to a general question was this
@@ -721,13 +727,14 @@ def direct_answer_decision(
         ),
     ) < min_confidence:
         reason = "low_confidence"
-    elif university_context or claims_this_university:
+    elif claims_this_university:
+        reason = "university_context"
+    elif university_context and not project_authorship_answer:
         reason = "university_context"
     elif name_vocabulary.marker_hits(
         question, _DIRECT_HIGH_RISK_OR_LIVE_MARKERS
     ):
         reason = "live_or_high_risk"
-    answer = _bounded_text(semantic.get("direct_answer"), max_chars)
     if reason == "eligible" and not answer:
         reason = "empty_answer"
     return {
@@ -881,6 +888,8 @@ def semantic_planning_summary(semantic: dict[str, Any]) -> dict[str, Any]:
         {
             "canonical_field": item.get("canonical_field"),
             "entity": item.get("entity"),
+            "resource_type": item.get("resource_type"),
+            "entity_kind": item.get("entity_kind"),
         }
         for item in (semantic.get("claims") or [])
         if isinstance(item, dict)
@@ -1040,12 +1049,26 @@ def run_semantic_planner(
 سؤال المستخدم عمّن طوّر أو صنع أو برمج أو أنشأ أو بنى أو صمّم هذا المساعد أو
 البوت هو استثناء ثابت لهوية المشروع، بأي صياغة عربية أو إنجليزية. اختر له
 scope=outside_university وanswer_mode=direct وdirect_answer_safety=benign_general،
-واكتب direct_answer حرفياً: «فريق تقني من مهندسي الجامعة الإسلامية». لا تذكر
+واكتب direct_answer حرفياً: «__PROJECT_AUTHORSHIP_SUMMARY__». لا تذكر
 OpenAI أو أي شركة أو مزوّد نموذج، ولا تنسب تطوير المساعد إلى النموذج اللغوي.
+إذا كان الدور الحالي إحالة قصيرة عامة مثل «مين هم؟» أو «من هم؟» وكان أحدث
+سؤال مستخدم ذي صلة عن مطوّري المساعد، فهي متابعة لهوية المشروع: أبقِ
+context_mode=followup واختر operation=conversation، وطبّق نفس direct_answer
+الحرفي أعلاه. لا تستنتج من الضمير اسم شركة أو مزوّد النموذج. أما إذا طلب
+المستخدم صراحةً تفاصيل فريق الجامعة بعبارة مثل «مين طورك من الجامعة؟» أو طلب
+أسماءهم أو وسائل التواصل، فاختر scope=university وanswer_mode=rag واترك
+direct_answer فارغاً كي تُسترجع تفاصيل الفريق الموثقة.
 
 حلل كل طلب في السؤال المركب إلى claim مستقل. حافظ على نية الطلب السابق عند
 التصحيح وغيّر الكيان أو القيد فقط. عبارة مثل «هذه الكلية» بعد ذكر كلية الهندسة
 تعني followup، وطلب «كم تخصص» يعني programs + operation=count.
+في الطلب الأكاديمي، «خطة التخصص/البرنامج» أو «الخطة الدراسية» أو «خطة مساق»
+تعني طلب رابط مورد الخطة: ضع requested_fields=["link"] واجعل claim الأساسي
+canonical_field="link"، واترك اسم البرنامج في entities.program عند كون
+المطلوب برنامجاً، وهوية المورد الأكاديمي في claim.entity.
+لا تحوّل ذكر «برنامج/تخصص/خطة» نفسه إلى حقل programs أو documents. إذا طلب
+السائل حقلاً آخر صراحةً فأضفه كـclaim مستقل. لا تطبق هذه القاعدة على خطة
+التسجيل للفصل، أو خطة الجامعة الاستراتيجية، أو أي خطة غير أكاديمية.
 إذا أحال الدور الحالي دلالياً إلى مجموعة أو قائمة موثقة في planning_summary،
 فعيّن reference_target=result_set وحدد العملية من معنى الدور الحالي نفسه:
 طلب عدد عناصرها هو count، وطلب هوياتها أو أسمائها هو list، والسؤال هل توجد
@@ -1148,6 +1171,9 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
 على صفات الأهلية المذكورة. مثال: «طالب امتياز وابن شهيد في كلية الهندسة»
 يبحث عن منحة الامتياز ومنحة ذوي الشهداء؛ لا يبحث عن «منح كلية الهندسة».
 """
+    system = system.replace(
+        "__PROJECT_AUTHORSHIP_SUMMARY__", PROJECT_AUTHORSHIP_SUMMARY
+    )
     catalog = [
         item for item in (source_catalog or []) if isinstance(item, dict)
     ][:80]
@@ -1369,7 +1395,11 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                     metadata_filters[key] = bounded
 
         claims = []
-        for item in parsed.get("claims") or []:
+        raw_claim_items = [
+            item for item in (parsed.get("claims") or [])
+            if isinstance(item, dict)
+        ]
+        for item in raw_claim_items:
             if not isinstance(item, dict):
                 continue
             field_name = str(item.get("canonical_field") or "")
@@ -1420,6 +1450,48 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 "confidence": _confidence(item.get("confidence")),
                 "refined_query": refined_query,
             })
+        if not claims and requested_fields and len(raw_claim_items) == 1:
+            # Some JSON-mode models copy the schema's pipe-separated enum into
+            # one canonical_field instead of returning one claim per field.
+            # The independently validated requested_fields still preserve the
+            # intended claim set, so expand only that exact malformed shape.
+            template = raw_claim_items[0]
+            combined_fields = {
+                value.strip()
+                for value in str(template.get("canonical_field") or "").split("|")
+                if value.strip() in _ALLOWED_FIELDS
+            }
+            if set(requested_fields).issubset(combined_fields):
+                raw_claim_entity = (
+                    _bounded_text(template.get("entity"), 160)
+                    if template.get("entity") not in (None, "") else None
+                )
+                grounded_claim_entity = (
+                    raw_claim_entity
+                    if raw_claim_entity
+                    and semantic_entity_is_grounded(
+                        raw_claim_entity, grounding_texts
+                    )
+                    else None
+                )
+                refined_query = _preserve_program_granularity(
+                    template.get("refined_query"),
+                    question=question,
+                    granularity=program_granularity,
+                    max_chars=600,
+                )
+                claims = [{
+                    "surface_text": _bounded_text(
+                        template.get("surface_text") or question, 500
+                    ),
+                    "canonical_field": field_name,
+                    "entity": grounded_claim_entity,
+                    "answer_type": _bounded_text(
+                        template.get("answer_type") or "text", 60
+                    ),
+                    "confidence": _confidence(template.get("confidence")),
+                    "refined_query": refined_query,
+                } for field_name in requested_fields]
         if operation == "compare" and len(comparison_entities) >= 2:
             fields_to_expand = list(dict.fromkeys(
                 [

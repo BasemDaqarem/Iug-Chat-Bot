@@ -10,12 +10,14 @@ from app.admissions import (
 )
 from app.chatbot import IUGChatbot
 from app.conversation_frame import build_query_plan
+from app.rag_architecture import RAGArchitecture
+from app.rag_lifecycle import DEFAULT_RAG_LIFECYCLE
+from app.semantic_pipeline import SemanticPipeline
 from app.semantic_rag import planner_trace_metadata
 from app.semantic_runtime_contract import (
     _access_scope_fingerprint,
     _attach_structured_answer_contract,
     _enrich_prepared_active_result_set,
-    _enforce_structured_answer_integrity,
     _execute_bound_result_set_operation,
     _structured_answer_contract,
     install_semantic_runtime_contract,
@@ -23,6 +25,9 @@ from app.semantic_runtime_contract import (
 from app.semantic_slot_contract import (
     _is_result_set_reference,
     reconcile_semantic_slots,
+)
+from app.structured_answer_integrity import (
+    enforce_structured_answer_integrity as _enforce_structured_answer_integrity,
 )
 
 
@@ -526,7 +531,7 @@ def _prepared(operation: str = "count") -> dict:
         (
             "العدد غير محدد في الأدلة.",
             False,
-            "deterministic_structured_answer_fallback",
+            "llm_with_bounded_structured_repair",
         ),
     ],
 )
@@ -567,7 +572,7 @@ def test_structured_count_integrity_passes_correct_answer_and_repairs_mismatch(
         assert "غير محدد" not in answer
 
 
-def test_partial_list_answer_falls_back_to_every_authoritative_member():
+def test_partial_list_answer_is_boundedly_repaired_with_missing_members():
     prepared = _prepared("list")
     contract = _attach_structured_answer_contract(prepared)
 
@@ -576,7 +581,7 @@ def test_partial_list_answer_falls_back_to_every_authoritative_member():
     )
 
     assert integrity["matched"] is False
-    assert integrity["handling"] == "deterministic_structured_answer_fallback"
+    assert integrity["handling"] == "bounded_structured_repair"
     assert "التمريض" in answer
     assert "الهندسة المدنية" in answer
 
@@ -609,7 +614,7 @@ def test_exhaustiveness_integrity_is_contradiction_based_not_overstrict():
     assert correct == "نعم، هي كلها."
     assert accepted["matched"] is True
     assert rejected["matched"] is False
-    assert rejected["handling"] == "deterministic_structured_answer_fallback"
+    assert rejected["handling"] == "bounded_structured_repair"
     assert "المجموعة مكتملة" in repaired
 
 
@@ -792,6 +797,13 @@ def test_bound_set_prepare_path_uses_zero_general_retrieval(monkeypatch):
             raise AssertionError("validated result set should be reused")
 
     class PipelineBot(IUGChatbot):
+        # This focused fixture supplies a post-reconciliation semantic result
+        # directly, so it needs only the runtime projection stage.
+        _rag_architecture = RAGArchitecture(
+            semantic=SemanticPipeline(frozenset({"runtime"})),
+            lifecycle=DEFAULT_RAG_LIFECYCLE,
+        )
+
         def __init__(self):
             self._uploaded = Store()
             self.search_calls = 0

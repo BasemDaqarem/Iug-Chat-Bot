@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+from app.admissions import AdmissionFact
 from app.conversation_frame import ClaimRequirement, ConversationFrame, QueryPlan
 from app.semantic_set_contract import (
     _active_set_from_summary,
@@ -8,6 +9,13 @@ from app.semantic_set_contract import (
     _repair_complete_set_answer,
     install_semantic_set_contract,
 )
+from app.semantic_runtime_contract import (
+    _enrich_prepared_active_result_set,
+    _execute_bound_result_set_operation,
+    _filtered_eligible_program_set,
+    _structured_answer_contract,
+)
+from app.semantic_slot_contract import reconcile_semantic_slots
 
 
 def _claim(field="general", entity="عددهم", answer_type="text"):
@@ -90,6 +98,71 @@ def test_specific_semantic_count_supersedes_generic_deterministic_claim():
     assert plan.needs_query_expansion is False
 
 
+def test_requested_program_field_survives_a_cutoff_retrieval_claim():
+    plan = _plan(
+        _claim(
+            field="admission_cutoff",
+            entity=None,
+            answer_type="list",
+        ),
+    )
+    plan.original_question = "معدلي 65 شو التخصصات المتاحة الي"
+    plan.entities = {"rate": 65.0, "degree_level": "bachelor"}
+    frame = ConversationFrame(
+        context_mode="independent",
+        intent="admissions",
+        requested_fields=["admission_cutoff", "programs"],
+        domains=["admissions"],
+    )
+    semantic = {
+        "status": "applied",
+        "operation": "list",
+        "requested_fields": ["admission_cutoff", "programs"],
+        "entities": {"rate": 65.0, "degree_level": "bachelor"},
+        "claims": [{
+            "canonical_field": "admission_cutoff",
+            "entity": None,
+            "answer_type": "list",
+        }],
+    }
+
+    _reconcile_plan(plan, frame, semantic)
+
+    assert {claim.canonical_field for claim in plan.claims} == {
+        "admission_cutoff",
+    }
+    assert set(plan.domains) == {"admissions", "programs"}
+    assert set(frame.requested_fields) == {
+        "admission_cutoff", "programs",
+    }
+    assert plan.is_list_question is True
+    assert "academic_program" in plan.preferred_record_types
+
+    fact = AdmissionFact(
+        faculty="كلية الآداب",
+        program="اللغة العربية",
+        degree="بكالوريوس",
+        branches=("أدبي",),
+        min_percentage=65.0,
+        source="academic_programs",
+        path="language-arabic.min_high_school_percentage",
+        effective_year="2026/2027",
+        doc_index=0,
+    )
+    bot = SimpleNamespace(
+        _uploaded=SimpleNamespace(
+            _admissions=SimpleNamespace(facts=(fact,))
+        )
+    )
+
+    evidence = _filtered_eligible_program_set(bot, plan, None)
+
+    assert evidence is not None
+    assert "اللغة العربية" in evidence
+    assert plan.verified_result_set["kind"] == "eligible_programs"
+    assert plan.verified_result_set["filters"]["rate"] == 65.0
+
+
 def test_active_set_summary_defaults_unqualified_program_set_to_bachelor():
     summary = {
         "claims": [{
@@ -148,6 +221,52 @@ class _FakeStore:
         return [self._metadata[index[chunk]] for chunk in chunks]
 
 
+class _DegreeWideStore:
+    def __init__(self):
+        self._chunks = ["master-a", "master-b", "master-c", "bachelor-a"]
+        self._metadata = [
+            {
+                "record_type": "academic_program",
+                "faculty": "كلية التمريض",
+                "program": "القبالة",
+                "degree_level": "masters",
+                "canonical_id": "masters-midwifery",
+            },
+            {
+                "record_type": "academic_program",
+                "faculty": "كلية الهندسة",
+                "program": "هندسة الحاسوب",
+                "degree_level": "masters",
+                "canonical_id": "masters-computer-engineering",
+            },
+            {
+                "record_type": "academic_program",
+                "faculty": "كلية العلوم",
+                "program": "الكيمياء",
+                "degree_level": "masters",
+                "canonical_id": "masters-chemistry",
+            },
+            {
+                "record_type": "academic_program",
+                "faculty": "كلية الهندسة",
+                "program": "الهندسة الكهربائية",
+                "degree_level": "bachelor",
+                "canonical_id": "bachelor-electrical-engineering",
+            },
+        ]
+
+    def list_files(self):
+        return [{"collection": "academic_programs", "chunks_count": 4}]
+
+    def chunks_of(self, collection):
+        assert collection == "academic_programs"
+        return list(self._chunks)
+
+    def candidate_metadata_for_chunks(self, chunks):
+        index = {chunk: pos for pos, chunk in enumerate(self._chunks)}
+        return [self._metadata[index[chunk]] for chunk in chunks]
+
+
 def test_complete_program_set_enumerates_all_structured_rows_not_top_k():
     plan = _plan(_claim(field="programs", entity="الهندسة", answer_type="count"))
     plan.entities["degree_level"] = "bachelor"
@@ -168,6 +287,130 @@ def test_complete_program_set_enumerates_all_structured_rows_not_top_k():
     )
     assert plan.verified_result_set["unique_count"] == 15
     assert len(plan.verified_result_set["members"]) == 15
+
+
+def test_explicit_degree_wide_program_set_is_persisted_and_reused_for_count():
+    claim = _claim(field="programs", entity=None, answer_type="list")
+    claim.scope["degree_level"] = "masters"
+    initial_plan = SimpleNamespace(
+        original_question="ما تخصصات الماجستير المتاحة؟",
+        claims=[claim],
+        entities={"degree_level": "masters"},
+        expected_answer_type="list",
+        verified_result_set={},
+    )
+    bot = SimpleNamespace(
+        index_version="index-v1",
+        _uploaded=_DegreeWideStore(),
+    )
+
+    chunk = _complete_program_set(
+        bot, initial_plan, {"academic_programs"}
+    )
+
+    assert chunk is not None
+    assert "عدد البرامج الفريدة: 3" in chunk
+    assert "الهندسة الكهربائية" not in chunk
+    state = initial_plan.verified_result_set
+    assert state["kind"] == "program_catalog"
+    assert state["entity"] is None
+    assert state["entity_kind"] is None
+    assert state["filters"] == {"degree_level": "masters"}
+    assert [member["faculty"] for member in state["members"]] == [
+        "كلية التمريض", "كلية الهندسة", "كلية العلوم",
+    ]
+
+    prepared = {
+        "verified_result_set": dict(state),
+        "planning_summary": {},
+        "retrieval_metadata": {"query_plan": {}},
+    }
+    active = _enrich_prepared_active_result_set(
+        prepared,
+        index_version="index-v1",
+        allowed_collections={"academic_programs"},
+    )
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "context_mode": "followup",
+        "operation": "count",
+        "reference_target": "result_set",
+        "reference_confidence": 0.98,
+        "confidence": 0.98,
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entities": {},
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": None,
+            "answer_type": "number",
+            "confidence": 0.98,
+        }],
+        "needs_clarification": False,
+    }
+    reconciled = reconcile_semantic_slots(
+        semantic,
+        question="كم عددهم؟",
+        recent_dialogue=[{
+            "role": "user",
+            "text": "ما تخصصات الماجستير المتاحة؟",
+            "planning_summary": {"active_result_set": active},
+        }],
+    )
+    slot_contract = reconciled["semantic_slot_contract"]
+    reference = slot_contract["referenced_result_set"]
+    assert slot_contract["result_set_binding"][
+        "reference_binding_applied"
+    ] is True
+    assert slot_contract["result_set_binding"][
+        "reference_binding_rejected_reason"
+    ] is None
+
+    followup_plan = SimpleNamespace(
+        original_question="كم عددهم؟",
+        claims=[SimpleNamespace(canonical_field="programs")],
+        entities=dict(reconciled["entities"]),
+        referenced_result_set=reference,
+        result_set_diagnostics=dict(
+            slot_contract["result_set_binding"]
+        ),
+        verified_result_set={},
+    )
+    resolution = _execute_bound_result_set_operation(
+        bot, followup_plan, {"academic_programs"}
+    )
+    count_contract = _structured_answer_contract({
+        "verified_result_set": dict(followup_plan.verified_result_set),
+        "retrieval_metadata": {
+            "query_plan": {
+                "referenced_result_set": reference,
+                "result_set_diagnostics": dict(
+                    followup_plan.result_set_diagnostics
+                ),
+            }
+        },
+    })
+
+    assert resolution["satisfied"] is True
+    assert followup_plan.result_set_diagnostics["result_set_reused"] is True
+    assert count_contract["value"] == 3
+
+
+def test_unscoped_program_discovery_does_not_claim_a_complete_catalogue():
+    claim = _claim(field="programs", entity=None, answer_type="list")
+    claim.scope["degree_level"] = "bachelor"
+    plan = SimpleNamespace(
+        original_question="ما التخصصات المتاحة؟",
+        claims=[claim],
+        entities={"degree_level": "bachelor"},
+        expected_answer_type="list",
+    )
+
+    assert _complete_program_set(
+        SimpleNamespace(_uploaded=_DegreeWideStore()), plan, None
+    ) is None
 
 
 def test_complete_set_answer_repairs_wrong_count_and_partial_list():

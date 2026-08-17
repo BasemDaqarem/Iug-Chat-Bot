@@ -23,14 +23,13 @@ call, retrieval call, reranker pass, or question-specific fact is introduced.
 
 from __future__ import annotations
 
-from functools import wraps
 import hashlib
 import time
 from typing import Any
 
 from app import config, retrieval
 from app import sessions as sessions_mod
-from app.semantic_rag import recall_turn_plan, remember_turn_plan, turn_plan_key
+from app.semantic_rag import recall_turn_plan, turn_plan_key
 
 
 _VERSION = "advantage-evidence-continuity-v1"
@@ -234,31 +233,6 @@ def _latest_prior_summary(
     )
 
 
-def _current_turn_plan_key(
-    self: Any,
-    *,
-    question: str,
-    session_id: str,
-    client_history: list | None,
-    allowed_collections: Any,
-    private_context: Any,
-) -> str:
-    history = (
-        client_history if client_history is not None else self.get_history(session_id)
-    )
-    fresh = _fresh_user_turns(history)
-    previous_user = (
-        str(fresh[-1].get("user") or "").strip() if fresh else ""
-    )
-    scope = _turn_plan_access_scope(
-        session_id=session_id,
-        allowed_collections=allowed_collections,
-        private_context=private_context,
-        client_history=client_history,
-    )
-    return turn_plan_key(previous_user, question, scope)
-
-
 def _same_advantage_state(state: Any, active: dict[str, Any]) -> bool:
     if not isinstance(state, dict):
         return False
@@ -281,12 +255,25 @@ def _advantage_turn(prepared: dict[str, Any]) -> dict[str, Any] | None:
     plan = metadata.get("query_plan")
     if not isinstance(plan, dict):
         return None
-    operation = str(plan.get("operation") or "")
+    # ``operation`` and ``requested_fields`` are semantic decision fields.
+    # QueryPlan metadata intentionally does not duplicate them, so read the
+    # final planning summary first and retain the legacy fallback only for
+    # older prepared envelopes.
+    operation = str(
+        summary.get("operation") or plan.get("operation") or ""
+    )
     if operation not in _ALLOWED_OPERATIONS:
         return None
+    raw_fields = summary.get("requested_fields")
+    if not isinstance(raw_fields, (list, tuple, set)) or not raw_fields:
+        raw_fields = plan.get("requested_fields") or [
+            item.get("canonical_field")
+            for item in (plan.get("claims") or [])
+            if isinstance(item, dict)
+        ]
     fields = {
         str(value)
-        for value in (plan.get("requested_fields") or [])
+        for value in raw_fields
         if str(value)
     }
     if fields and fields - _ALLOWED_FIELDS:
@@ -407,7 +394,8 @@ def _prepare_advantage_batch(
             "استخرج منها فقط أسباباً/مميزات مرتبطة بسؤال المستخدم. لا تقل إن "
             "لا توجد مميزات إضافية ما دامت هذه الدفعة غير فارغة. لا تستخدم "
             "نص جواب المساعد السابق كمصدر للحقائق، ولا تعِد مميزات من خارج "
-            "أدلة هذه الدفعة."
+            "أدلة هذه الدفعة. اعرض كل ميزة كبند Markdown مستقل في المستوى "
+            "الأعلى يبدأ بشرطة، كي تبقى بنية القائمة قابلة للإحالة والعد."
         )
     else:
         prepared["system"] += (
@@ -435,18 +423,6 @@ def _prepare_advantage_batch(
         metadata["candidate_metadata"] = (
             self._uploaded.candidate_metadata_for_chunks(selected_chunks)
         )
-
-    prepared["_advantage_turn_plan_key"] = _current_turn_plan_key(
-        self,
-        question=question,
-        session_id=session_id,
-        client_history=client_history,
-        allowed_collections=allowed_collections,
-        private_context=private_context,
-    )
-    prepared["_advantage_turn_plan_ttl"] = (
-        config.MEMORY_FRESH_MINUTES * 60
-    )
 
     retrieval.record_trace({
         "scope": "advantage_concept_continuity",
@@ -495,16 +471,6 @@ def _commit_advantage_state(
     if isinstance(planning, dict):
         planning["concept_result_set"] = dict(state)
 
-    key = str(prepared.get("_advantage_turn_plan_key") or "")
-    ttl = prepared.get("_advantage_turn_plan_ttl")
-    if key and isinstance(planning, dict) and planning:
-        remember_turn_plan(
-            key,
-            dict(planning),
-            now=time.time(),
-            ttl_seconds=float(ttl or config.MEMORY_FRESH_MINUTES * 60),
-        )
-
     metadata["concept_result_set"] = {
         "version": state["version"],
         "concept": state["concept"],
@@ -540,125 +506,84 @@ def _safe_trace_state(state: Any) -> dict[str, Any] | None:
     }
 
 
+def postprocess_prepared(
+    chatbot: Any,
+    prepared: Any,
+    *,
+    question: str,
+    session_id: str,
+    kwargs: dict[str, Any],
+) -> Any:
+    if not isinstance(prepared, dict) or prepared.get("kind") != "llm":
+        return prepared
+    return _prepare_advantage_batch(
+        chatbot,
+        prepared,
+        question=str(question),
+        session_id=str(session_id),
+        client_history=kwargs.get("client_history"),
+        allowed_collections=kwargs.get("allowed_collections"),
+        private_context=kwargs.get("private_context"),
+    )
+
+
+def postprocess_generated(
+    prepared: Any, answer: Any, q_vec: Any, metadata: Any,
+) -> tuple[Any, Any, dict]:
+    if not isinstance(metadata, dict):
+        metadata = {}
+    state = _commit_advantage_state(prepared, metadata)
+    if state:
+        if (
+            state.get("no_new_in_current_retrieval")
+            and not state.get("current_batch_count")
+        ):
+            metadata["generation_outcome"] = "advantage_no_new_evidence_llm"
+            metadata["verification_outcome"] = (
+                "advantage_evidence_window_exhausted"
+            )
+        retrieval.record_trace({
+            "scope": "advantage_concept_continuity",
+            "status": "committed",
+            "concept": _CONCEPT,
+            "current_batch_count": state.get("current_batch_count", 0),
+            "presented_count": state.get("presented_count", 0),
+            "remaining_known_count": state.get("remaining_known_count", 0),
+            "no_new_in_current_retrieval": bool(
+                state.get("no_new_in_current_retrieval")
+            ),
+            "assistant_prose_used": False,
+            "canned_final_answer": False,
+        })
+    return answer, q_vec, metadata
+
+
+def augment_trace_summary(summary: Any, *, prepared: Any) -> Any:
+    if not isinstance(summary, dict):
+        return summary
+    state = None
+    if isinstance(prepared, dict):
+        metadata = prepared.get("retrieval_metadata")
+        if isinstance(metadata, dict):
+            state = metadata.get("concept_result_set")
+    safe = _safe_trace_state(state)
+    if safe:
+        summary["concept_result_set"] = safe
+    return summary
+
+
 def install_advantage_continuity_contract(chatbot_module: Any) -> None:
     """Install the narrowly-scoped advantages continuity contract once."""
     if getattr(chatbot_module, "_advantage_continuity_contract_installed", False):
         return
 
-    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
-    if callable(original_planner):
-        @wraps(original_planner)
-        def planner_wrapped(*args, **kwargs):
-            result = original_planner(*args, **kwargs)
-            if isinstance(result, dict):
-                return _calibrate_initial_advantage_semantic(result)
-            return result
-        chatbot_module.run_semantic_planner = planner_wrapped
+    from app.semantic_pipeline import register_semantic_component
 
-    original_merge = getattr(chatbot_module, "merge_planning_summary", None)
-    if callable(original_merge):
-        @wraps(original_merge)
-        def merge_wrapped(deterministic, semantic):
-            merged = original_merge(deterministic, semantic)
-            if not isinstance(merged, dict):
-                return merged
-            for source in (semantic, deterministic):
-                if not isinstance(source, dict):
-                    continue
-                state = _concept_state(source)
-                if state:
-                    merged["concept_result_set"] = state
-                    break
-            return merged
-        chatbot_module.merge_planning_summary = merge_wrapped
+    register_semantic_component(chatbot_module, "advantage")
 
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    if chatbot_class is not None:
-        original_prepare = getattr(chatbot_class, "_prepare_all_files", None)
-        if callable(original_prepare):
-            @wraps(original_prepare)
-            def prepare_wrapped(self, question, session_id, *args, **kwargs):
-                prepared = original_prepare(
-                    self, question, session_id, *args, **kwargs
-                )
-                if not isinstance(prepared, dict) or prepared.get("kind") != "llm":
-                    return prepared
-                return _prepare_advantage_batch(
-                    self,
-                    prepared,
-                    question=str(question),
-                    session_id=str(session_id),
-                    client_history=kwargs.get("client_history"),
-                    allowed_collections=kwargs.get("allowed_collections"),
-                    private_context=kwargs.get("private_context"),
-                )
-            chatbot_class._prepare_all_files = prepare_wrapped
+    from app.rag_lifecycle import register_rag_component
 
-        original_generate = getattr(
-            chatbot_class, "_generate_validated_answer", None
-        )
-        if callable(original_generate):
-            @wraps(original_generate)
-            def generate_wrapped(
-                self, prepared, question, session_id, *args, **kwargs
-            ):
-                answer, q_vec, metadata = original_generate(
-                    self, prepared, question, session_id, *args, **kwargs
-                )
-                if not isinstance(metadata, dict):
-                    metadata = {}
-                state = _commit_advantage_state(prepared, metadata)
-                if state:
-                    if state.get("no_new_in_current_retrieval") and not state.get(
-                        "current_batch_count"
-                    ):
-                        # The normal Answer LLM has already phrased this turn
-                        # from structured state.  Record the condition but do
-                        # not replace its wording with a canned fallback.
-                        metadata["generation_outcome"] = (
-                            "advantage_no_new_evidence_llm"
-                        )
-                        metadata["verification_outcome"] = (
-                            "advantage_evidence_window_exhausted"
-                        )
-                    retrieval.record_trace({
-                        "scope": "advantage_concept_continuity",
-                        "status": "committed",
-                        "concept": _CONCEPT,
-                        "current_batch_count": state.get(
-                            "current_batch_count", 0
-                        ),
-                        "presented_count": state.get("presented_count", 0),
-                        "remaining_known_count": state.get(
-                            "remaining_known_count", 0
-                        ),
-                        "no_new_in_current_retrieval": bool(
-                            state.get("no_new_in_current_retrieval")
-                        ),
-                        "assistant_prose_used": False,
-                        "canned_final_answer": False,
-                    })
-                return answer, q_vec, metadata
-            chatbot_class._generate_validated_answer = generate_wrapped
-
-        original_trace = getattr(chatbot_class, "_build_trace_summary", None)
-        if callable(original_trace):
-            @wraps(original_trace)
-            def trace_wrapped(self, *args, **kwargs):
-                summary = original_trace(self, *args, **kwargs)
-                if not isinstance(summary, dict):
-                    return summary
-                prepared = kwargs.get("prepared")
-                state = None
-                if isinstance(prepared, dict):
-                    metadata = prepared.get("retrieval_metadata")
-                    if isinstance(metadata, dict):
-                        state = metadata.get("concept_result_set")
-                safe = _safe_trace_state(state)
-                if safe:
-                    summary["concept_result_set"] = safe
-                return summary
-            chatbot_class._build_trace_summary = trace_wrapped
+    register_rag_component(chatbot_module, "advantage")
 
     chatbot_module._advantage_continuity_contract_installed = True
 
@@ -668,4 +593,7 @@ __all__ = [
     "_calibrate_initial_advantage_semantic",
     "_concept_state",
     "_safe_trace_state",
+    "postprocess_prepared",
+    "postprocess_generated",
+    "augment_trace_summary",
 ]

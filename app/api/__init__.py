@@ -25,6 +25,7 @@ from app.api.routers import (
 )
 from app.chatbot import IUGChatbot
 from app.log import get_logger
+from app.rag_architecture import build_rag_architecture
 
 log = get_logger("api")
 
@@ -53,7 +54,9 @@ def create_app(bot: Optional[IUGChatbot] = None) -> FastAPI:
         if bot is not None:
             app.state.bot = bot          # injected (tests)
         else:
-            instance = IUGChatbot()
+            # The application factory is the composition root. Importing API
+            # dependencies never rewrites chatbot behavior or installs stages.
+            instance = IUGChatbot(architecture=build_rag_architecture())
             app.state.bot = instance
             auth_service.ensure_indexes()  # unique account identifiers (finding 9)
             auth_service.ensure_bootstrap_admin(

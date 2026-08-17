@@ -3,10 +3,8 @@ import time
 import pytest
 
 from app import name_vocabulary, query_rewrite
-from app.chatbot import (
-    IUGChatbot,
-    _allow_unbounded_admission_textual_support,
-)
+from app.chatbot import IUGChatbot
+from app.rag_preparation import _allow_unbounded_admission_textual_support
 from app.conversation_frame import (
     CONTEXT_FOLLOWUP,
     CONTEXT_INDEPENDENT,

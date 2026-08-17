@@ -19,7 +19,6 @@ answer, without adding a verifier or retry model call.
 
 from __future__ import annotations
 
-from functools import wraps
 import re
 from typing import Any, Iterable
 
@@ -570,7 +569,11 @@ def _reconcile_plan(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
             "", "general", "account_access"
         }
     }
-    effective_fields = claim_fields or fields
+    # Claims are retrieval units, while the applied Semantic fields describe
+    # the closed request as a whole.  A list request may legitimately be
+    # retrieved through a cutoff claim, so do not let the narrower QueryPlan
+    # claim shape erase another requested field (for example programs).
+    effective_fields = fields or claim_fields
     domains = list(dict.fromkeys(
         _FIELD_DOMAINS[field]
         for field in effective_fields
@@ -635,14 +638,20 @@ def _complete_program_set(
     faculty = ""
     if isinstance(entities, dict):
         faculty = str(entities.get("faculty") or "").strip()
-    if not faculty:
-        # A programme entity is not a request to enumerate a faculty catalogue.
+    explicit_degree = _degree_from_text(
+        str(getattr(plan, "original_question", "") or "")
+    )
+    if not faculty and not explicit_degree:
+        # Keep unscoped programme discovery on the ordinary retrieval path.
+        # A named faculty or an explicit academic degree is required before
+        # this resolver may claim that its structured catalogue is complete.
         return None
     scope = dict(getattr(claim, "scope", {}) or {})
     degree = (
-        scope.get("degree_level")
+        (explicit_degree if not faculty else None)
+        or scope.get("degree_level")
         or (entities.get("degree_level") if isinstance(entities, dict) else None)
-        or _degree_from_text(getattr(plan, "original_question", ""))
+        or explicit_degree
         or "bachelor"
     )
 
@@ -666,7 +675,7 @@ def _complete_program_set(
             if str(item.get("record_type") or "") != "academic_program":
                 continue
             actual_faculty = str(item.get("faculty") or "").strip()
-            if not _metadata_name_matches(faculty, actual_faculty):
+            if faculty and not _metadata_name_matches(faculty, actual_faculty):
                 continue
             actual_degree = str(item.get("degree_level") or "").strip()
             if degree and actual_degree and _normalized(actual_degree) != _normalized(degree):
@@ -679,7 +688,7 @@ def _complete_program_set(
             if not key or key in seen:
                 continue
             seen.add(key)
-            entries.append((program, collection, chunk))
+            entries.append((program, actual_faculty, collection))
             if collection not in sources:
                 sources.append(collection)
 
@@ -690,19 +699,19 @@ def _complete_program_set(
         "field": "programs",
         "kind": "program_catalog",
         "state_authority": "validated_structured_result_set",
-        "entity": faculty,
-        "entity_kind": "faculty",
+        "entity": faculty or None,
+        "entity_kind": "faculty" if faculty else None,
         "filters": {
-            "faculty": faculty,
+            **({"faculty": faculty} if faculty else {}),
             "degree_level": degree,
         },
         "members": [
             {
-                "faculty": faculty,
+                "faculty": actual_faculty,
                 "program": program,
                 "sources": [source],
             }
-            for program, source, _chunk in entries
+            for program, actual_faculty, source in entries
         ],
         "unique_count": len(entries),
         "completeness_verified": True,
@@ -720,11 +729,11 @@ def _complete_program_set(
     }.get(str(degree), str(degree or "غير محدد"))
     lines = [
         _COMPLETE_PROGRAM_HEADER,
-        f"الكلية: {faculty}",
+        *([f"الكلية: {faculty}"] if faculty else ["النطاق: جميع الكليات"]),
         f"المرحلة: {degree_label}",
         f"عدد البرامج الفريدة: {len(entries)}",
         "البرامج:",
-        *(f"- {program}" for program, _source, _chunk in entries),
+        *(f"- {program}" for program, _faculty, _source in entries),
     ]
     if sources:
         lines.append("المصادر المهيكلة: " + "، ".join(sources))
@@ -895,111 +904,34 @@ def _repair_complete_set_answer(
     return repaired, True
 
 
+def structured_program_set_evidence(
+    chatbot: Any, plan: Any, allowed_collections: Any,
+) -> tuple[list[str], bool]:
+    """Return exact set/name evidence and whether hybrid search is unnecessary."""
+    alias_chunks = _name_resolution_chunks(plan)
+    complete = _complete_program_set(chatbot, plan, allowed_collections)
+    if not complete:
+        return alias_chunks, False
+    fields = {
+        str(getattr(claim, "canonical_field", "") or "")
+        for claim in (getattr(plan, "claims", []) or [])
+        if str(getattr(claim, "canonical_field", "") or "")
+    }
+    return [*alias_chunks, complete], fields == {"programs"}
+
+
 def install_semantic_set_contract(chatbot_module: Any) -> None:
     """Install set/claim/list invariants exactly once."""
     if getattr(chatbot_module, "_semantic_set_contract_installed", False):
         return
 
-    # 1) Enrich the already contract-validated semantic result with set-level
-    # context, comparison canonicalization and standalone-query leak guards.
-    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
-    if callable(original_planner):
-        @wraps(original_planner)
-        def planner_wrapped(*args, **kwargs):
-            result = original_planner(*args, **kwargs)
-            if isinstance(result, dict):
-                _reconcile_semantic_result(
-                    result,
-                    question=str(kwargs.get("question") or ""),
-                    recent_dialogue=kwargs.get("recent_dialogue") or [],
-                )
-            return result
-        chatbot_module.run_semantic_planner = planner_wrapped
+    from app.semantic_pipeline import register_semantic_component
 
-    # 2) Persist an active set in the turn summary and preserve it when the
-    # semantic summary overlays deterministic history.
-    original_summary = getattr(chatbot_module, "semantic_planning_summary", None)
-    if callable(original_summary):
-        @wraps(original_summary)
-        def summary_wrapped(semantic):
-            summary = original_summary(semantic)
-            if not isinstance(summary, dict) or not summary:
-                return summary
-            contract = (
-                semantic.get("semantic_set_contract")
-                if isinstance(semantic, dict) else None
-            ) or {}
-            active = contract.get("active_set")
-            if isinstance(active, dict):
-                summary["active_set"] = dict(active)
-                if active.get("degree_level"):
-                    summary["degree_level"] = active.get("degree_level")
-            return summary
-        chatbot_module.semantic_planning_summary = summary_wrapped
+    register_semantic_component(chatbot_module, "set")
 
-    original_merge = getattr(chatbot_module, "merge_planning_summary", None)
-    if callable(original_merge):
-        @wraps(original_merge)
-        def merge_wrapped(deterministic, semantic):
-            merged = original_merge(deterministic, semantic)
-            if not isinstance(merged, dict):
-                return merged
-            for source in (semantic, deterministic):
-                if not isinstance(source, dict):
-                    continue
-                active = source.get("active_set")
-                if isinstance(active, dict) and active:
-                    merged["active_set"] = dict(active)
-                    if source.get("degree_level"):
-                        merged["degree_level"] = source.get("degree_level")
-                    break
-            return merged
-        chatbot_module.merge_planning_summary = merge_wrapped
+    from app.rag_lifecycle import register_rag_component
 
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    if chatbot_class is None:
-        chatbot_module._semantic_set_contract_installed = True
-        return
-
-    # 3) Run after the existing semantic-plan bridge: canonical subject first,
-    # then supersede/dedupe claims and attach set scope.
-    original_apply = getattr(chatbot_class, "_apply_semantic_plan", None)
-    if callable(original_apply):
-        @wraps(original_apply)
-        def apply_wrapped(plan, frame, semantic, *, min_confidence=0.82):
-            applied = original_apply(
-                plan, frame, semantic, min_confidence=min_confidence
-            )
-            if applied and isinstance(semantic, dict):
-                _reconcile_plan(plan, frame, semantic)
-            return applied
-        chatbot_class._apply_semantic_plan = staticmethod(apply_wrapped)
-
-    # 4) Complete programme sets use exact structured metadata enumeration;
-    # ordinary factual questions continue through the original hybrid search.
-    original_search = getattr(chatbot_class, "_search_claims_for_plan", None)
-    if callable(original_search):
-        @wraps(original_search)
-        def search_wrapped(self, plan, top_k, allowed_collections=None):
-            alias_chunks = _name_resolution_chunks(plan)
-            complete = _complete_program_set(self, plan, allowed_collections)
-            if complete:
-                fields = {
-                    str(getattr(claim, "canonical_field", "") or "")
-                    for claim in (getattr(plan, "claims", []) or [])
-                    if str(getattr(claim, "canonical_field", "") or "")
-                }
-                if fields == {"programs"}:
-                    return list(dict.fromkeys([*alias_chunks, complete]))
-                values = original_search(
-                    self, plan, top_k, allowed_collections
-                )
-                return list(dict.fromkeys([
-                    *alias_chunks, complete, *values,
-                ]))
-            values = original_search(self, plan, top_k, allowed_collections)
-            return list(dict.fromkeys([*alias_chunks, *values]))
-        chatbot_class._search_claims_for_plan = search_wrapped
+    register_rag_component(chatbot_module, "set")
 
     chatbot_module._semantic_set_contract_installed = True
 
@@ -1010,4 +942,5 @@ __all__ = [
     "_reconcile_plan",
     "_complete_program_set",
     "_repair_complete_set_answer",
+    "structured_program_set_evidence",
 ]

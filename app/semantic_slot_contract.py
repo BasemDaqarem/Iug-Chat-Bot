@@ -30,6 +30,7 @@ from app.conversation_frame import (
     CANONICAL_DOMAINS,
     ClaimRequirement,
     _transfer_scope,
+    explicit_requested_fields,
 )
 from app.semantic_rag import inherited_outside_scope
 from app.text_norm import normalize_arabic, tokenize
@@ -248,8 +249,24 @@ def _explicit_rate(question: str) -> float | None:
 
 def _explicit_branch(question: str) -> str | None:
     tokens = set(tokenize(_norm(question)))
+    # Arabic conjunctions, prepositions and the definite article commonly
+    # attach to a value in follow-ups (e.g. «للأدبي»).  Compare branch aliases
+    # against safely de-cliticized token forms so the current constraint wins
+    # regardless of that surface grammar.
+    lexical_tokens = set(tokens)
+    pending = list(tokens)
+    while pending:
+        token = pending.pop()
+        for prefix in ("و", "ف", "ب", "ك", "ل", "ال"):
+            if not token.startswith(prefix):
+                continue
+            remainder = token[len(prefix):]
+            if len(remainder) < 3 or remainder in lexical_tokens:
+                continue
+            lexical_tokens.add(remainder)
+            pending.append(remainder)
     for marker, canonical in _BRANCH_ALIASES:
-        if _norm(marker) in tokens:
+        if _norm(marker) in lexical_tokens:
             return canonical
     return None
 
@@ -291,6 +308,25 @@ def _same_academic_entity(left: Any, right: Any) -> bool:
     )
 
 
+def _validated_entity_match(
+    value: Any, validated_entities: dict[str, Any],
+) -> str | None:
+    """Match a model entity to a corpus-validated entity without guessing."""
+    for role in _ACADEMIC_ENTITY_ROLES:
+        candidate = _bounded(validated_entities.get(role), 240)
+        if candidate and _same_academic_entity(candidate, value):
+            return candidate
+    program = name_vocabulary.installed().unique_program_in_scope(
+        value,
+        faculty=validated_entities.get("faculty"),
+        degree=validated_entities.get("degree_level"),
+    )
+    candidate = _bounded(validated_entities.get("program"), 240)
+    if program and candidate and _same_academic_entity(program, candidate):
+        return candidate
+    return None
+
+
 def _semantic_threshold() -> float:
     try:
         return float(config.SEMANTIC_PLANNER_MIN_CONFIDENCE)
@@ -319,6 +355,187 @@ def _record_semantic_override(
     if isinstance(overrides, list) and item not in overrides:
         overrides.append(item)
     return item
+
+
+def _enforce_study_plan_link_semantics(
+    semantic: dict[str, Any], *, question: str,
+) -> dict[str, Any] | None:
+    """Keep an academic plan resource as a link claim, not an entity field.
+
+    The semantic model may mention ``programs`` or ``documents`` merely
+    because the sentence contains «برنامج/خطة».  Once the current wording is
+    a validated academic-plan link request, those nouns describe the link's
+    entity/resource and cannot replace ``link``.  Explicit additional requests
+    (for example actual documents or a programme list) remain independent.
+    """
+    entities = _semantic_entities(semantic)
+    semantic_program = _bounded(entities.get("program"), 240) or None
+    resource_reference = bool(
+        query_rewrite.is_study_plan_reference(question)
+        and semantic_program
+    )
+    if not (
+        query_rewrite.is_academic_study_plan_request(question)
+        or resource_reference
+    ):
+        return None
+    normalized_question = _norm(question)
+    # Once the current wording itself proves an academic-plan resource, link
+    # is the requested field.  ``programs``/``documents`` returned by the
+    # model describe nouns in the sentence, not a competing user request.
+    # This invariant is intentionally name-agnostic and also covers course
+    # plans where no programme entity can be resolved.
+
+    explicit_program_list = any(
+        marker in normalized_question
+        for marker in ("برامج", "تخصصات", "مسارات", "اقسام")
+    )
+    explicit_documents = any(
+        marker in normalized_question
+        for marker in ("وثايق", "اوراق", "مستندات")
+    )
+    # Additional claims survive only when their field is stated in the current
+    # turn.  This prevents a semantic rewrite of «رابط خطتها؟» from carrying
+    # the prior turn's rate/fee/requirements back into the new QueryPlan.
+    # Singular «برنامج/تخصص» identifies the plan owner; only a plural marker is
+    # an actual request for a programme list.
+    current_fields = explicit_requested_fields(question)
+    if not explicit_program_list:
+        current_fields = [field for field in current_fields if field != "programs"]
+    if not explicit_documents:
+        current_fields = [field for field in current_fields if field != "documents"]
+    fields = ["link", *(field for field in current_fields if field != "link")]
+    fields = list(dict.fromkeys(fields))
+
+    program = query_rewrite.resolve_study_plan_program(
+        question,
+        degree_level=str(entities.get("degree_level") or "bachelor"),
+    )
+    if program:
+        entities["program"] = program
+
+    existing_claims = [
+        dict(item) for item in (semantic.get("claims") or [])
+        if isinstance(item, dict)
+    ]
+    link_template = next((
+        item for item in existing_claims
+        if item.get("canonical_field") == "link"
+    ), {})
+    existing_program = next((
+        _bounded(item.get("entity"), 240)
+        for item in existing_claims
+        if item.get("entity")
+    ), None)
+    try:
+        confidence = max(
+            float(semantic.get("confidence") or 0.0),
+            float(link_template.get("confidence") or 0.0),
+        )
+    except (TypeError, ValueError):
+        confidence = 1.0
+    bound_program = (
+        program
+        or semantic_program
+        or _bounded(link_template.get("entity"), 240)
+        or existing_program
+    )
+    if bound_program:
+        canonical = name_vocabulary.installed().official_name_as(
+            bound_program, "program"
+        )
+        if canonical:
+            bound_program = canonical
+            entities["program"] = canonical
+    entity_kind = query_rewrite.study_plan_entity_kind(
+        question, program=bound_program,
+    )
+    resource_query = (
+        f"رابط خطة {bound_program}"
+        if bound_program else query_rewrite.canonicalize_study_plan_request(
+            question
+        )
+    )
+    link_claim = {
+        "surface_text": _bounded(
+            link_template.get("surface_text") or question, 500,
+        ),
+        "canonical_field": "link",
+        "entity": bound_program,
+        "resource_type": "study_plan",
+        "entity_kind": entity_kind,
+        "answer_type": "exact_link",
+        "confidence": max(confidence, _semantic_threshold()),
+        "refined_query": _bounded(
+            resource_query,
+            800,
+        ),
+    }
+    retained_claims = [
+        item for item in existing_claims
+        if item.get("canonical_field") in fields
+        and item.get("canonical_field") != "link"
+    ]
+    domains = list(dict.fromkeys(
+        _DOMAIN_BY_FIELD[field]
+        for field in fields
+        if field in _DOMAIN_BY_FIELD
+    ))
+    operation = str(semantic.get("operation") or "lookup")
+    if len(fields) == 1 and operation in {"list", "count", "exhaustiveness"}:
+        operation = "lookup"
+
+    changes = {
+        "requested_fields": fields,
+        "claims": [link_claim, *retained_claims],
+        "entities": entities,
+        "domains": domains or ["contacts"],
+        "operation": operation,
+        "expected_answer_type": (
+            "exact_link" if fields == ["link"] else "multipart"
+        ),
+        "standalone_query": resource_query,
+    }
+    if resource_reference:
+        changes["context_mode"] = "followup"
+    changed: list[str] = []
+    for field, value in changes.items():
+        before = semantic.get(field)
+        if before == value:
+            continue
+        _record_semantic_override(
+            semantic,
+            field=field,
+            before=before,
+            after=value,
+            source="corpus_validation",
+            reason="validated_academic_plan_resource_intent",
+            applied=True,
+        )
+        semantic[field] = value
+        changed.append(field)
+
+    decision = semantic.get("effective_semantic_decision")
+    if isinstance(decision, dict):
+        decision.update({
+            "operation": operation,
+            "requested_fields": list(fields),
+            "domains": list(changes["domains"]),
+            "entity_roles": [
+                role for role in _ACADEMIC_ENTITY_ROLES if entities.get(role)
+            ],
+            "expected_answer_type": changes["expected_answer_type"],
+            "context_mode": str(
+                semantic.get("context_mode") or "independent"
+            ),
+        })
+    return {
+        "applied": bool(changed),
+        "changed_fields": changed,
+        "program": bound_program,
+        "resource_type": "study_plan",
+        "entity_kind": entity_kind,
+    }
 
 
 def _semantic_subject_is_grounded(semantic: dict[str, Any]) -> bool:
@@ -375,6 +592,12 @@ def _validated_model_academic_entities(
                 canonical = current
             elif corpus:
                 canonical = corpus
+            elif role == "program":
+                canonical = vocabulary.unique_program_in_scope(
+                    raw_value,
+                    faculty=result.get("faculty"),
+                    degree=result.get("degree_level"),
+                )
         if (
             not canonical and effective_value and grounded_effective
             and _same_academic_entity(effective_value, raw_value)
@@ -454,7 +677,9 @@ def _valid_model_claims(
             matched = None
         safe_entity = None
         if raw_entity:
-            safe_entity = next((
+            safe_entity = _validated_entity_match(
+                raw_entity, validated_entities
+            ) or next((
                 value for value in safe_entity_values
                 if _same_academic_entity(value, raw_entity)
             ), None)
@@ -513,7 +738,9 @@ def _valid_effective_claims(
         semantic_entity = _bounded(item.get("entity"), 240) or None
         safe_entity = None
         if semantic_entity:
-            safe_entity = next((
+            safe_entity = _validated_entity_match(
+                semantic_entity, validated_entities
+            ) or next((
                 value for value in safe_entity_values
                 if _same_academic_entity(value, semantic_entity)
             ), None)
@@ -553,12 +780,7 @@ def _raw_academic_roles_are_resolved(
     )
     return all(
         not raw_entities.get(role)
-        or (
-            validated_entities.get(role)
-            and _same_academic_entity(
-                raw_entities.get(role), validated_entities.get(role)
-            )
-        )
+        or _validated_entity_match(raw_entities.get(role), validated_entities)
         for role in _ACADEMIC_ENTITY_ROLES
     )
 
@@ -800,21 +1022,27 @@ def _apply_field_authority(
     )
     if normalized_entity_dependency_failed:
         raw_reason = "unresolvable_academic_entity"
-    if normalized_reason is None:
+    raw_decision_explicitly_complete = bool(
+        raw_reason is None and "unresolved_clauses" in raw_model
+    )
+    if raw_decision_explicitly_complete:
+        # The provider decision owns language meaning when it is complete and
+        # coherent.  Entities and queries have already passed corpus/current-
+        # turn validation above, so choosing it as one unit is safer than a
+        # hybrid of raw fields and a downstream deterministic interpretation.
+        candidate = raw_candidate
+        candidate_fields = raw_fields
+        candidate_domains = raw_domains
+        candidate_claims = raw_claims
+        authority_basis = "validated_raw_semantic_decision"
+    elif normalized_reason is None:
+        # A normalized result is the compatibility path for provider output
+        # that omitted a defaultable component or needed safe canonicalization.
         candidate = normalized_candidate
         candidate_fields = normalized_fields
         candidate_domains = normalized_domains
         candidate_claims = normalized_claims
         authority_basis = "normalized_validated_semantic_result"
-    elif raw_reason is None:
-        # Compatibility fallback for a downstream normalized dimension that
-        # is internally contradictory.  Every entity and claim is still
-        # projected through the normalized/corpus validation above.
-        candidate = raw_candidate
-        candidate_fields = raw_fields
-        candidate_domains = raw_domains
-        candidate_claims = raw_claims
-        authority_basis = "validated_raw_dimension_fallback"
     else:
         candidate = None
         candidate_fields = []
@@ -1427,17 +1655,25 @@ def _apply_referenced_result_set(
     current_fields = _requested_fields(semantic, include_general=True)
     specific_fields = current_fields - {"general"}
     normalized_question = _norm(question)
+    question_tokens = set(tokenize(normalized_question))
     constraint_result_set_reference = bool(
         _CONSTRAINT_CHANGE_REFERENCE_RE.search(normalized_question)
         or _RATE_REFERENCE_RE.search(normalized_question)
         or _DEGREE_REFERENCE_RE.search(normalized_question)
     )
+    cutoff_markers = (
+        "مفتاح", "مفاتيح", "تنسيق", "قبول", "نسبة", "نسب",
+        "معدل", "معدلات", "حد ادنى", "الحد الادنى", "حدود قبول",
+    )
     explicit_cutoff_request = bool(
-        any(marker in normalized_question for marker in (
-            "مفتاح", "مفاتيح", "تنسيق", "قبول", "نسبة", "نسب",
-            "معدل", "معدلات",
-            "حد ادنى", "الحد الادنى", "حدود قبول",
-        ))
+        any(
+            (
+                _norm(marker) in normalized_question
+                if " " in marker
+                else _norm(marker) in question_tokens
+            )
+            for marker in cutoff_markers
+        )
         and not constraint_result_set_reference
     )
     contextual_cutoff_noise = bool(
@@ -1705,6 +1941,9 @@ def reconcile_semantic_slots(
     field_authority = _apply_field_authority(
         semantic, raw_model=raw_model or {}, question=question,
     )
+    study_plan_link_contract = _enforce_study_plan_link_semantics(
+        semantic, question=question,
+    )
     closure_applied = bool(field_authority.get("closure_applied"))
     _strip_invalid_history_academic_anchor(semantic)
     explicit_slots = _current_explicit_slots(question)
@@ -1765,7 +2004,15 @@ def reconcile_semantic_slots(
         key for key in ("faculty", "program")
         if semantic_entities.get(key)
     ]
-    if closure_applied and len(semantic_roles) == 1:
+    validated_plan_program = (
+        str(study_plan_link_contract.get("program") or "").strip()
+        if isinstance(study_plan_link_contract, dict) else ""
+    )
+    if validated_plan_program:
+        role = "program"
+        role_source = "corpus_study_plan_resource"
+        observed_subject = validated_plan_program
+    elif closure_applied and len(semantic_roles) == 1:
         role = semantic_roles[0]
         role_source = "semantic_model"
         observed_subject = _current_subject(question, role=role)
@@ -1886,6 +2133,8 @@ def reconcile_semantic_slots(
         "result_set_binding": dict(result_set_binding),
         **dict(result_set_binding),
     })
+    if study_plan_link_contract is not None:
+        contract["study_plan_link"] = study_plan_link_contract
     clarification_requested = bool(
         semantic.get("needs_clarification")
         or semantic.get("decision") == "clarify"
@@ -1985,6 +2234,8 @@ def _project_semantic_claims(plan: Any, semantic: dict[str, Any]) -> None:
             ),
             resolution_source="semantic_slot_contract",
             confidence=confidence,
+            resource_type=_bounded(item.get("resource_type"), 80) or None,
+            entity_kind=_bounded(item.get("entity_kind"), 80) or None,
         ))
     if not projected:
         return
@@ -2233,85 +2484,9 @@ def _capture_completion(completion: Any, raw_holder: dict[str, str]):
 def install_semantic_slot_contract(chatbot_module: Any) -> None:
     if getattr(chatbot_module, "_semantic_slot_contract_installed", False):
         return
-    original_planner = getattr(chatbot_module, "run_semantic_planner", None)
-    if callable(original_planner):
-        @wraps(original_planner)
-        def planner_wrapped(*args, **kwargs):
-            raw_holder: dict[str, str] = {}
-            call_kwargs = dict(kwargs)
-            call_kwargs["completion"] = _capture_completion(
-                kwargs.get("completion"), raw_holder
-            )
-            result = original_planner(*args, **call_kwargs)
-            if isinstance(result, dict):
-                reconcile_semantic_slots(
-                    result,
-                    question=str(kwargs.get("question") or ""),
-                    raw_model=_extract_json(raw_holder.get("raw", "")),
-                    recent_dialogue=kwargs.get("recent_dialogue") or [],
-                )
-            return result
-        chatbot_module.run_semantic_planner = planner_wrapped
-    original_summary = getattr(chatbot_module, "semantic_planning_summary", None)
-    if callable(original_summary):
-        @wraps(original_summary)
-        def summary_wrapped(semantic):
-            summary = original_summary(semantic)
-            if not isinstance(summary, dict) or not isinstance(semantic, dict):
-                return summary
-            contract = semantic.get("semantic_slot_contract")
-            if not isinstance(contract, dict):
-                return summary
-            active = contract.get("active_result_set")
-            if isinstance(active, dict):
-                summary["active_result_set"] = dict(active)
-            elif not (
-                _requested_fields(semantic, include_general=True)
-                & {"programs", "faculties"}
-            ):
-                summary.pop("active_result_set", None)
-                summary.pop("active_set", None)
-            binding = contract.get("result_set_binding")
-            if isinstance(binding, dict):
-                summary["result_set_diagnostics"] = dict(binding)
-            return summary
-        chatbot_module.semantic_planning_summary = summary_wrapped
-    original_merge = getattr(chatbot_module, "merge_planning_summary", None)
-    if callable(original_merge):
-        @wraps(original_merge)
-        def merge_wrapped(deterministic, semantic):
-            merged = original_merge(deterministic, semantic)
-            if not isinstance(merged, dict):
-                return merged
-            for source in (semantic, deterministic):
-                if not isinstance(source, dict):
-                    continue
-                active = source.get("active_result_set")
-                if isinstance(active, dict):
-                    merged["active_result_set"] = dict(active)
-                    break
-            for source in (semantic, deterministic):
-                if not isinstance(source, dict):
-                    continue
-                diagnostics = source.get("result_set_diagnostics")
-                if isinstance(diagnostics, dict):
-                    merged["result_set_diagnostics"] = dict(diagnostics)
-                    break
-            return merged
-        chatbot_module.merge_planning_summary = merge_wrapped
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    if chatbot_class is not None:
-        original_apply = getattr(chatbot_class, "_apply_semantic_plan", None)
-        if callable(original_apply):
-            @wraps(original_apply)
-            def apply_wrapped(plan, frame, semantic, *, min_confidence=0.82):
-                applied = original_apply(
-                    plan, frame, semantic, min_confidence=min_confidence
-                )
-                if applied and isinstance(semantic, dict):
-                    _clear_stale_plan_slots(plan, frame, semantic)
-                return applied
-            chatbot_class._apply_semantic_plan = staticmethod(apply_wrapped)
+    from app.semantic_pipeline import register_semantic_component
+
+    register_semantic_component(chatbot_module, "slot")
     chatbot_module._semantic_slot_contract_installed = True
 
 

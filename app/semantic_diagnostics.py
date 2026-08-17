@@ -12,7 +12,6 @@ Free text is represented only by length + keyed HMAC-SHA256 fingerprints.
 
 from __future__ import annotations
 
-from functools import wraps
 import hashlib
 import hmac
 import json
@@ -422,6 +421,38 @@ def _semantic_input_context(kwargs: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def annotate_semantic_diagnostics(
+    result: dict[str, Any],
+    *,
+    raw_model: dict[str, Any],
+    deterministic_plan: Any,
+    planner_kwargs: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach read-only authority diagnostics to a finalized semantic result.
+
+    The semantic pipeline captures provider JSON once and calls this function
+    after all meaning/validation stages.  Keeping capture outside diagnostics
+    prevents an observability feature from becoming another behavioral wrapper.
+    """
+    deterministic = _deterministic_reading(deterministic_plan)
+    model = _model_reading(raw_model or {})
+    if isinstance(model.get("comparison_entity_count"), int):
+        result["raw_model_comparison_entity_count"] = model[
+            "comparison_entity_count"
+        ]
+    effective = _effective_reading(result)
+    result["model_reading"] = model
+    result["deterministic_reading"] = deterministic
+    result["effective_reading"] = effective
+    result["authority_diagnostics"] = _authority_diagnostics(
+        model, deterministic, effective
+    )
+    result["semantic_input_context"] = _semantic_input_context(
+        planner_kwargs
+    )
+    return result
+
+
 def _semantic_trace_metadata(prepared: Any) -> dict[str, Any]:
     if not isinstance(prepared, dict):
         return {}
@@ -432,96 +463,33 @@ def _semantic_trace_metadata(prepared: Any) -> dict[str, Any]:
     return semantic if isinstance(semantic, dict) else {}
 
 
-def _install_trace_summary_diagnostics(chatbot_module: Any) -> None:
-    chatbot_class = getattr(chatbot_module, "IUGChatbot", None)
-    if chatbot_class is None:
-        return
-    if getattr(chatbot_class, "_semantic_trace_diagnostics_installed", False):
-        return
-    original = getattr(chatbot_class, "_build_trace_summary", None)
-    if not callable(original):
-        return
-
-    @wraps(original)
-    def wrapped_build_trace_summary(self, *args, **kwargs):
-        summary = original(self, *args, **kwargs)
-        if not isinstance(summary, dict):
-            return summary
-        semantic = _semantic_trace_metadata(kwargs.get("prepared"))
-        for key in _TRACE_KEYS:
-            if key in semantic:
-                summary[key] = semantic[key]
-        if "model_reading_error" in semantic:
-            summary["model_reading_error"] = semantic["model_reading_error"]
+def augment_trace_summary(summary: Any, *, prepared: Any) -> Any:
+    """Attach semantic observability without owning trace construction."""
+    if not isinstance(summary, dict):
         return summary
-
-    chatbot_class._build_trace_summary = wrapped_build_trace_summary
-    chatbot_class._semantic_trace_diagnostics_installed = True
+    semantic = _semantic_trace_metadata(prepared)
+    for key in _TRACE_KEYS:
+        if key in semantic:
+            summary[key] = semantic[key]
+    if "model_reading_error" in semantic:
+        summary["model_reading_error"] = semantic["model_reading_error"]
+    return summary
 
 
 def install_semantic_planner_diagnostics(chatbot_module: Any) -> None:
     """Install semantic diagnostics once without changing behavior."""
     if getattr(chatbot_module, "_semantic_authority_diagnostics_installed", False):
-        _install_trace_summary_diagnostics(chatbot_module)
         return
+    from app.semantic_pipeline import register_semantic_component
+    from app.rag_lifecycle import register_rag_component
 
-    original = getattr(chatbot_module, "run_semantic_planner", None)
-    if original is None:
-        _install_trace_summary_diagnostics(chatbot_module)
-        return
-
-    @wraps(original)
-    def wrapped(*args, **kwargs):
-        deterministic_plan = kwargs.get("deterministic_plan")
-        input_context = _semantic_input_context(kwargs)
-        raw_holder: dict[str, str] = {}
-        completion = kwargs.get("completion")
-
-        if callable(completion):
-            @wraps(completion)
-            def capture_completion(*completion_args, **completion_kwargs):
-                raw = completion(*completion_args, **completion_kwargs)
-                raw_holder["raw"] = raw
-                return raw
-
-            kwargs = dict(kwargs)
-            kwargs["completion"] = capture_completion
-
-        result = original(*args, **kwargs)
-        if not isinstance(result, dict):
-            return result
-
-        deterministic = _deterministic_reading(deterministic_plan)
-        try:
-            parsed = _extract_json(raw_holder.get("raw", ""))
-            model = _model_reading(parsed)
-            parse_error = None
-        except Exception as exc:
-            model = {}
-            parse_error = type(exc).__name__
-
-        # Add the raw count before the live plan bridge may need it. The value
-        # is structural only; entity text remains HMAC-fingerprinted in logs.
-        if isinstance(model.get("comparison_entity_count"), int):
-            result["raw_model_comparison_entity_count"] = model[
-                "comparison_entity_count"
-            ]
-
-        effective = _effective_reading(result)
-        result["model_reading"] = model
-        result["deterministic_reading"] = deterministic
-        result["effective_reading"] = effective
-        result["authority_diagnostics"] = _authority_diagnostics(
-            model, deterministic, effective
-        )
-        result["semantic_input_context"] = input_context
-        if parse_error:
-            result["model_reading_error"] = parse_error
-        return result
-
-    chatbot_module.run_semantic_planner = wrapped
+    register_semantic_component(chatbot_module, "diagnostics")
+    register_rag_component(chatbot_module, "diagnostics")
     chatbot_module._semantic_authority_diagnostics_installed = True
-    _install_trace_summary_diagnostics(chatbot_module)
 
 
-__all__ = ["install_semantic_planner_diagnostics"]
+__all__ = [
+    "install_semantic_planner_diagnostics",
+    "annotate_semantic_diagnostics",
+    "augment_trace_summary",
+]
