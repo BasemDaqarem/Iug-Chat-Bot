@@ -1,0 +1,16 @@
+{
+  "input": "reports\\rag_failure_triage\\20260809_231625_semantic_context_linking\\normalized_trace.jsonl",
+  "record_count": 1,
+  "invalid_core_count": 0,
+  "records": [
+    {
+      "question_id": "973c3863ca8f497bbf648f9101ac3a79",
+      "question": "[production follow-up text redacted in supplied trace]",
+      "valid_core": true,
+      "missing_core": [],
+      "timing_source": "retrieval_metadata.timing_breakdown",
+      "missing_timing_fields": [],
+      "warnings": []
+    }
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "service_id": "srv-d9r21g710e5c73ah1irg",
+  "deploy_id": "dep-d9sgb20u01pc73e6emkg",
+  "commit": "0b78b6e58c05c238b804f07ab5407b479231de70",
+  "health": {
+    "status": "ready",
+    "index_ready": true,
+    "mongo_governance_status": "ready",
+    "dense_index_collections_ready": 13,
+    "dense_index_chunks_ready": 642,
+    "index_version": "df202d5024f53346747419b1dfc901567199e2693af127a1c8b9833f147363e4"
+  },
+  "assertions": [
+    {
+      "scenario": "engineering_literary",
+      "trace_id": "9d1a359d0fc74469a03fe42e456add2f",
+      "expected": {"roster": 15, "evaluated": 15, "completeness": true, "aggregate_status": "eligible_for_none"},
+      "passed": true
+    },
+    {
+      "scenario": "medicine_literary_rate_100",
+      "trace_id": "e3da3f21dcd644ac86292fc2da0a07b3",
+      "expected": {"roster": 1, "evaluated": 1, "rate_satisfied": true, "branch_satisfied": false, "aggregate_status": "eligible_for_none"},
+      "passed": true
+    },
+    {
+      "scenario": "verified_set_exhaustiveness",
+      "trace_ids": ["6715047bfa134ae99742ceef187ca091", "fdd6609fc72d482e903d86f10666f5a5"],
+      "expected": {"unique_count": 67, "verified": true, "followup_type": "boolean", "reuse_strategy": "structured_eligibility_active_set_reuse"},
+      "passed": true
+    },
+    {
+      "scenario": "constraint_change_recomputation",
+      "trace_ids": ["67c538016c4b4612a0692048d1a3a239", "c8bf6008520f43c4ac95a22835b4d7a8", "829bb839871d4c7bb65b66c664d85c61"],
+      "expected_counts": [79, 67, 44],
+      "all_sets_verified": true,
+      "passed": true
+    }
+  ],
+  "llm_contract": {
+    "planner_calls_per_trace": 1,
+    "answer_generation_calls_per_trace": 1,
+    "reranker_status": "not_requested",
+    "semantic_verifier_status": "disabled_online"
+  }
+}

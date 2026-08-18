@@ -191,6 +191,8 @@ class ClaimRequirement:
     retrieval_query: str
     resolution_source: str = "explicit"
     confidence: float = 1.0
+    resource_type: str | None = None
+    entity_kind: str | None = None
 
     def as_metadata(self) -> dict[str, Any]:
         return asdict(self)
@@ -222,9 +224,44 @@ class QueryPlan:
     preferred_record_types: list[str] = field(default_factory=list)
     semantic_metadata_filters: dict[str, Any] = field(default_factory=dict)
     program_granularity: str = "unspecified"
+    referenced_result_set: dict[str, Any] = field(default_factory=dict)
+    # Safe discourse/state diagnostics transported with QueryPlan.  This never
+    # contains raw set members; the full validated collection remains in the
+    # structured runtime state below.
+    result_set_diagnostics: dict[str, Any] = field(default_factory=dict)
+    # Populated only after the structured admission evaluator runs.  It is a
+    # runtime transport object, not part of language-planning authority.
+    verified_result_set: dict[str, Any] = field(default_factory=dict)
 
     def as_metadata(self) -> dict[str, Any]:
-        return asdict(self)
+        value = asdict(self)
+        # Members can be large and are reported separately in redacted result-
+        # set diagnostics.  They must not inflate or influence QueryPlan.
+        value.pop("verified_result_set", None)
+        referenced = value.get("referenced_result_set")
+        if isinstance(referenced, dict) and referenced:
+            safe_keys = {
+                "field", "kind", "state_authority", "filters",
+                "unique_count", "completeness_verified", "strategy",
+                "collection_semantics", "source", "source_turn",
+                "operation", "evaluator_version", "index_version",
+                "access_scope_hash", "requires_recompute",
+                "invalidated_by_current_constraints",
+                "authorized_program_count", "evaluated_program_count",
+                "conclusive_program_count", "unevaluated_program_count",
+                "indeterminate_program_count",
+            }
+            safe_reference = {
+                key: item for key, item in referenced.items()
+                if key in safe_keys
+            }
+            members = referenced.get("members")
+            safe_reference["member_count"] = (
+                len(members) if isinstance(members, list)
+                else referenced.get("unique_count")
+            )
+            value["referenced_result_set"] = safe_reference
+        return value
 
 
 def _fresh_user_turns(history: list) -> list[str]:
@@ -358,7 +395,13 @@ def _transfer_scope(text: str) -> str | None:
     return "unspecified"
 
 
-def _requested_fields(question: str, domains: list[str]) -> list[str]:
+def explicit_requested_fields(question: str) -> list[str]:
+    """Return only fields stated in the current text.
+
+    Unlike :func:`_requested_fields`, this helper never falls back to inferred
+    domains.  Contracts that arbitrate a follow-up can therefore distinguish a
+    field explicitly requested now from fields inherited or guessed elsewhere.
+    """
     norm = normalize_arabic(question)
     fields = []
     mapping = {
@@ -379,6 +422,11 @@ def _requested_fields(question: str, domains: list[str]) -> list[str]:
     for field_name, markers in mapping.items():
         if any(normalize_arabic(marker) in norm for marker in markers):
             fields.append(field_name)
+    return fields
+
+
+def _requested_fields(question: str, domains: list[str]) -> list[str]:
+    fields = explicit_requested_fields(question)
     return fields or list(dict.fromkeys(domains))
 
 
@@ -1470,6 +1518,22 @@ def _build_claims(
                 claim_text, question, context
             )
         )
+        study_plan_resource = bool(
+            field_name == "link"
+            and query_rewrite.is_academic_study_plan_request(question)
+        )
+        plan_program = None
+        if study_plan_resource:
+            # In a plan request the programme names the requested link; it is
+            # not a second ``programs`` claim.  Resolve only through the
+            # corpus-backed, study-plan-specific shorthand path so ordinary
+            # programme questions keep their existing entity behaviour.
+            plan_program = query_rewrite.resolve_study_plan_program(
+                question,
+                degree_level=frame.degree_level or "bachelor",
+            )
+            if plan_program:
+                entity = plan_program
         # In ``دفعت رسوم طلب الالتحاق؛ هل أستردها؟`` the noun lives in the
         # declarative case clause while the request carries only a pronoun.
         # Preserve that explicit object in the retrieval claim so a nearby
@@ -1504,6 +1568,13 @@ def _build_claims(
             retrieval_query=_claim_query(claim_text, entity, field_name),
             resolution_source=resolution_source,
             confidence=resolution.confidence if resolution else 1.0,
+            resource_type=("study_plan" if study_plan_resource else None),
+            entity_kind=(
+                query_rewrite.study_plan_entity_kind(
+                    question, program=plan_program,
+                )
+                if study_plan_resource else None
+            ),
         ))
         # سمات الكيان المطلوبة في البند نفسه (اسم/بريد/رابط) تُصبح ادعاءات
         # مستقلة باستعلاماتها: كل فرع يسترجع لنفسه بدل أن يبتلع أحدُهما الآخر.

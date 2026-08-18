@@ -1,0 +1,51 @@
+{
+  "status": "passed",
+  "validated_at": "2026-08-09T20:35:14Z",
+  "branch": "agent/semantic-authority-diagnostics-copy",
+  "code_commit": "1d69971d5a1a0a4e2ca1146cb8df55291a29061a",
+  "render": {
+    "service": "Final-Iug-Chat-Bot",
+    "service_id": "srv-d9r21g710e5c73ah1irg",
+    "deploy_id": "dep-d9se59u417fc73b04aq0",
+    "deploy_status": "live"
+  },
+  "replay": {
+    "anchor_trace_id": "b880b1bccb0f45a0a45dda754ab3d675",
+    "followup_trace_id": "64f3b50344994f54a6a60cc0f2becad7",
+    "followup_question_hash": "badc6f418e53789fae9b327bc30d4d1567b71f4c066bc32a0608652dd79eaf86",
+    "response_source": "uploaded_files_all_llm",
+    "answer_text_committed": false
+  },
+  "assertions": {
+    "semantic_confidence": 0.92,
+    "semantic_context_mode": "followup",
+    "deterministic_context_mode": "independent",
+    "effective_context_mode": "followup",
+    "model_vs_deterministic_disagree": true,
+    "deterministic_context_won": false,
+    "semantic_standalone_query_sha256": "08d918cae3afba1c2511e4bbf11bf63cebbad00dfc9719d030c26d38c9689558",
+    "effective_standalone_query_sha256": "08d918cae3afba1c2511e4bbf11bf63cebbad00dfc9719d030c26d38c9689558",
+    "deterministic_standalone_query_sha256": "23f998cb2f46dfdfe860f7a2bccc1885733e29d62fa2a3dd4665c2ae2aec30c3",
+    "deterministic_query_won": false,
+    "effective_semantic_decision_closed": true,
+    "effective_semantic_decision_source": "semantic_model",
+    "query_plan_context_mode": "followup",
+    "query_plan_is_followup": true,
+    "query_plan_requires_clarification": false,
+    "query_plan_entity_roles": [
+      "branch",
+      "faculty"
+    ],
+    "claim_entity_present": true,
+    "history_turn_ids_used_count": 1,
+    "llm_call_count": 2,
+    "semantic_planner_calls": 1,
+    "answer_generation_calls": 1,
+    "semantic_verifier_calls": 0,
+    "reranker_calls": 0,
+    "error_count": 0,
+    "turn_status": "grounded",
+    "evidence_coverage_complete": true
+  },
+  "invariant": "A high-confidence Semantic follow-up with one validated recent academic anchor remains authoritative when no explicit new topic is present, even if deterministic context detection says independent."
+}

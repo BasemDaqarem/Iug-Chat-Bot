@@ -1,0 +1,5 @@
+turn,trace_id,embeddingprovider_calls,query_count,cache_hits,cache_misses,reranker_calls,reranker_total_ms,reranker_error_count,semantic_planner_calls,semantic_planner_total_ms,answer_generation_calls,answer_generation_total_ms,retrieval_wall_ms,answer_pipeline_wall_ms,total_external_services_ms,local_processing_ms,total_ms
+1,1a3b198f164d429e963002d7bd8756ca,2,2,0,2,1,1817,0,1,4628,1,1888,8424,3224,11146,502,11648
+2,b93b6b935db545feae6ecd69acaca4fa,2,2,0,2,0,0,0,1,1703,1,1917,3565,3474,6534,505,7039
+3,3ec2a67e6665447a96bee06c330f1db3,2,2,0,2,0,0,0,1,2024,1,1967,3848,3307,6677,478,7155
+4,197c79186d4f4e57ba3476d384d5b8fa,2,2,0,2,0,0,0,1,1878,1,28803,3649,30159,33318,490,33808

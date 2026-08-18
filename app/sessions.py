@@ -57,11 +57,16 @@ LOW_CONFIDENCE_STATUSES = {
 
 
 def _is_guest(sid) -> bool:
-    """Guest chat mints a fresh `guest:<uuid>` per request (app.rbac.Principal),
-    so the subject is never reused — persisting its history would grow Mongo by
-    one document per anonymous request forever (security report finding 5), for
-    a history that can never be read back. Guests get no server-side history."""
-    return str(sid).startswith("guest:")
+    """Return whether the session identifier belongs to a stateless guest.
+
+    Guest principals historically used ``guest:<uuid>`` and now use the
+    stable browser conversation namespace ``guest-chain:<opaque-id>``.  Both
+    are anonymous guest subjects and must never be persisted in the server
+    session store.  The browser supplies the bounded guest dialogue on each
+    request instead.
+    """
+    value = str(sid)
+    return value.startswith("guest:") or value.startswith("guest-chain:")
 
 # التعليمة المطلوبة قبل بيانات الذاكرة المحقونة (تسبق السياق الرئيسي في الرسالة).
 MEMORY_INSTRUCTION = (
@@ -254,7 +259,7 @@ class MongoSessionStore:
         planning: dict | None = None,
     ):
         if _is_guest(sid):
-            return  # anonymous single-use subject → never persisted
+            return  # anonymous guest history is supplied by the browser only
         turn = {
             "user": user,
             "assistant": assistant,

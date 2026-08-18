@@ -1,0 +1,10 @@
+{"id":"plan-electrical","question":"بدي خطة الهندسة الكهربائية الرسمية.","expected":"Final context contains 2ybtuzfk from the electrical-engineering bachelor record."}
+{"id":"plan-smart-systems","question":"اعطيني خطة هندسة النظم الذكية.","expected":"Final context contains 22ubzlgq from the general smart-systems bachelor record."}
+{"id":"plan-computer-science","question":"اعطيني رابط الخطة الدراسية لعلم الحاسوب.","expected":"Final context contains 2d73yt6y from the Computer Science bachelor record."}
+{"id":"plan-chemistry","question":"وين خطة الكيمياء في كلية العلوم؟","expected":"Final context contains 25g7m3dq from the Chemistry bachelor record, not the master's URL."}
+{"id":"plan-software-development","question":"هات خطة تخصص تطوير البرمجيات.","expected":"The LLM returns 29wpjtgq with zero broad retrieval attempts."}
+{"id":"plan-medicine","question":"اعطيني رابط خطة الطب البشري.","expected":"Final context contains 2y9p6a36 from the Medicine bachelor record."}
+{"id":"plan-computer-teaching","question":"هات الخطة الدراسية للحاسوب وأساليب تدريسه.","expected":"Final context contains 2byst9ug from the exact programme record."}
+{"id":"plan-business-ambiguous","question":"بدي خطة إدارة الأعمال للبكالوريوس.","expected":"Do not select an English or Arabic language variant as the general programme without exact identity."}
+{"id":"plan-business-arabic","question":"بدي خطة إدارة الأعمال (الدراسة باللغة العربية).","expected":"Keep the Arabic record and do not expose the English URL 2dl6x5v2."}
+{"id":"plan-ai-missing","question":"هات خطة هندسة الذكاء الاصطناعي.","expected":"Keep the AI record and do not expose smart-systems URL 28frfpoa."}

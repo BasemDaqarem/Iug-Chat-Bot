@@ -16,12 +16,14 @@ import hashlib
 import re
 from typing import Any, Callable
 
-from app import name_vocabulary, query_rewrite
+from app import config, name_vocabulary, query_rewrite
 from app.conversation_frame import (
     CANONICAL_DOMAINS,
     CANONICAL_FIELDS,
     CONTEXT_MODES,
 )
+from app.semantic_contract import _valid_history_anchors
+from app.prompts import PROJECT_AUTHORSHIP_SUMMARY
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -36,8 +38,9 @@ _ALLOWED_ENTITY_KEYS = {
 }
 _ALLOWED_OPERATIONS = {
     "lookup", "count", "list", "compare", "eligibility", "procedure",
-    "explain", "conversation",
+    "explain", "exhaustiveness", "conversation",
 }
+_ALLOWED_REFERENCE_TARGETS = {"none", "entity", "concept", "result_set"}
 _ALLOWED_PROGRAM_GRANULARITIES = {
     "main_programs", "including_tracks", "unspecified",
 }
@@ -58,6 +61,9 @@ _BRANCH_CANONICAL = {
     "تجاري": "تجاري",
 }
 _PLANNER_DECISIONS = {"planned", "clarify"}
+_REFERENCE_CONTEXT_MODES = {
+    "followup", "correction", "assistant_reference",
+}
 
 
 def _confidence(value: Any) -> float:
@@ -66,6 +72,153 @@ def _confidence(value: Any) -> float:
     except (TypeError, ValueError):
         parsed = 0.0
     return max(0.0, min(1.0, parsed))
+
+
+def _semantic_reference_threshold() -> float:
+    try:
+        return float(config.SEMANTIC_PLANNER_MIN_CONFIDENCE)
+    except (AttributeError, TypeError, ValueError):
+        return 0.82
+
+
+def _same_reference_entity(left: Any, right: Any) -> bool:
+    left_text = str(left or "").strip()
+    right_text = str(right or "").strip()
+    if not left_text or not right_text:
+        return False
+    vocabulary = name_vocabulary.installed()
+    left_canonical = vocabulary.resolve(left_text)
+    right_canonical = vocabulary.resolve(right_text)
+    if left_canonical and right_canonical:
+        return left_canonical == right_canonical
+    return normalize_arabic(left_text) == normalize_arabic(right_text)
+
+
+def _summary_anchor_values(summary: Any) -> list[str]:
+    if not isinstance(summary, dict):
+        return []
+    values = [
+        str(value).strip()
+        for value in (summary.get("entity_candidates") or [])
+        if str(value or "").strip()
+    ]
+    values.extend(
+        str(item.get("entity") or "").strip()
+        for item in (summary.get("claims") or [])
+        if isinstance(item, dict) and str(item.get("entity") or "").strip()
+    )
+    return list(dict.fromkeys(values))
+
+
+def _grounded_summary_anchor_values(
+    summary: Any, *, user_text: str,
+) -> list[str]:
+    """Corpus-backed subjects explicitly supplied by one prior user turn."""
+    vocabulary = name_vocabulary.installed()
+    normalized_user = normalize_arabic(user_text)
+    result = []
+    for value in _summary_anchor_values(summary):
+        canonical = vocabulary.resolve(value)
+        if not canonical:
+            continue
+        spellings = vocabulary.spellings_of(canonical) or [value]
+        if not any(
+            normalize_arabic(spelling) in normalized_user
+            for spelling in spellings
+            if str(spelling or "").strip()
+        ):
+            continue
+        official = vocabulary.official_name(value) or value
+        if official not in result:
+            result.append(official)
+    return result
+
+
+def _user_authored_summary_values(summary: Any, *, user_text: str) -> list[str]:
+    """Structured summary values that occur in that same user turn."""
+    normalized_user = normalize_arabic(user_text)
+    result = []
+    for value in _summary_anchor_values(summary):
+        if normalize_arabic(value) not in normalized_user:
+            continue
+        if not any(_same_reference_entity(value, prior) for prior in result):
+            result.append(value)
+    return result
+
+
+def _latest_reference_state(
+    recent_dialogue: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Latest safe user/semantic anchor and its structured provenance.
+
+    Assistant prose is deliberately ignored.  The academic identity is
+    validated by the corpus-backed contract when possible.  Legacy summaries
+    may contribute a value only when the same prior user turn contains it;
+    the planning summary contributes field/domain state, never assistant text.
+    """
+    validated = _valid_history_anchors(recent_dialogue, max_items=1)
+    anchor = validated[0] if validated else None
+    value = str((anchor or {}).get("value") or "").strip() or None
+    kind = str((anchor or {}).get("kind") or "").strip() or None
+    field = None
+    domains: set[str] = set()
+    ambiguous = False
+    source = "validated_user_semantic_state" if value else None
+
+    for item in reversed(recent_dialogue or []):
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        summary = item.get("planning_summary") or {}
+        user_text = str(item.get("text") or "").strip()
+        grounded = _grounded_summary_anchor_values(
+            summary, user_text=user_text,
+        )
+        if not value:
+            authored = _user_authored_summary_values(
+                summary, user_text=user_text,
+            )
+            if len(authored) > 1:
+                ambiguous = True
+                break
+            candidates = grounded or authored
+            if len(candidates) > 1:
+                ambiguous = True
+                break
+            if len(candidates) == 1:
+                value = candidates[0]
+                vocabulary = name_vocabulary.installed()
+                resolved = vocabulary.resolve(value)
+                kind = vocabulary.kind_of(resolved) if resolved else None
+                source = (
+                    "validated_user_semantic_state"
+                    if grounded else "user_authored_structured_state"
+                )
+            else:
+                break
+        summary_values = _summary_anchor_values(summary)
+        if not any(_same_reference_entity(candidate, value) for candidate in summary_values):
+            continue
+        matching_claim = next((
+            claim for claim in (summary.get("claims") or [])
+            if isinstance(claim, dict)
+            and _same_reference_entity(claim.get("entity"), value)
+        ), None)
+        if matching_claim:
+            field = matching_claim.get("canonical_field")
+        domains = {
+            str(domain) for domain in (summary.get("domains") or [])
+            if str(domain or "").strip()
+        }
+        break
+
+    return {
+        "value": value,
+        "kind": kind,
+        "field": field,
+        "domains": domains,
+        "ambiguous": ambiguous,
+        "source": source,
+    }
 
 
 def _bounded_text(value: Any, max_chars: int) -> str:
@@ -543,6 +696,11 @@ def direct_answer_decision(
     code.  A rejected direct answer simply falls back to the normal pipeline.
     """
     reason = "eligible"
+    answer = _bounded_text(semantic.get("direct_answer"), max_chars)
+    # Project authorship is a benign code-owned identity policy.  It may
+    # override only stale/inherited university context; a university named in
+    # the current question still forces RAG for the documented team details.
+    project_authorship_answer = answer == PROJECT_AUTHORSHIP_SUMMARY
     # A question that names some other university is exactly the case the
     # planner's «outside_university» is for.  Answering «لا توجد معلومات في
     # ملفات الجامعة الإسلامية حول جامعة الأزهر» to a general question was this
@@ -569,13 +727,14 @@ def direct_answer_decision(
         ),
     ) < min_confidence:
         reason = "low_confidence"
-    elif university_context or claims_this_university:
+    elif claims_this_university:
+        reason = "university_context"
+    elif university_context and not project_authorship_answer:
         reason = "university_context"
     elif name_vocabulary.marker_hits(
         question, _DIRECT_HIGH_RISK_OR_LIVE_MARKERS
     ):
         reason = "live_or_high_risk"
-    answer = _bounded_text(semantic.get("direct_answer"), max_chars)
     if reason == "eligible" and not answer:
         reason = "empty_answer"
     return {
@@ -638,6 +797,35 @@ def planner_trace_metadata(
     result["direct_answer_sha256"] = (
         hashlib.sha256(answer.encode("utf-8")).hexdigest() if answer else None
     )
+    slot_contract = result.get("semantic_slot_contract")
+    if isinstance(slot_contract, dict):
+        slot_contract = dict(slot_contract)
+        safe_keys = {
+            "field", "kind", "state_authority", "filters",
+            "unique_count", "completeness_verified", "strategy",
+            "collection_semantics", "source", "source_turn",
+            "operation", "evaluator_version", "index_version",
+            "access_scope_hash", "requires_recompute",
+            "invalidated_by_current_constraints",
+            "authorized_program_count", "evaluated_program_count",
+            "conclusive_program_count", "unevaluated_program_count",
+            "indeterminate_program_count",
+        }
+        for state_key in ("active_result_set", "referenced_result_set"):
+            state = slot_contract.get(state_key)
+            if not isinstance(state, dict):
+                continue
+            safe_state = {
+                key: item for key, item in state.items()
+                if key in safe_keys
+            }
+            members = state.get("members")
+            safe_state["member_count"] = (
+                len(members) if isinstance(members, list)
+                else state.get("unique_count")
+            )
+            slot_contract[state_key] = safe_state
+        result["semantic_slot_contract"] = slot_contract
     if redact_sensitive:
         result["entities"] = {}
         if result.get("standalone_query"):
@@ -700,6 +888,8 @@ def semantic_planning_summary(semantic: dict[str, Any]) -> dict[str, Any]:
         {
             "canonical_field": item.get("canonical_field"),
             "entity": item.get("entity"),
+            "resource_type": item.get("resource_type"),
+            "entity_kind": item.get("entity_kind"),
         }
         for item in (semantic.get("claims") or [])
         if isinstance(item, dict)
@@ -717,6 +907,9 @@ def semantic_planning_summary(semantic: dict[str, Any]) -> dict[str, Any]:
         ]
     summary = {
         "context_mode": semantic.get("context_mode"),
+        "operation": semantic.get("operation"),
+        "reference_target": semantic.get("reference_target"),
+        "reference_confidence": semantic.get("reference_confidence"),
         "domains": list(semantic.get("domains") or []),
         "requested_fields": list(semantic.get("requested_fields") or []),
         "entity_candidates": list(dict.fromkeys(candidates)),
@@ -739,8 +932,11 @@ def merge_planning_summary(
     overlay = dict(semantic or {})
     if not overlay:
         return base
-    for key in ("context_mode", "domains", "requested_fields",
-                "entity_candidates", "claims"):
+    for key in (
+        "context_mode", "operation", "reference_target",
+        "reference_confidence", "domains", "requested_fields",
+        "entity_candidates", "claims",
+    ):
         value = overlay.get(key)
         if value:
             base[key] = value
@@ -752,16 +948,21 @@ _TURN_PLAN_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _TURN_PLAN_CACHE_MAX = 512
 
 
-def turn_plan_key(previous_user_turn: str, question: str) -> str:
+def turn_plan_key(
+    previous_user_turn: str,
+    question: str,
+    access_scope: str = "",
+) -> str:
     """Cache key for one turn, scoped to the turn it follows.
 
-    A guest mints a fresh subject per request (`app.rbac.Principal`), so there
-    is no server-side session to hang this on.  Keying on the normalized
-    (previous turn, current turn) pair means a hit requires the same
-    conversation position, which keeps one visitor's resolution out of
-    another's turn while still surviving the guest's next request.
+    Guests remain stateless on the server, but the browser supplies an opaque
+    conversation-chain namespace which the caller folds into ``access_scope``.
+    The normalized scope precedes the (previous turn, current turn) pair, so a
+    cached structured result set cannot cross RBAC, private-context, or guest
+    conversation boundaries.
     """
     payload = "␟".join((
+        str(access_scope or ""),
         normalize_arabic(str(previous_user_turn or "")),
         normalize_arabic(str(question or "")),
     ))
@@ -845,9 +1046,39 @@ def run_semantic_planner(
 حية أو حديثة، طب/قانون/مال، سياسة وأخبار، أمن، بيانات شخصية، أو أي سؤال يحتاج
 الويب؛ اختر rag أو clarify واترك direct_answer فارغاً.
 
+سؤال المستخدم عمّن طوّر أو صنع أو برمج أو أنشأ أو بنى أو صمّم هذا المساعد أو
+البوت هو استثناء ثابت لهوية المشروع، بأي صياغة عربية أو إنجليزية. اختر له
+scope=outside_university وanswer_mode=direct وdirect_answer_safety=benign_general،
+واكتب direct_answer حرفياً: «__PROJECT_AUTHORSHIP_SUMMARY__». لا تذكر
+OpenAI أو أي شركة أو مزوّد نموذج، ولا تنسب تطوير المساعد إلى النموذج اللغوي.
+إذا كان الدور الحالي إحالة قصيرة عامة مثل «مين هم؟» أو «من هم؟» وكان أحدث
+سؤال مستخدم ذي صلة عن مطوّري المساعد، فهي متابعة لهوية المشروع: أبقِ
+context_mode=followup واختر operation=conversation، وطبّق نفس direct_answer
+الحرفي أعلاه. لا تستنتج من الضمير اسم شركة أو مزوّد النموذج. أما إذا طلب
+المستخدم صراحةً تفاصيل فريق الجامعة بعبارة مثل «مين طورك من الجامعة؟» أو طلب
+أسماءهم أو وسائل التواصل، فاختر scope=university وanswer_mode=rag واترك
+direct_answer فارغاً كي تُسترجع تفاصيل الفريق الموثقة.
+
 حلل كل طلب في السؤال المركب إلى claim مستقل. حافظ على نية الطلب السابق عند
 التصحيح وغيّر الكيان أو القيد فقط. عبارة مثل «هذه الكلية» بعد ذكر كلية الهندسة
 تعني followup، وطلب «كم تخصص» يعني programs + operation=count.
+في الطلب الأكاديمي، «خطة التخصص/البرنامج» أو «الخطة الدراسية» أو «خطة مساق»
+تعني طلب رابط مورد الخطة: ضع requested_fields=["link"] واجعل claim الأساسي
+canonical_field="link"، واترك اسم البرنامج في entities.program عند كون
+المطلوب برنامجاً، وهوية المورد الأكاديمي في claim.entity.
+لا تحوّل ذكر «برنامج/تخصص/خطة» نفسه إلى حقل programs أو documents. إذا طلب
+السائل حقلاً آخر صراحةً فأضفه كـclaim مستقل. لا تطبق هذه القاعدة على خطة
+التسجيل للفصل، أو خطة الجامعة الاستراتيجية، أو أي خطة غير أكاديمية.
+إذا أحال الدور الحالي دلالياً إلى مجموعة أو قائمة موثقة في planning_summary،
+فعيّن reference_target=result_set وحدد العملية من معنى الدور الحالي نفسه:
+طلب عدد عناصرها هو count، وطلب هوياتها أو أسمائها هو list، والسؤال هل توجد
+عناصر مطابقة خارجها هو exhaustiveness. لا ترث عملية الدور السابق إذا غيّر
+المستخدم نوع الطلب الآن، ولا تجعل نص جواب المساعد أو رقماً ورد فيه يحدد العملية.
+إذا لم توجد مجموعة موثقة قابلة للإحالة فلا تخترع مرجعاً؛ اختر clarify عند الحاجة.
+اقرأ الغرض الخطابي بعد تطبيع اختلافات الرسم العربية الشائعة، مثل أشكال الهمزة
+والياء والتاء المربوطة، ولا تجعل اختلاف الرسم وحده يبدّل intent أو operation.
+وجود فعل إجرائي داخل سؤال سببي أو تفضيلي أو مقارن لا يجعله procedure؛ اختر
+procedure فقط عندما يطلب السائل كيفية التنفيذ أو خطواته أو إجراءاته فعلاً.
 عند وجود ضمير مثل «هذه/بهذه/فيها/منها»، افحص أحدث دور user أولاً، وخصوصاً
 planning_summary.entity_candidates وclaims.entity. إذا وجدت كياناً جامعياً
 حديثاً مناسباً فلا تطلب اسمه مجدداً: عيّن context_mode=followup، وانقل الكيان
@@ -873,7 +1104,9 @@ planning_summary.entity_candidates وclaims.entity. إذا وجدت كياناً
     "request": 0.0
   },
   "context_mode": "independent|followup|correction|assistant_reference|ambiguous",
-  "operation": "lookup|count|list|compare|eligibility|procedure|explain|conversation",
+  "operation": "lookup|count|list|exhaustiveness|compare|eligibility|procedure|explain|conversation",
+  "reference_target": "none|entity|concept|result_set",
+  "reference_confidence": 0.0,
   "program_granularity": "main_programs|including_tracks|unspecified",
   "domains": ["fees|admissions|programs|scholarships|procedures|documents|contacts|people|deadlines|account_access|faculties|privacy|general"],
   "requested_fields": ["institution_type|fee|admission_cutoff|branch|requirements|link|contact|date|documents|faculties|programs|source|people|scholarships|scholarship_rate|scholarship_retention|procedures|account_access|general"],
@@ -916,8 +1149,11 @@ planning_summary.entity_candidates وclaims.entity. إذا وجدت كياناً
   }],
   "clarification_question": "سؤال عربي قصير أو null"
 }
-لا تحذف ادعاءً موجوداً في الخطة الحتمية؛ أضف أو صحح أو حسّن الكيان والاستعلام
-فقط عند ثقة واضحة. لا تضع قيمة جواب جامعية داخل refined_query أو claims.
+عامل الخطة الحتمية كمدخل مساعد للحقائق الصريحة والحالة فقط، لا كسلطة على معنى
+السؤال. إذا تعارض intent أو operation أو fields أو claims أو query فيها مع
+قراءتك الواضحة، فأعد قراراً دلالياً متماسكاً ولا تنقل الادعاء المتعارض. حافظ
+على القيم الصريحة المثبتة مثل المعدل والفرع والدرجة، ولا تضع قيمة جواب جامعية
+داخل refined_query أو claims.
 عند operation=compare أعد comparison_entities لكل الأطراف المذكورة صراحةً،
 وأنشئ claim مستقلاً لكل حقل مطلوب ولكل طرف؛ لا تختزل المقارنة إلى الطرف الأخير.
 في عد البرامج: اختر main_programs فقط إذا قال السائل «رئيسية/بدون المسارات»،
@@ -935,6 +1171,9 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
 على صفات الأهلية المذكورة. مثال: «طالب امتياز وابن شهيد في كلية الهندسة»
 يبحث عن منحة الامتياز ومنحة ذوي الشهداء؛ لا يبحث عن «منح كلية الهندسة».
 """
+    system = system.replace(
+        "__PROJECT_AUTHORSHIP_SUMMARY__", PROJECT_AUTHORSHIP_SUMMARY
+    )
     catalog = [
         item for item in (source_catalog or []) if isinstance(item, dict)
     ][:80]
@@ -990,11 +1229,23 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
         deterministic_context_mode = str(
             deterministic_plan.get("context_mode") or "independent"
         )
-        if deterministic_context_mode in _ALLOWED_CONTEXT_MODES:
-            # Context ownership is deterministic.  The semantic planner may
-            # describe a disagreement in trace metadata, but may not open or
-            # close conversation history based on a stochastic classification.
-            context_mode = deterministic_context_mode
+        reference_state = _latest_reference_state(recent_dialogue)
+        recent_anchor = reference_state.get("value")
+        recent_anchor_kind = reference_state.get("kind")
+        recent_anchor_field = reference_state.get("field")
+        recent_anchor_domains = set(reference_state.get("domains") or set())
+        recent_anchor_ambiguous = bool(reference_state.get("ambiguous"))
+        strong_semantic_context = bool(
+            context_mode in _REFERENCE_CONTEXT_MODES
+            and min(
+                overall_confidence,
+                confidence_by_dimension["context"],
+                confidence_by_dimension["entity"],
+            ) >= _semantic_reference_threshold()
+        )
+        strong_semantic_reference = bool(
+            recent_anchor and strong_semantic_context
+        )
         inherited_scope = inherited_outside_scope(
             question=question,
             previous_user_turns=recent_user_turns,
@@ -1008,6 +1259,14 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
         operation = str(parsed.get("operation") or "lookup").strip()
         if operation not in _ALLOWED_OPERATIONS:
             operation = "lookup"
+        reference_target = str(
+            parsed.get("reference_target") or "none"
+        ).strip()
+        if reference_target not in _ALLOWED_REFERENCE_TARGETS:
+            reference_target = "none"
+        reference_confidence = _confidence(
+            parsed.get("reference_confidence", overall_confidence)
+        )
         program_granularity = str(
             parsed.get("program_granularity") or "unspecified"
         ).strip()
@@ -1028,16 +1287,10 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             if isinstance(item, dict)
             and str(item.get("canonical_field") or "") in _ALLOWED_FIELDS
         ))
-        closed_request_schema = bool(
-            deterministic_claim_fields
-            and not deterministic_plan.get("unresolved_clauses")
-            and not deterministic_plan.get("requires_clarification")
-            and "general" not in deterministic_claim_fields
-        )
-        if closed_request_schema:
-            # A clear deterministic request owns what must be answered.  The
-            # semantic model may refine retrieval for those fields but cannot
-            # expand «ما المنح؟» into unasked rate/retention/link obligations.
+        if not requested_fields:
+            # A missing semantic field list may use the deterministic parse as
+            # a fallback.  A non-empty semantic list is language meaning and
+            # must not be replaced by an older keyword interpretation.
             requested_fields = deterministic_claim_fields
 
         comparison_entities: list[str] = []
@@ -1075,6 +1328,11 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             "followup", "correction", "assistant_reference",
         }:
             grounding_texts.extend(recent_user_turns[-4:])
+        elif strong_semantic_reference and recent_anchor:
+            # The anchor is validated state derived from a prior user turn,
+            # not assistant prose.  It is sufficient grounding even when the
+            # lexical deterministic parser labels the current turn independent.
+            grounding_texts.append(str(recent_anchor))
         entities = ground_semantic_entities(
             parsed.get("entities") or {},
             reference_texts=grounding_texts,
@@ -1137,13 +1395,15 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                     metadata_filters[key] = bounded
 
         claims = []
-        for item in parsed.get("claims") or []:
+        raw_claim_items = [
+            item for item in (parsed.get("claims") or [])
+            if isinstance(item, dict)
+        ]
+        for item in raw_claim_items:
             if not isinstance(item, dict):
                 continue
             field_name = str(item.get("canonical_field") or "")
             if field_name not in _ALLOWED_FIELDS:
-                continue
-            if closed_request_schema and field_name not in requested_fields:
                 continue
             raw_claim_entity = (
                 _bounded_text(item.get("entity"), 160)
@@ -1169,9 +1429,16 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 granularity=program_granularity,
                 max_chars=600,
             )
-            if raw_claim_entity and not grounded_claim_entity:
-                # Do not let the same invented entity survive through the
-                # free-text query channel after being rejected as metadata.
+            if (
+                raw_claim_entity
+                and not grounded_claim_entity
+                and normalize_arabic(raw_claim_entity) in normalize_arabic(
+                    refined_query
+                )
+            ):
+                # Reject only the contaminated query dimension.  An unrelated
+                # semantic refinement remains valid when one entity slot fails
+                # corpus/history validation.
                 refined_query = question
             claims.append({
                 "surface_text": _bounded_text(item.get("surface_text"), 500),
@@ -1183,6 +1450,48 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 "confidence": _confidence(item.get("confidence")),
                 "refined_query": refined_query,
             })
+        if not claims and requested_fields and len(raw_claim_items) == 1:
+            # Some JSON-mode models copy the schema's pipe-separated enum into
+            # one canonical_field instead of returning one claim per field.
+            # The independently validated requested_fields still preserve the
+            # intended claim set, so expand only that exact malformed shape.
+            template = raw_claim_items[0]
+            combined_fields = {
+                value.strip()
+                for value in str(template.get("canonical_field") or "").split("|")
+                if value.strip() in _ALLOWED_FIELDS
+            }
+            if set(requested_fields).issubset(combined_fields):
+                raw_claim_entity = (
+                    _bounded_text(template.get("entity"), 160)
+                    if template.get("entity") not in (None, "") else None
+                )
+                grounded_claim_entity = (
+                    raw_claim_entity
+                    if raw_claim_entity
+                    and semantic_entity_is_grounded(
+                        raw_claim_entity, grounding_texts
+                    )
+                    else None
+                )
+                refined_query = _preserve_program_granularity(
+                    template.get("refined_query"),
+                    question=question,
+                    granularity=program_granularity,
+                    max_chars=600,
+                )
+                claims = [{
+                    "surface_text": _bounded_text(
+                        template.get("surface_text") or question, 500
+                    ),
+                    "canonical_field": field_name,
+                    "entity": grounded_claim_entity,
+                    "answer_type": _bounded_text(
+                        template.get("answer_type") or "text", 60
+                    ),
+                    "confidence": _confidence(template.get("confidence")),
+                    "refined_query": refined_query,
+                } for field_name in requested_fields]
         if operation == "compare" and len(comparison_entities) >= 2:
             fields_to_expand = list(dict.fromkeys(
                 [
@@ -1191,19 +1500,40 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 ]
                 or [item["canonical_field"] for item in claims]
             ))
-            templates = {
-                field_name: next((
-                    item for item in claims
-                    if item["canonical_field"] == field_name
-                ), None)
-                for field_name in fields_to_expand
-            }
             expanded_claims = []
             for field_name in fields_to_expand:
-                template = templates.get(field_name) or {}
-                for entity in comparison_entities:
+                field_templates = [
+                    item for item in claims
+                    if item["canonical_field"] == field_name
+                ]
+                for entity_index, entity in enumerate(comparison_entities):
+                    template = next((
+                        item for item in field_templates
+                        if item.get("entity")
+                        and normalize_arabic(str(item["entity"]))
+                        == normalize_arabic(entity)
+                    ), None)
+                    if template is None and field_templates:
+                        template = field_templates[
+                            min(entity_index, len(field_templates) - 1)
+                        ]
+                    template = template or {}
+                    refined_query = _bounded_text(
+                        template.get("refined_query")
+                        or parsed.get("standalone_query")
+                        or question,
+                        600,
+                    )
+                    if normalize_arabic(entity) not in normalize_arabic(
+                        refined_query
+                    ):
+                        refined_query = _bounded_text(
+                            f"{refined_query} — {entity}", 600
+                        )
                     expanded_claims.append({
-                        "surface_text": _bounded_text(question, 500),
+                        "surface_text": _bounded_text(
+                            template.get("surface_text") or question, 500
+                        ),
                         "canonical_field": field_name,
                         "entity": entity,
                         "answer_type": _bounded_text(
@@ -1212,9 +1542,7 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                         "confidence": max(
                             _confidence(template.get("confidence")), 0.9
                         ),
-                        "refined_query": _bounded_text(
-                            f"{question} — {entity}", 600
-                        ),
+                        "refined_query": refined_query,
                     })
             if expanded_claims:
                 claims = expanded_claims
@@ -1261,40 +1589,6 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 )
                 entities[switch_key] = switch_entity
                 topic_switch = True
-
-        recent_anchor = None
-        recent_anchor_field = None
-        recent_anchor_domains: set[str] = set()
-        for dialogue_item in reversed(recent_dialogue or []):
-            if not isinstance(dialogue_item, dict):
-                continue
-            if dialogue_item.get("role") != "user":
-                continue
-            summary = dialogue_item.get("planning_summary") or {}
-            anchors = list(dict.fromkeys(
-                str(value).strip()
-                for value in (summary.get("entity_candidates") or [])
-                if str(value).strip()
-            ))
-            if not anchors:
-                continue
-            if len(anchors) > 1:
-                # Newest resolved turn wins, and an ambiguous one ends the
-                # scan.  Skipping past it to reach an older, unambiguous turn
-                # is how a follow-up came back answered about a topic the user
-                # had already left two turns ago.
-                break
-            recent_anchor = anchors[0]
-            matching_claim = next((
-                item for item in (summary.get("claims") or [])
-                if str(item.get("entity") or "").strip() == recent_anchor
-            ), None)
-            if matching_claim:
-                recent_anchor_field = matching_claim.get("canonical_field")
-            recent_anchor_domains = {
-                str(value) for value in (summary.get("domains") or [])
-            }
-            break
 
         if topic_switch:
             # The subject came out of this turn's own words, so the planner's
@@ -1348,11 +1642,6 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                     })
 
         explicit_correction = query_rewrite.is_correction(question)
-        if recent_anchor and explicit_correction:
-            # «لا، أريد كلية العلوم» تصحيح بنيوي مؤكد حتى لو وصفه النموذج
-            # بأنه followup. الكيان الجديد نفسه يبقى من نص المستخدم أدناه.
-            context_mode = "correction"
-
         generic_replacement_tokens = _GENERIC_ENTITY_TOKENS
         explicit_replacement_entity = False
         if explicit_correction:
@@ -1365,20 +1654,57 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 if value and informative_tokens:
                     explicit_replacement_entity = True
                     break
-
-        reference_dependency = bool(
+        if (
             recent_anchor
-            # A turn that named its own new subject is not a reference to the
-            # old one, whatever grammatical hook it also carries.
-            and not topic_switch
+            and explicit_correction
+            and explicit_replacement_entity
+        ):
+            # A correction marker alone is only a lexical guess.  It may
+            # override a coherent semantic follow-up only when this turn also
+            # supplies the replacement academic entity explicitly.
+            context_mode = "correction"
+
+        vocabulary = name_vocabulary.installed()
+        current_subject = vocabulary.official_name_in(question)
+        if not current_subject:
+            current_subject = next((
+                str(entities.get(key) or "").strip()
+                for key in ("faculty", "program", "department", "person_role")
+                if str(entities.get(key) or "").strip()
+                and semantic_entity_is_grounded(entities.get(key), [question])
+            ), None)
+        explicit_new_topic = bool(
+            recent_anchor
+            and current_subject
+            and not _same_reference_entity(current_subject, recent_anchor)
+        )
+        blocked_old_anchor = bool(
+            topic_switch
+            or explicit_new_topic
+            or (explicit_correction and explicit_replacement_entity)
+        )
+        semantic_reference_dependency = bool(
+            recent_anchor
+            and strong_semantic_context
+            and not blocked_old_anchor
+        )
+        deterministic_reference_dependency = bool(
+            recent_anchor
+            and not blocked_old_anchor
             and deterministic_context_mode in {
                 "followup", "correction", "assistant_reference",
             }
             and query_rewrite.needs_history_context(question)
-            # A correction that names its replacement entity must not be
-            # overwritten by the old anchor. An elliptical correction such
-            # as «مش المسارات؛ بدي الرئيسية فقط» still needs that anchor.
-            and not (explicit_correction and explicit_replacement_entity)
+        )
+        reference_dependency = bool(
+            semantic_reference_dependency
+            or deterministic_reference_dependency
+        )
+        ambiguous_reference = bool(
+            recent_anchor_ambiguous
+            and not recent_anchor
+            and strong_semantic_context
+            and not current_subject
         )
         if reference_dependency:
             # This is a structural repair, not an inferred university fact:
@@ -1407,8 +1733,10 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 confidence_by_dimension["entity"], 0.98
             )
             anchor_norm = normalize_arabic(recent_anchor)
-            if recent_anchor_field == "people":
+            if recent_anchor_kind == "person_role" or recent_anchor_field == "people":
                 anchor_key = "person_role"
+            elif recent_anchor_kind in {"faculty", "program", "department"}:
+                anchor_key = recent_anchor_kind
             elif (
                 "كليه" in anchor_norm
                 or "كليه" in normalize_arabic(question)
@@ -1438,10 +1766,13 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 for key in ("faculty", "program", "department")
             )
             and context_mode in {"followup", "correction"}
+            and not blocked_old_anchor
         ):
             anchor_norm = normalize_arabic(recent_anchor)
-            if recent_anchor_field == "people":
+            if recent_anchor_kind == "person_role" or recent_anchor_field == "people":
                 entities["person_role"] = recent_anchor
+            elif recent_anchor_kind in {"faculty", "program", "department"}:
+                entities[recent_anchor_kind] = recent_anchor
             elif (
                 "كليه" in anchor_norm
                 or "كليه" in normalize_arabic(question)
@@ -1486,8 +1817,17 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             and direct_safety == "benign_general"
         ):
             direct_answer = ""
+        if ambiguous_reference:
+            decision = "clarify"
+            context_mode = "ambiguous"
+            for key in _TEXTUAL_ENTITY_KEYS:
+                entities.pop(key, None)
+            for item in claims:
+                item["entity"] = None
         needs_clarification = bool(
-            parsed.get("needs_clarification") or decision == "clarify"
+            parsed.get("needs_clarification")
+            or decision == "clarify"
+            or ambiguous_reference
         )
         if reference_dependency or topic_switch:
             needs_clarification = False
@@ -1496,6 +1836,8 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             for value in (parsed.get("unresolved_clauses") or [])
             if _bounded_text(value, 500)
         ]
+        if ambiguous_reference and question not in unresolved_clauses:
+            unresolved_clauses.append(_bounded_text(question, 500))
         if topic_switch:
             # Live, this list held the whole question verbatim while the
             # subject was sitting in plain sight inside it.  One open clause is
@@ -1507,12 +1849,44 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
                 value for value in unresolved_clauses
                 if normalize_arabic(value) != question_norm
             ]
-        # The deterministic rewriter owns the online retrieval query.  Keeping
-        # this value stable prevents planner temperature/model variance from
-        # changing top-k, while semantic claims and source hints remain soft.
-        standalone_query = _bounded_text(
-            deterministic_plan.get("standalone_query") or question,
-            1200,
+        raw_entities = canonicalize_semantic_entities(
+            parsed.get("entities") or {}
+        )
+        rejected_academic_entities = {
+            key: raw_entities[key]
+            for key in _TEXTUAL_ENTITY_KEYS
+            if raw_entities.get(key)
+            and not _same_reference_entity(
+                raw_entities[key], entities.get(key)
+            )
+        }
+        if (
+            rejected_academic_entities
+            and context_mode in _REFERENCE_CONTEXT_MODES
+            and not recent_anchor
+            and not current_subject
+        ):
+            # Here the rejected identity was the only alleged dependency.
+            # With no validated user/state anchor, retaining follow-up would
+            # keep a reference to nowhere.  A valid anchor never reaches this
+            # branch, so entity failure cannot veto a real semantic link.
+            context_mode = "independent"
+        # The winning semantic reading owns retrieval meaning.  Corpus/entity
+        # validation rejects only a contaminated dimension; it must not erase
+        # an unrelated semantic query, context reading, operation, or field.
+        semantic_query = parsed.get("standalone_query")
+        query_has_rejected_entity = any(
+            normalize_arabic(str(value))
+            in normalize_arabic(str(semantic_query or ""))
+            for value in rejected_academic_entities.values()
+        )
+        if query_has_rejected_entity or scholarship_request or ambiguous_reference:
+            semantic_query = question
+        standalone_query = _preserve_program_granularity(
+            semantic_query or question,
+            question=question,
+            granularity=program_granularity,
+            max_chars=1200,
         )
         if (
             reference_dependency
@@ -1536,6 +1910,8 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             "confidence_by_dimension": confidence_by_dimension,
             "context_mode": context_mode,
             "operation": operation,
+            "reference_target": reference_target,
+            "reference_confidence": reference_confidence,
             "program_granularity": program_granularity,
             "domains": domains,
             "requested_fields": requested_fields,
@@ -1583,6 +1959,8 @@ claims[].entity وmetadata_filters.faculty/program فارغين، وركّز ref
             },
             "context_mode": None,
             "operation": None,
+            "reference_target": "none",
+            "reference_confidence": 0.0,
             "program_granularity": "unspecified",
             "domains": [],
             "requested_fields": [],

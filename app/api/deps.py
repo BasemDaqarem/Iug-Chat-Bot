@@ -36,8 +36,6 @@ def reset_rate_limits() -> None:
 def get_bot(request: Request) -> IUGChatbot:
     bot = getattr(request.app.state, "bot", None)
     if bot is None:
-        # Startup failed (e.g. MongoDB unreachable) — surface a clean 503
-        # instead of an AttributeError from a half-initialized app.
         raise ServiceUnavailableError("الخدمة لم تكتمل تهيئتها بعد — حاول لاحقاً.")
     return bot
 
@@ -53,11 +51,6 @@ def get_current_principal(request: Request) -> Principal:
     except InvalidTokenError as exc:
         raise UnauthorizedError(exc.message)
 
-    # Production/dev applications backed by the real chatbot validate the
-    # account on every protected request.  This makes password resets, role
-    # changes, account suspension, and "end sessions" effective across all
-    # workers instead of relying only on an in-process revocation map.
-    # Injected test bots deliberately skip Mongo so API unit tests stay pure.
     if getattr(request.app.state, "verify_account_tokens", True):
         try:
             account = auth.find_account(principal.subject)
@@ -108,8 +101,6 @@ def require_admin_role(request: Request) -> Principal:
 
 
 def rate_limited_student(request: Request) -> str:
-    """Authenticated student id, additionally rate-limited per student. Used by
-    the chat endpoints so one student can't hammer the LLM/embeddings."""
     student_id = get_current_student(request)
     allowed, retry = _chat_limiter.check(f"chat:{student_id}")
     if not allowed:
@@ -120,8 +111,6 @@ def rate_limited_student(request: Request) -> str:
 
 
 def rate_limited_principal(request: Request) -> Principal:
-    """Authenticated principal (any role), rate-limited per subject — the
-    role-aware twin of rate_limited_student for the Principal chat routes."""
     principal = get_current_principal(request)
     allowed, retry = _chat_limiter.check(f"chat:{principal.subject}")
     if not allowed:
@@ -132,8 +121,6 @@ def rate_limited_principal(request: Request) -> Principal:
 
 
 def guest_chat_rate_limit(request: Request) -> None:
-    """The guest chat route has no token to key on, so throttle by client IP —
-    otherwise an anonymous caller could hammer the LLM/embeddings for free."""
     ip = request.client.host if request.client else "unknown"
     allowed, retry = _chat_limiter.check(f"chat-ip:{ip}")
     if not allowed:
@@ -143,7 +130,6 @@ def guest_chat_rate_limit(request: Request) -> None:
 
 
 def login_rate_limit(request: Request) -> None:
-    """Throttle login/registration by client IP to blunt brute-force attempts."""
     ip = request.client.host if request.client else "unknown"
     allowed, retry = _login_limiter.check(f"login:{ip}")
     if not allowed:
@@ -153,14 +139,7 @@ def login_rate_limit(request: Request) -> None:
 
 
 def require_admin(request: Request) -> None:
-    """Compatibility gate for the legacy file endpoints.
-
-    New admin APIs use the JWT role. The old X-Admin-Key path remains so
-    existing deployments and clients do not break during migration.
-    """
-    # A valid session is mandatory even on the transitional X-Admin-Key path.
-    # The key only supplements a non-admin JWT for legacy clients; it is never
-    # an anonymous bearer credential by itself.
+    """Compatibility gate for the legacy file endpoints."""
     principal = get_current_principal(request)
     if principal.role == Role.ADMIN:
         account = getattr(request.state, "auth_account", None)
@@ -171,6 +150,5 @@ def require_admin(request: Request) -> None:
             )
         return
     provided = request.headers.get("X-Admin-Key", "")
-    # مقارنة ثابتة الزمن — المفتاح بوابة صلاحيات كاملة ولا يصح كشفه بقياس التوقيت.
     if not config.ADMIN_API_KEY or not hmac.compare_digest(provided, config.ADMIN_API_KEY):
         raise ForbiddenError("عملية إدارية — تتطلب مفتاح إدارة صحيحاً (X-Admin-Key).")

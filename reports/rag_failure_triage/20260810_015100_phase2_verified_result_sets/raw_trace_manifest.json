@@ -1,0 +1,55 @@
+{
+  "case_id": "phase2_verified_result_sets",
+  "created_at": "2026-08-10T01:59:00+03:00",
+  "branch": "agent/semantic-authority-diagnostics-copy",
+  "final_code_commit": "6a28f77f37dd0c0135dc3030d1963ceda676ac92",
+  "final_validation_commit": "0b78b6e58c05c238b804f07ab5407b479231de70",
+  "sources": [
+    {
+      "kind": "phase_prompt",
+      "path": "C:\\Users\\Mahmoud\\.codex\\attachments\\c5ae0896-150a-4d1a-97f5-55ba4946fa34\\pasted-text.txt",
+      "sha256": "d00aa97dbfb162fe61733f3ca833eeb90899648fe7e14601b709b6c4010fd3c8"
+    },
+    {
+      "kind": "user_supplied_trace_log",
+      "path": "C:\\Users\\Mahmoud\\.codex\\attachments\\9a13972b-f637-49ad-ad1c-16a3a42c5743\\pasted-text.txt",
+      "sha256": "e5604e04cbd8d6cfbcabde1be621dda8040de9a3a57c109615806c1c59e05e"
+    },
+    {
+      "kind": "render_live_deployment",
+      "service": "Final-Iug-Chat-Bot",
+      "service_id": "srv-d9r21g710e5c73ah1irg",
+      "workspace_id": "tea-d8g3bfm47okc73eufacg",
+      "deploy_id": "dep-d9sgb20u01pc73e6emkg",
+      "commit": "0b78b6e58c05c238b804f07ab5407b479231de70",
+      "status": "live"
+    },
+    {
+      "kind": "render_production_trace_ids",
+      "trace_ids": [
+        "9d1a359d0fc74469a03fe42e456add2f",
+        "e3da3f21dcd644ac86292fc2da0a07b3",
+        "6715047bfa134ae99742ceef187ca091",
+        "fdd6609fc72d482e903d86f10666f5a5",
+        "67c538016c4b4612a0692048d1a3a239",
+        "c8bf6008520f43c4ac95a22835b4d7a8",
+        "829bb839871d4c7bb65b66c664d85c61"
+      ],
+      "raw_copy_committed": false,
+      "reason": "Render logs were inspected through the connector; only privacy-safe structural assertions and timings are stored here."
+    }
+  ],
+  "runtime": {
+    "url": "https://final-iug-chat-bot.onrender.com",
+    "pipeline_version": "stable-single-pass-rag-v10",
+    "index_version": "df202d5024f53346747419b1dfc901567199e2693af127a1c8b9833f147363e4",
+    "dense_index_collections_ready": 13,
+    "dense_index_chunks_ready": 642
+  },
+  "privacy": {
+    "raw_answers_committed": false,
+    "verified_member_lists_committed": false,
+    "trace_members_redacted": true,
+    "stored_fields": "trace IDs, deployment metadata, counts, constraint outcomes, timing, and hashes"
+  }
+}

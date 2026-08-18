@@ -18,10 +18,12 @@ from typing import Iterable
 # ويُعدّ في الوقت نفسه دليلاً موثوقاً لحرّاس التحقق كي لا تُرفض عناوين
 # الفريق بوصفها بريداً ملفَّقاً (فهي ليست في قاعدة معرفة الجامعة).
 # أي تعديل على أسماء الفريق يحدث هنا وحده.
+PROJECT_AUTHORSHIP_SUMMARY = "فريق تقني من مهندسي الجامعة الإسلامية"
+
 PROJECT_TEAM = (
     {"name": "المهندس باسم حمدي دقارم", "email": "basemdaqarem1@gmail.com"},
     {"name": "المهندس نزار يوسف القرم", "email": "nizaryousef01@gmail.com"},
-    {"name": "المهندس عبد الله شحادة", "email": None},
+    {"name": "المهندس عبد الله شحادة", "email": "AbdullahShehada03@gmail.com"},
 )
 
 PROJECT_CREDITS = "\n".join([
@@ -139,7 +141,15 @@ def build_system_prompt(ctx: PromptContext) -> str:
     evidence = (ctx.evidence or "").strip()
     parts.append(
         "\n────────────────────────────────────────\n"
-        + (evidence if evidence else "لا توجد أدلة جامعية مباشرة لهذا السؤال.")
+        + (
+            evidence
+            if evidence
+            else (
+                "لم تصل إلى هذا الدور أدلة جامعية مباشرة قابلة للاستخدام. "
+                "هذا لا يثبت أن المعلومة غير موجودة؛ تجنّب النفي القطعي "
+                "ووضّح حدود التحقق."
+            )
+        )
         + "\n────────────────────────────────────────"
     )
     parts.append(_section("حالة الحوار الحالية", ctx.conversation_frame))

@@ -27,6 +27,7 @@ from __future__ import annotations
 import re
 import threading
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 
 from app.text_norm import normalize_arabic
 
@@ -96,8 +97,20 @@ class NameVocabulary:
     """A resolver over one loaded corpus.  Empty means «behave as before»."""
 
     canonical_by_surface: dict[str, str] = field(default_factory=dict)
+    canonical_by_kind_surface: dict[str, dict[str, str]] = field(
+        default_factory=dict
+    )
     kind_by_canonical: dict[str, str] = field(default_factory=dict)
     spellings_by_canonical: dict[str, list[str]] = field(default_factory=dict)
+    spellings_by_kind_canonical: dict[str, dict[str, list[str]]] = field(
+        default_factory=dict
+    )
+    parent_faculties_by_program: dict[str, list[str]] = field(
+        default_factory=dict
+    )
+    programs_by_faculty_degree: dict[str, dict[str, list[str]]] = field(
+        default_factory=dict
+    )
     host_institution: str | None = None
     _by_length: list[tuple[int, str, str]] = field(default_factory=list)
     _max_tokens: int = 1
@@ -188,6 +201,33 @@ class NameVocabulary:
         spellings = self.spellings_by_canonical.get(canonical) or []
         return spellings[0] if spellings else canonical
 
+    def official_name_as(self, surface: object, kind: str) -> str | None:
+        """The records' spelling for a surface within one entity kind."""
+        canonical = self.resolve_as(surface, kind)
+        if not canonical:
+            return None
+        spellings = (
+            self.spellings_by_kind_canonical.get(str(kind), {}).get(canonical)
+            or []
+        )
+        return spellings[0] if spellings else canonical
+
+    def official_name_in_as(self, text: object, kind: str) -> str | None:
+        """The longest typed name in a span, in its stored spelling.
+
+        Faculty and programme rows may deliberately share a short surface.
+        A typed caller must not inherit whichever spelling happened to be
+        observed first for the other kind.
+        """
+        canonical = self.longest_name_in_as(text, kind)
+        if not canonical:
+            return None
+        spellings = (
+            self.spellings_by_kind_canonical.get(str(kind), {}).get(canonical)
+            or []
+        )
+        return spellings[0] if spellings else canonical
+
     def spellings_of(self, canonical: object) -> list[str]:
         """Every spelling the records themselves use for one name.
 
@@ -196,6 +236,264 @@ class NameVocabulary:
         the other half.  A filter built from this list matches both.
         """
         return list(self.spellings_by_canonical.get(_key(canonical), ()))
+
+    def spellings_of_as(self, canonical: object, kind: str) -> list[str]:
+        """Every records-backed spelling for one canonical name and kind."""
+        resolved = self.resolve_as(canonical, kind) or _key(canonical)
+        return list(
+            self.spellings_by_kind_canonical.get(str(kind), {}).get(
+                resolved, ()
+            )
+        )
+
+    def parent_faculties_of(self, program: object) -> list[str]:
+        """Corpus-backed parent faculties for one canonical programme.
+
+        The relation is learned only from records that declare both
+        ``scope.program`` and ``scope.faculty`` (or their data equivalents).
+        Returning the records' display spelling lets evidence binding follow a
+        real parent record without changing the Semantic programme entity into
+        a faculty.
+        """
+        canonical = self.resolve_as(program, "program") or _key(program)
+        parents = self.parent_faculties_by_program.get(canonical, ())
+        result: list[str] = []
+        for parent in parents:
+            spellings = (
+                self.spellings_by_kind_canonical
+                .get("faculty", {})
+                .get(parent, ())
+            )
+            result.append(spellings[0] if spellings else parent)
+        return result
+
+    def programs_of_faculty(
+        self, faculty: object, degree: object = None
+    ) -> list[str]:
+        """Corpus-backed child programmes, optionally within one degree."""
+        canonical = self.resolve_as(faculty, "faculty") or _key(faculty)
+        if degree not in (None, ""):
+            aliases = {
+                "bachelor": {"bachelor", "بكالوريوس"},
+                "masters": {"masters", "master", "ماجستير"},
+                "phd": {"phd", "دكتوراه"},
+                "diploma": {"diploma", "دبلوم"},
+            }
+            degree_key = _key(degree)
+            wanted = aliases.get(degree_key, {degree_key})
+            programs = list(dict.fromkeys(
+                program
+                for key, values in self.programs_by_faculty_degree.get(
+                    canonical, {}
+                ).items()
+                if key in wanted
+                for program in values
+            ))
+        else:
+            programs = [
+                program
+                for program, parents in self.parent_faculties_by_program.items()
+                if canonical in parents
+            ]
+        result: list[str] = []
+        for program in programs:
+            spellings = (
+                self.spellings_by_kind_canonical
+                .get("program", {})
+                .get(program, ())
+            )
+            result.append(spellings[0] if spellings else program)
+        return result
+
+    def unique_program_in_scope(
+        self, surface: object, *, faculty: object, degree: object,
+    ) -> str | None:
+        """Resolve a spelling variant inside one unambiguous degree scope.
+
+        Semantic models sometimes omit Arabic definite articles (for example
+        ``هندسة معمارية`` for ``الهندسة المعمارية (عام)``).  Treating that as
+        a global alias is unsafe when bachelor and postgraduate programmes, or
+        sibling variants, share the same lexical core.  The degree is required;
+        a validated faculty narrows it further when present.  Exactly one
+        corpus child must match after removing articles and a trailing category
+        marker.
+        """
+        if not str(degree or "").strip():
+            return None
+        wanted = _articleless_program_key(surface)
+        if not wanted:
+            return None
+        matches: list[str] = []
+        faculties = (
+            [faculty]
+            if str(faculty or "").strip()
+            else [
+                spellings[0] if spellings else canonical
+                for canonical, spellings in self.spellings_by_kind_canonical
+                .get("faculty", {}).items()
+            ]
+        )
+        for scoped_faculty in faculties:
+            for program in self.programs_of_faculty(scoped_faculty, degree):
+                if _articleless_program_key(program) != wanted:
+                    continue
+                canonical = self.resolve_as(program, "program") or _key(program)
+                if canonical not in matches:
+                    matches.append(canonical)
+        if len(matches) != 1:
+            return None
+        spellings = (
+            self.spellings_by_kind_canonical.get("program", {}).get(
+                matches[0], ()
+            )
+        )
+        return spellings[0] if spellings else matches[0]
+
+    def unique_program_fragment_in_scope(
+        self, surface: object, *, faculty: object = None, degree: object,
+    ) -> str | None:
+        """Resolve a shortened programme name only inside an academic scope.
+
+        This is intentionally stricter than the ordinary name recogniser and
+        exists for resource requests such as ``خطة الطب``.  A whole-token
+        fragment must identify exactly one corpus programme.  The sole
+        multi-match exception is a records-backed programme family with one
+        explicit ``(عام)`` parent and slash-delimited child variants; in that
+        case the parent is the unqualified programme.  Other variants remain
+        ambiguous, so a language track can never lend its link to another.
+        """
+        if not str(degree or "").strip():
+            return None
+        wanted_tokens = _articleless_program_key(surface).split()
+        if not wanted_tokens:
+            return None
+
+        candidates: list[tuple[str, str]] = []
+        faculties = (
+            [faculty]
+            if str(faculty or "").strip()
+            else [
+                spellings[0] if spellings else canonical
+                for canonical, spellings in self.spellings_by_kind_canonical
+                .get("faculty", {}).items()
+            ]
+        )
+        for scoped_faculty in faculties:
+            for program in self.programs_of_faculty(scoped_faculty, degree):
+                canonical = self.resolve_as(program, "program") or _key(program)
+                if any(existing == canonical for existing, _ in candidates):
+                    continue
+                program_tokens = _articleless_program_key(program).split()
+                width = len(wanted_tokens)
+                if not any(
+                    program_tokens[index:index + width] == wanted_tokens
+                    for index in range(len(program_tokens) - width + 1)
+                ):
+                    continue
+                spellings = (
+                    self.spellings_by_kind_canonical.get("program", {}).get(
+                        canonical, ()
+                    )
+                )
+                candidates.append((
+                    canonical, spellings[0] if spellings else program,
+                ))
+
+        if len(candidates) == 1:
+            return candidates[0][1]
+        # One word is too weak to choose a parent from a programme family.
+        if len(wanted_tokens) < 2:
+            return None
+        general = [
+            item for item in candidates
+            if re.search(r"\(\s*عام\s*\)\s*$", item[1])
+        ]
+        if len(general) != 1:
+            return None
+        general_name = general[0][1]
+        general_base = re.sub(
+            r"\s*\(\s*عام\s*\)\s*$", "", general_name,
+        ).strip()
+        general_key = _articleless_program_key(general_base)
+        if not general_key:
+            return None
+        children = [item for item in candidates if item != general[0]]
+        if not children or not all(
+            "/" in display
+            and _articleless_program_key(display.split("/", 1)[0]) == general_key
+            for _canonical, display in children
+        ):
+            return None
+        return general_name
+
+    def unique_program_approximate_in_scope(
+        self, surface: object, *, faculty: object = None, degree: object,
+        min_similarity: float = 0.82, min_margin: float = 0.06,
+    ) -> str | None:
+        """Resolve one conservative colloquial spelling inside a typed scope.
+
+        Exact names and whole-token fragments must be attempted first.  This
+        resource-only path requires two words, a shared programme word, one
+        uniquely best corpus programme, and a clear score margin.  It accepts
+        derivational wording such as ``هندسة الكهرباء`` for ``الهندسة
+        الكهربائية`` without creating a global alias or mixing variants.
+        """
+        if not str(degree or "").strip():
+            return None
+        wanted = _articleless_program_key(surface)
+        wanted_tokens = wanted.split()
+        if len(wanted_tokens) < 2:
+            return None
+
+        candidates: list[tuple[float, str, str]] = []
+        faculties = (
+            [faculty]
+            if str(faculty or "").strip()
+            else [
+                spellings[0] if spellings else canonical
+                for canonical, spellings in self.spellings_by_kind_canonical
+                .get("faculty", {}).items()
+            ]
+        )
+        seen: set[str] = set()
+        for scoped_faculty in faculties:
+            for program in self.programs_of_faculty(scoped_faculty, degree):
+                canonical = self.resolve_as(program, "program") or _key(program)
+                if canonical in seen:
+                    continue
+                seen.add(canonical)
+                candidate = _articleless_program_key(program)
+                candidate_tokens = candidate.split()
+                if not candidate_tokens:
+                    continue
+                if (
+                    wanted_tokens[0] != candidate_tokens[0]
+                    and not set(wanted_tokens).intersection(candidate_tokens)
+                ):
+                    continue
+                score = SequenceMatcher(None, wanted, candidate).ratio()
+                if score < min_similarity:
+                    continue
+                spellings = (
+                    self.spellings_by_kind_canonical.get("program", {}).get(
+                        canonical, ()
+                    )
+                )
+                candidates.append((
+                    score,
+                    canonical,
+                    spellings[0] if spellings else program,
+                ))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if not candidates:
+            return None
+        if (
+            len(candidates) > 1
+            and candidates[0][0] - candidates[1][0] < min_margin
+        ):
+            return None
+        return candidates[0][2]
 
     def resolve(self, surface: object) -> str | None:
         """The official name for a surface form, or None when unrecognised."""
@@ -213,6 +511,47 @@ class NameVocabulary:
     def kind_of(self, canonical: object) -> str | None:
         """``faculty`` or ``program`` for a canonical name."""
         return self.kind_by_canonical.get(_key(canonical))
+
+    def resolve_as(self, surface: object, kind: str) -> str | None:
+        """Resolve a surface only within one academic entity kind.
+
+        A spelling such as ``IT`` may name both a faculty and a programme in
+        the corpus.  The untyped resolver keeps its compatibility behaviour,
+        while callers with an explicit wording cue can avoid whichever kind
+        happened to be declared first during ingestion.
+        """
+        mapping = self.canonical_by_kind_surface.get(str(kind), {})
+        key = _key(surface)
+        if not key or not mapping:
+            return None
+        found = mapping.get(key)
+        if found:
+            return found
+        bare = _FACULTY_PREFIX_RE.sub("", key).strip()
+        if bare and bare != key:
+            return mapping.get(bare)
+        return mapping.get(f"كليه {key}")
+
+    def longest_name_in_as(self, text: object, kind: str) -> str | None:
+        """Return the longest corpus name in ``text`` for one entity kind."""
+        mapping = self.canonical_by_kind_surface.get(str(kind), {})
+        tokens = _key(text).split()
+        if not tokens or not mapping:
+            return None
+        best: str | None = None
+        best_length = 0
+        span = max(1, self._max_tokens)
+        for start, head in enumerate(tokens):
+            heads = _declitic_forms(head)
+            stop = min(len(tokens), start + span)
+            for end in range(stop, start, -1):
+                tail = tokens[start + 1 : end]
+                for candidate_head in heads:
+                    phrase = " ".join([candidate_head, *tail])
+                    canonical = mapping.get(phrase)
+                    if canonical and len(phrase) > best_length:
+                        best, best_length = canonical, len(phrase)
+        return best
 
     def longest_name_in(self, text: object) -> str | None:
         """The longest official name contained in a span of user words.
@@ -366,6 +705,15 @@ def _without_trailing_category(name: str) -> str:
     return " ".join(tokens)
 
 
+def _articleless_program_key(value: object) -> str:
+    """Narrow comparison key used only by ``unique_program_in_scope``."""
+    tokens = _without_trailing_category(_key(value)).split()
+    return " ".join(
+        token[2:] if token.startswith("ال") and len(token) > 4 else token
+        for token in tokens
+    )
+
+
 def _declitic_forms(token: str) -> tuple[str, ...]:
     """A word as typed, plus what it is once a bound prefix comes off."""
     forms = [token]
@@ -452,8 +800,18 @@ def build(
     for renaming sentences; when omitted the records' own strings are used.
     """
     canonical_by_surface: dict[str, str] = {}
+    canonical_by_kind_surface: dict[str, dict[str, str]] = {
+        "faculty": {},
+        "program": {},
+    }
     kind_by_canonical: dict[str, str] = {}
     spellings_by_canonical: dict[str, list[str]] = {}
+    spellings_by_kind_canonical: dict[str, dict[str, list[str]]] = {
+        "faculty": {},
+        "program": {},
+    }
+    parent_faculties_by_program: dict[str, list[str]] = {}
+    programs_by_faculty_degree: dict[str, dict[str, list[str]]] = {}
     official: set[str] = set()
 
     def declare(name: object, kind: str) -> str | None:
@@ -469,21 +827,46 @@ def build(
         kind_by_canonical.setdefault(canonical, kind)
         canonical_by_surface.setdefault(canonical, canonical)
         canonical_by_surface.setdefault(key, canonical)
+        typed = canonical_by_kind_surface.setdefault(kind, {})
+        typed.setdefault(canonical, canonical)
+        typed.setdefault(key, canonical)
         # «هندسة النظم الذكية (عام)» is the general track of a family the user
         # names without the marker.  The bare family name resolves to it.
         trimmed = _without_trailing_category(canonical)
         if trimmed and trimmed != canonical and _usable(trimmed):
             canonical_by_surface.setdefault(trimmed, canonical)
+            typed.setdefault(trimmed, canonical)
         seen = spellings_by_canonical.setdefault(canonical, [])
         raw = str(name or "").strip()
         if raw and raw not in seen:
             seen.append(raw)
+        typed_seen = spellings_by_kind_canonical.setdefault(
+            kind, {}
+        ).setdefault(canonical, [])
+        if raw and raw not in typed_seen:
+            typed_seen.append(raw)
         return canonical
 
-    def alias(surface: object, canonical: str) -> None:
+    def alias(surface: object, canonical: str, kind: str) -> None:
         key = _key(surface)
         if key and key != canonical and _usable(key) and key not in official:
             canonical_by_surface.setdefault(key, canonical)
+            canonical_by_kind_surface.setdefault(kind, {}).setdefault(
+                key, canonical
+            )
+
+    def relate(faculty: str, program: str, degree: object) -> None:
+        parents = parent_faculties_by_program.setdefault(program, [])
+        if faculty not in parents:
+            parents.append(faculty)
+        degree_key = _key(degree)
+        if not degree_key:
+            return
+        faculty_programs = programs_by_faculty_degree.setdefault(
+            faculty, {}
+        ).setdefault(degree_key, [])
+        if program not in faculty_programs:
+            faculty_programs.append(program)
 
     for record in (records or []):
         if not isinstance(record, dict):
@@ -496,7 +879,41 @@ def build(
         program = declare(
             scope.get("program") or data.get("program_name"), "program"
         )
+        if faculty and program:
+            relate(
+                faculty,
+                program,
+                scope.get("degree_level")
+                or data.get("degree_level")
+                or data.get("degree")
+                or data.get("academic_degree"),
+            )
+        # Canonical programme-catalog records enumerate the authoritative
+        # child roster in ``data.programs``.  Use that relationship directly
+        # instead of reconstructing the roster only from individual records;
+        # otherwise one malformed/missing child metadata row silently changes
+        # the faculty's program count.
+        roster_degree = (
+            data.get("degree_level")
+            or scope.get("degree_level")
+            or data.get("degree")
+            or data.get("academic_degree")
+        )
+        roster = data.get("programs")
+        if (
+            faculty
+            and roster_degree
+            and record.get("record_type") == "program_catalog"
+            and isinstance(roster, (list, tuple))
+        ):
+            for raw_program in roster:
+                if not isinstance(raw_program, str):
+                    continue
+                roster_program = declare(raw_program, "program")
+                if roster_program:
+                    relate(faculty, roster_program, roster_degree)
         target = program or faculty
+        target_kind = "program" if program else "faculty"
         if not target:
             continue
         retrieval = (
@@ -505,7 +922,7 @@ def build(
             else {}
         )
         for value in retrieval.get("aliases") or []:
-            alias(value, target)
+            alias(value, target, target_kind)
 
     prose = list(texts) if texts is not None else [
         value for record in (records or []) for value in _walk(record)
@@ -528,9 +945,15 @@ def build(
             if not resolved or not _usable(old) or old in official:
                 continue
             canonical_by_surface.setdefault(old, resolved)
+            for typed in canonical_by_kind_surface.values():
+                if resolved in typed:
+                    typed.setdefault(old, resolved)
             bare_old = _FACULTY_PREFIX_RE.sub("", old).strip()
             if bare_old and bare_old != old and _usable(bare_old):
                 canonical_by_surface.setdefault(bare_old, resolved)
+                for typed in canonical_by_kind_surface.values():
+                    if resolved in typed:
+                        typed.setdefault(bare_old, resolved)
 
 
     for surface, target in _SURFACE_SYNONYMS.items():
@@ -538,6 +961,9 @@ def build(
         resolved = canonical if canonical in official else canonical_by_surface.get(canonical)
         if resolved and key not in official:
             canonical_by_surface.setdefault(key, resolved)
+            for typed in canonical_by_kind_surface.values():
+                if resolved in typed:
+                    typed.setdefault(key, resolved)
 
     by_length = sorted(
         (
@@ -548,8 +974,12 @@ def build(
     )
     return NameVocabulary(
         canonical_by_surface=canonical_by_surface,
+        canonical_by_kind_surface=canonical_by_kind_surface,
         kind_by_canonical=kind_by_canonical,
         spellings_by_canonical=spellings_by_canonical,
+        spellings_by_kind_canonical=spellings_by_kind_canonical,
+        parent_faculties_by_program=parent_faculties_by_program,
+        programs_by_faculty_degree=programs_by_faculty_degree,
         host_institution=_host_institution(prose),
         _by_length=by_length,
         _max_tokens=max(

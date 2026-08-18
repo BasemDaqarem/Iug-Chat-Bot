@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "study_plan_turns": [
+    {
+      "id": "plan_electrical_engineering",
+      "question": "بدي خطة الهندسة الكهربائية",
+      "program": "الهندسة الكهربائية",
+      "aliases": ["هندسة كهربائية"]
+    },
+    {
+      "id": "plan_computer_engineering",
+      "question": "بدي خطة هندسة الحاسوب",
+      "program": "هندسة الحاسوب",
+      "aliases": []
+    },
+    {
+      "id": "plan_software_development",
+      "question": "هات خطة تخصص تطوير البرمجيات.",
+      "program": "تطوير البرمجيات",
+      "aliases": []
+    },
+    {
+      "id": "plan_medicine_shorthand",
+      "question": "بدي خطة الطب",
+      "program": "الطب البشري",
+      "aliases": ["الطب"]
+    },
+    {
+      "id": "plan_smart_systems_shorthand",
+      "question": "بدي خطة النظم الذكية؟؟",
+      "program": "هندسة النظم الذكية (عام)",
+      "aliases": ["النظم الذكية", "هندسة النظم الذكية"]
+    },
+    {
+      "id": "plan_computer_teaching",
+      "question": "هات الخطة الدراسية للحاسوب وأساليب تدريسه.",
+      "program": "الحاسوب وأساليب تدريسه",
+      "aliases": []
+    },
+    {
+      "id": "course_plan_resource",
+      "question": "بدي خطة مساق الذكاء الاصطناعي",
+      "program": null,
+      "aliases": []
+    }
+  ],
+  "result_set_followups": [
+    {
+      "id": "count_prior_programs",
+      "question": "كم عددهم؟",
+      "operation": "count",
+      "expected_answer_type": "number"
+    },
+    {
+      "id": "exhaust_prior_programs",
+      "question": "في غيرهم؟",
+      "operation": "exhaustiveness",
+      "expected_answer_type": "boolean"
+    },
+    {
+      "id": "change_branch_constraint",
+      "question": "طيب للفرع الأدبي؟",
+      "operation": "list",
+      "expected_answer_type": "list",
+      "changed_constraint": {
+        "branch": "أدبي"
+      }
+    }
+  ]
+}
