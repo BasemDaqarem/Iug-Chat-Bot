@@ -12,6 +12,7 @@ venv/
 env/
 ENV/
 .env.local
+.venv/
 
 # Database files (إذا كنت تستخدم SQLite أو مشابه)
 *.db
