@@ -83,12 +83,39 @@ USER_MEMORY_INSTRUCTION = (
 
 def is_fresh(turn: dict) -> bool:
     """هل هذا الدور من الجلسة الجارية (خلال MEMORY_FRESH_MINUTES)؟
-    الأدوار القديمة المخزّنة قبل إضافة الطابع الزمني بلا «at» ⇒ قديمة —
-    وهذا بالضبط ما يمنع «أذكرهم» اليوم من وراثة موضوع الأمس."""
+
+    الأدوار القديمة المخزّنة قبل إضافة الطابع الزمني بلا «at» تُعامل
+    قديمةً افتراضياً — وهذا بالضبط ما يمنع «أذكرهم» اليوم من وراثة موضوع
+    الأمس (ثبت حياً). العلَم يسمح بقلبها إلى «مجهولة النضارة» عند الحاجة.
+
+    كان الإسقاط صامتاً تماماً عند ~14 موضع استدعاء؛ صار كل إسقاط يعلن
+    سببه في الأثر فيُقرأ انقطاعُ الذاكرة بدل تخمينه.
+    """
     at = turn.get("at")
     if not isinstance(at, (int, float)):
-        return False
-    return (time.time() - at) <= config.MEMORY_FRESH_MINUTES * 60
+        fresh = config.MEMORY_MISSING_TIMESTAMP_FRESH
+        if not fresh:
+            _record_staleness("missing_timestamp", turn)
+        return fresh
+    if (time.time() - at) <= config.MEMORY_FRESH_MINUTES * 60:
+        return True
+    _record_staleness("expired", turn, age_seconds=round(time.time() - at))
+    return False
+
+
+def _record_staleness(reason: str, turn: dict, **extra) -> None:
+    """أثر تشخيصي لكل دور تُسقطه بوابة النضارة — لا يغيّر أي قرار."""
+    try:
+        from app.retrieval import record_trace
+    except Exception:  # pragma: no cover
+        return
+    record_trace({
+        "scope": "memory_freshness_drop",
+        "reason": reason,
+        "turn_id": str(turn.get("turn_id") or "") or None,
+        "fresh_minutes": config.MEMORY_FRESH_MINUTES,
+        **extra,
+    })
 
 
 def _format_for_prompt(history: list) -> str:
@@ -201,6 +228,7 @@ class SessionStore:
         *, status: str = TurnStatus.VERIFIED,
         verification: dict | None = None,
         planning: dict | None = None,
+        asserted_entities: list | None = None,
     ):
         if _is_guest(sid):
             return
@@ -216,6 +244,9 @@ class SessionStore:
             turn["verification"] = dict(verification)
         if planning:
             turn["planning"] = dict(planning)
+        if asserted_entities:
+            # سجلّ التناقض الذاتي: ما أكّد هذا الدور وجودَه.
+            turn["asserted_entities"] = [str(item) for item in asserted_entities]
         if embedding is not None:  # يُخزَّن مرة واحدة — لا يُعاد حسابه أبداً
             turn["embedding"] = np.asarray(embedding).ravel().tolist()
         h.append(turn)
@@ -257,6 +288,7 @@ class MongoSessionStore:
         *, status: str = TurnStatus.VERIFIED,
         verification: dict | None = None,
         planning: dict | None = None,
+        asserted_entities: list | None = None,
     ):
         if _is_guest(sid):
             return  # anonymous guest history is supplied by the browser only
@@ -273,6 +305,8 @@ class MongoSessionStore:
         # إعادة اشتقاق أضعف منه (app.semantic_rag.semantic_planning_summary).
         if planning:
             turn["planning"] = dict(planning)
+        if asserted_entities:
+            turn["asserted_entities"] = [str(item) for item in asserted_entities]
         if embedding is not None:  # يُخزَّن مرة واحدة — لا يُعاد حسابه أبداً
             turn["embedding"] = np.asarray(embedding).ravel().tolist()
         try:

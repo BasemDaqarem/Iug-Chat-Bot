@@ -679,6 +679,25 @@ def question_claims_this_university(question: str) -> bool:
     return bool(university_hits) and not foreign
 
 
+def _repeats_previous_answer(answer: str, previous_answer: str | None) -> bool:
+    """هل هذا «الجواب الجديد» هو جوابُ الدور السابق نفسه؟
+
+    لا يقارن الموضوعات ولا يعرف عمّا يدور السؤال: يقارن النصّين بعد
+    التطبيع. تطابقٌ تامّ بين جوابين متتاليين لسؤالين مختلفين هو دائماً
+    خطأ تسليم، أياً كان الموضوع.
+    """
+    if not answer or not previous_answer:
+        return False
+    current = " ".join(normalize_arabic(str(answer)).split())
+    previous = " ".join(normalize_arabic(str(previous_answer)).split())
+    if not current or not previous:
+        return False
+    if len(current) < 40:
+        # ردود قصيرة جداً («نعم»، «لا يوجد») قد تتكرر مشروعةً.
+        return False
+    return current == previous
+
+
 def direct_answer_decision(
     *,
     question: str,
@@ -688,6 +707,10 @@ def direct_answer_decision(
     university_context: bool = False,
     safety_blocked: bool = False,
     max_chars: int = 1800,
+    corpus_probe_top_score: float | None = None,
+    corpus_probe_floor: float | None = None,
+    previous_answer: str | None = None,
+    challenges_previous_answer: bool = False,
 ) -> dict[str, Any]:
     """Validate whether the planner's single-call answer may bypass RAG.
 
@@ -706,6 +729,26 @@ def direct_answer_decision(
     # ملفات الجامعة الإسلامية حول جامعة الأزهر» to a general question was this
     # veto firing on the bare word «جامع».
     claims_this_university = question_claims_this_university(question)
+    # قائمة الـ14 كلمة لم تكن تعرف مدونتنا: «متى يبدأ الفصل الثاني؟» و«مين
+    # عميد الهندسة؟» لا تحوي أياً منها فتُجاب من ذاكرة الموديل. مفردات
+    # المدونة نفسها هي الحكم الآن: إن سمّى السؤال شيئاً موجوداً عندنا فهو
+    # سؤالنا مهما قال المخطط عن نطاقه.
+    corpus_name = name_vocabulary.installed().longest_name_in(question)
+    probe_floor = (
+        config.SEMANTIC_DIRECT_ANSWER_CORPUS_PROBE_FLOOR
+        if corpus_probe_floor is None else corpus_probe_floor
+    )
+    corpus_probe_supports = bool(
+        corpus_probe_top_score is not None
+        and probe_floor > 0
+        and corpus_probe_top_score >= probe_floor
+    )
+    # الفحص جرى فعلاً وعاد دون الأرضية: شهادةٌ من المدونة بأن السؤال ليس
+    # عنها. تُسقِط هذه الشهادةُ الحُجُبَ المبنيةَ على التخمين اللفظي أو على
+    # سياقٍ موروث من دورٍ سابق — ولا تُسقِط أبداً حُجُبَ السلامة.
+    probe_cleared = bool(
+        corpus_probe_top_score is not None and not corpus_probe_supports
+    )
     if not enabled:
         reason = "disabled"
     elif safety_blocked:
@@ -727,20 +770,48 @@ def direct_answer_decision(
         ),
     ) < min_confidence:
         reason = "low_confidence"
-    elif claims_this_university:
+    # المدونة نفسها هي الحكم على «هل هذا سؤالنا؟». حين يُستجوَب الفهرس
+    # ويعود بلا إشارة، فالسؤال ليس عن الجامعة مهما قالت قوائم الكلمات
+    # المكتوبة يدوياً أو سياقُ الحوار الموروث — وهذه بالضبط هي الحالة التي
+    # كانت تُقابَل بامتناعٍ عن سؤالٍ يوميّ بريء. الفحص كاشفُ نطاقٍ يدفع
+    # نحو RAG، لا شرطٌ مسبق للإجابة أصلاً.
+    elif corpus_probe_supports and not project_authorship_answer:
+        reason = "corpus_probe_supports_rag"
+    elif corpus_name and not project_authorship_answer:
+        # مشتقٌّ من المدونة ذاتها ومن ألفاظ السؤال الحالي: إن سمّى السؤال
+        # كياناً نوثّقه فهو سؤالنا، ولو جاء الفحص دون الأرضية (تشابهٌ
+        # منخفض لا ينفي التسمية الصريحة). هذا الحجب يبقى مطلقاً.
+        reason = "names_corpus_entity"
+    elif not probe_cleared and claims_this_university:
+        # مشتقٌّ من قائمة كلماتٍ مكتوبة يدوياً؛ شهادةُ المدونة أولى منها.
         reason = "university_context"
-    elif university_context and not project_authorship_answer:
+    elif not probe_cleared and university_context and not project_authorship_answer:
+        # سياقٌ موروث من دورٍ سابق، لا عن هذا السؤال — أضعف الإشارات.
         reason = "university_context"
     elif name_vocabulary.marker_hits(
         question, _DIRECT_HIGH_RISK_OR_LIVE_MARKERS
     ):
         reason = "live_or_high_risk"
+    elif challenges_previous_answer:
+        # دورٌ يعترض على جواب البوت أو يستفسر عنه ليس سؤالاً عاماً جديداً:
+        # جوابه إعادةُ إسنادٍ لما قيل قبله بأدلته، لا نصٌّ يكتبه المسار
+        # المباشر من ذاكرة النموذج — وهو ما كان يخرج تحيةً بلا موضوع.
+        reason = "challenges_previous_answer"
+    elif _repeats_previous_answer(answer, previous_answer):
+        # جوابٌ مطابقٌ لجواب الدور السابق ليس جواباً عن هذا الدور. رُصد
+        # حياً: سؤالٌ عن الملح تلقّى وصفةَ الطعام السابقة حرفياً. الفحص
+        # مستقل عن الموضوع، فيغطي أي زوج سؤالين متتاليين.
+        reason = "repeats_previous_answer"
     if reason == "eligible" and not answer:
         reason = "empty_answer"
     return {
         "eligible": reason == "eligible",
         "reason": reason,
         "answer": answer if reason == "eligible" else None,
+        "corpus_named_entity": bool(corpus_name),
+        "corpus_probe_top_score": corpus_probe_top_score,
+        "corpus_probe_floor": probe_floor,
+        "corpus_probe_supports_rag": corpus_probe_supports,
     }
 
 

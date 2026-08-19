@@ -266,6 +266,8 @@ _VALIDATED_STATE_SOURCES = {
 _LEGACY_DETERMINISTIC_SOURCES = {
     "legacy_deterministic_guess", "keyword_parser", "old_standalone_query",
     "old_query_plan_default",
+    # البُعد الوحيد الذي تملك فيه القراءة الحتمية سلطة فعلية.
+    "deterministic_clarification_floor",
 }
 
 
@@ -379,11 +381,23 @@ def _authority_diagnostics(model: dict, deterministic: dict, effective: dict) ->
         "deterministic_sha256": query.pop("deterministic"),
         "effective_sha256": query.pop("effective"),
     })
+    # كان requires_clarification خارج أبعاد السلطة تماماً رغم أنه أقوى
+    # قرار في الطبقة الدلالية: قرارٌ واحدٌ منه يُفرغ الاسترجاع والدور كله.
+    clarification = _authority_dimension(
+        field="requires_clarification",
+        model_value=bool(model.get("needs_clarification")),
+        deterministic_value=bool(
+            deterministic.get("requires_clarification")
+        ),
+        effective_value=bool(effective.get("needs_clarification")),
+        effective_reading=effective,
+    )
     return {
         "context_mode": context,
         "requested_fields": fields,
         "operation": operation,
         "standalone_query": query,
+        "requires_clarification": clarification,
     }
 
 

@@ -7,6 +7,13 @@ from app.semantic_rag import direct_answer_decision, run_semantic_planner
 EXPECTED_AUTHORSHIP_ANSWER = PROJECT_AUTHORSHIP_SUMMARY
 
 
+def _decision_fields(decision: dict) -> dict:
+    """قرار المسار المباشر وحده، بلا حقول تشخيص فحص المدونة المضافة."""
+    return {
+        key: decision[key] for key in ("eligible", "reason", "answer")
+    }
+
+
 def test_semantic_prompt_pins_project_authorship_instead_of_model_provider():
     seen = {}
 
@@ -53,7 +60,7 @@ def test_semantic_prompt_pins_project_authorship_instead_of_model_provider():
         enabled=True,
         min_confidence=0.92,
     )
-    assert decision == {
+    assert _decision_fields(decision) == {
         "eligible": True,
         "reason": "eligible",
         "answer": EXPECTED_AUTHORSHIP_ANSWER,
@@ -111,7 +118,7 @@ def test_authorship_pronoun_followup_keeps_semantic_identity_policy():
         min_confidence=0.92,
         university_context=True,
     )
-    assert generic_followup == {
+    assert _decision_fields(generic_followup) == {
         "eligible": True,
         "reason": "eligible",
         "answer": EXPECTED_AUTHORSHIP_ANSWER,
@@ -124,7 +131,7 @@ def test_authorship_pronoun_followup_keeps_semantic_identity_policy():
         min_confidence=0.92,
         university_context=True,
     )
-    assert university_detail == {
+    assert _decision_fields(university_detail) == {
         "eligible": False,
         "reason": "university_context",
         "answer": None,

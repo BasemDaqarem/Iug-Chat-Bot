@@ -332,10 +332,13 @@ def hybrid_candidates(
         if lexical_scores[int(idx)] > 0
     }
     result: List[RetrievalCandidate] = []
+    rescued = 0
+    below_floor = 0
     for fused_rank, idx in enumerate(order, 1):
         dense_value = float(dense_scores[idx])
         lexical_value = float(lexical_scores[idx])
         if dense_value < threshold and lexical_value <= 0:
+            below_floor += 1
             continue
         dense_rank = dense_ranks[idx]
         lexical_rank = lexical_ranks.get(idx)
@@ -364,8 +367,46 @@ def hybrid_candidates(
         ))
         if len(result) >= top_k:
             break
-    # Pipeline v2 deliberately returns no candidate when neither semantic
-    # nor lexical confidence passes.  The evidence contract then tells the LLM
-    # that the corpus does not support a factual answer instead of forcing an
-    # unrelated nearest neighbour into the prompt.
+    # Pipeline v2 deliberately returns no *confident* candidate when neither
+    # semantic nor lexical confidence passes.  ``hybrid_rank`` always had a
+    # last-resort rescue and this path did not, so a paraphrased Arabic
+    # question sharing no surface token with the record returned literally
+    # nothing and the turn became «المعلومة غير متوفرة». The rescued
+    # candidates are explicitly marked ``below_threshold`` so the evidence
+    # contract keeps treating them as unproven, not as supporting evidence.
+    rescue_n = min(config.RETRIEVAL_FLOOR_RESCUE_TOP_N, top_k)
+    if not result and rescue_n > 0 and order:
+        for fused_rank, idx in enumerate(order[:rescue_n], 1):
+            text = chunks[idx]
+            match = _CHUNK_META_RE.match(text)
+            file_match = _FILE_RE.match(text)
+            result.append(RetrievalCandidate(
+                text=text,
+                original_index=int(idx),
+                dense_score=float(dense_scores[idx]),
+                bm25_score=float(lexical_scores[idx]),
+                rrf_score=1.0 / (k + dense_ranks[int(idx)]),
+                fused_rank=fused_rank,
+                source=(match.group(1).strip() if match else (
+                    file_match.group(1) if file_match else None
+                )),
+                chunk_id=match.group(2).strip() if match else None,
+                parent_id=match.group(3).strip() if match else None,
+                metadata={
+                    "dense_passed_threshold": False,
+                    "lexical_matched": False,
+                    "below_threshold": True,
+                    "floor_rescue": True,
+                },
+            ))
+        rescued = len(result)
+    if below_floor or rescued:
+        record_trace({
+            "scope": "hybrid_candidates_floor",
+            "threshold": float(threshold),
+            "pool_size": n,
+            "below_floor_dropped": below_floor,
+            "confident_kept": len(result) - rescued,
+            "floor_rescued": rescued,
+        })
     return result

@@ -35,6 +35,7 @@ media/
 
 # Local Codex skills
 .agents/skills/rag-failure-triage/
+.claude
 
 # Local browser test artifacts
 .playwright-cli/

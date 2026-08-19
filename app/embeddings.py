@@ -182,8 +182,13 @@ def embed_texts(
                 _task_parameter_supported = True
             elif task and index > 0:
                 _task_parameter_supported = False
-                log.warning(
-                    "Embedding endpoint does not accept task=; using v5 Query:/Document: prefixes."
+                log.error(
+                    "❌ فضاء متجهات مختلف: المزوّد رفض حقل task فسقطنا إلى "
+                    "بادئات Query:/Document:. الفهرس المحفوظ بُني بـ task=%s "
+                    "— الاسترجاع من هذا الفضاء ضجيج. أعد بناء الفهرس أو "
+                    "أصلح المزوّد (تفصح عنه /health عبر "
+                    "embedding_vector_space_degraded).",
+                    config.EMBED_PASSAGE_TASK,
                 )
             break
         if (

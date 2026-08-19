@@ -77,12 +77,65 @@ def structured_answer_mismatches(
 
 
 def _drop_sentences(answer: str, markers: tuple[str, ...]) -> str:
-    parts = re.split(r"(?<=[.!؟?])\s+|\n+", str(answer))
-    return " ".join(
-        part.strip() for part in parts
-        if part.strip()
-        and not any(marker in _norm(part).casefold() for marker in markers)
-    ).strip()
+    """أسقط الجُمل الحاملة لعلامة، واحفظ بنية الأسطر كما هي.
+
+    كانت الدالة تقسم على ``\\n+`` أيضاً ثم تجمع بمسافة، فيتحول كل سطر جديد
+    إلى مسافة وتنهار القائمة المبنية بعناية في ``bounded_structured_repair``
+    إلى فقرة واحدة متصلة. عقد هذه الدالة «أسقط الجُمل» لا «أعد التنسيق»،
+    فالتصفية تجري داخل كل سطر على حدة والأسطر تُجمع بفواصلها الأصلية.
+    """
+    kept_lines: list[str] = []
+    for line in str(answer).splitlines():
+        # الإزاحة جزء من البنية: القائمة المجمَّعة بالكلية تعتمد عليها.
+        indent = line[:len(line) - len(line.lstrip())]
+        parts = re.split(r"(?<=[.!؟?])\s+", line)
+        kept = " ".join(
+            part.strip() for part in parts
+            if part.strip()
+            and not any(marker in _norm(part).casefold() for marker in markers)
+        ).strip()
+        if kept:
+            kept_lines.append(indent + kept)
+        # السطر الذي أُسقط كله لا يترك سطراً فارغاً مكانه.
+    return "\n".join(kept_lines).strip()
+
+
+def _record_repair_skip(contract: dict[str, Any], answer: str) -> None:
+    """أثر لكل حالة امتنع فيها الإصلاح — لا إسقاط صامت ولا إلحاق صامت."""
+    try:
+        from app.retrieval import record_trace
+    except Exception:  # pragma: no cover
+        return
+    record_trace({
+        "scope": "structured_repair_skipped",
+        "reason": "answer_unrelated_to_result_set",
+        "operation": contract.get("operation"),
+        "set_kind": contract.get("kind"),
+        "member_count": len(contract.get("member_records") or []),
+        "answer_chars": len(str(answer or "")),
+    })
+
+
+def _answer_concerns_the_set(answer: str, contract: dict[str, Any]) -> bool:
+    """هل هذا الجواب أصلاً عن هذه المجموعة؟
+
+    الإصلاح المحدود يفترض أن الجواب محاولةٌ لعرض المجموعة، فيصحح قيمها.
+    حين لا يشترك الجواب مع المجموعة في عضوٍ واحد ولا في كيانها، فهو ليس
+    عنها: إلحاقُ الأعضاء عندئذٍ ليس إصلاحاً بل تأليفُ جوابٍ آخر وإلصاقُه
+    بجواب المستخدم (ثبت حياً: سؤال «ايش اطبخ» رجع بقائمة برامج الهندسة
+    ملحقةً بوصفة طعام). هذا الفحص مستقل عن الموضوع فيغطي أي زوجٍ منهما.
+    """
+    normalized_answer = _norm(str(answer)).casefold()
+    if not normalized_answer:
+        return False
+    for record in contract.get("member_records") or []:
+        value = _norm(str(record.get("value") or "")).casefold()
+        if value and value in normalized_answer:
+            return True
+    entity = _norm(str(contract.get("entity") or "")).casefold()
+    if entity and entity in normalized_answer:
+        return True
+    return False
 
 
 def bounded_structured_repair(
@@ -101,6 +154,13 @@ def bounded_structured_repair(
             else (repaired + f" العدد الموثق هو {count}.").strip()
         )
     if operation == "list":
+        # إلحاقُ الأعضاء هو الفرع الوحيد القادر على تأليف جوابٍ كامل من
+        # العدم، فهو وحده يشترط أن يكون الجواب عن هذه المجموعة أصلاً.
+        # فرعا العدّ والاكتمال يعدّلان قيمةً أو يُلحقان جملةً واحدة، ولهما
+        # أجوبةٌ مشروعة لا تسمّي أي عضو («العدد غير محدد في الأدلة»).
+        if not _answer_concerns_the_set(answer, contract):
+            _record_repair_skip(contract, answer)
+            return str(answer).strip()
         values = [
             str(record.get("value") or "").strip()
             for record in (contract.get("member_records") or [])

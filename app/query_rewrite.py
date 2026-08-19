@@ -16,7 +16,7 @@ the LLM (and stored in history) stays exactly what the student typed.
 import re
 from typing import Optional
 
-from app import name_vocabulary
+from app import config, name_vocabulary
 from app.sessions import is_fresh
 from app.text_norm import fold_phrase_variants, normalize_arabic, tokenize
 
@@ -1631,6 +1631,124 @@ def is_assistant_response_reference(question: str) -> bool:
         "ما قصدك", "ماذا تقصد", "اشرح كلامك", "وضح كلامك",
     )
     return any(normalize_arabic(mark) in norm for mark in answer_marks)
+
+
+# ── اعتراض المستخدم على جواب البوت (كشف بنيوي) ──────────────────────────
+# «كيف غير متوفرة وانت تقول 80؟» كان يُصنَّف سؤالاً مستقلاً: لا اسم برنامج
+# فيه، ولا يبدأ بأي عبارة اعتراضٍ مسجّلة، فيُقطع عنه السجل ويصير دوراً بلا
+# موضوع — فيخرج تحيةً. لا نُطيل قائمة العبارات: المستخدم يكتب «كيف هيك»
+# و«بس انت قلت» و«مش صح» وصيغاً لا تُحصى. البنية وحدها تكفي:
+#   (1) يوجد جوابُ مساعدٍ سابق طازج،
+#   (2) الدور الحالي قصير ولا يسمّي كياناً جديداً في المدونة،
+#   (3) وهو راجعٌ إلى ما قبله: يكرّر قيمةً أو لفظاً من الجواب السابق، أو
+#       لا يحمل أيّ لفظٍ محتوى أصلاً (فلا شيء فيه يُبحث به).
+_CHALLENGE_MAX_TOKENS = 14
+_CHALLENGE_MIN_STANDALONE_TERMS = 1
+_CHALLENGE_SHORT_TOKENS = 6
+_ARABIC_INDIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+
+
+def _numeric_literals(text: str) -> set[str]:
+    """الأرقام المكتوبة في النص، موحَّدةً إلى الأرقام اللاتينية."""
+    ascii_text = str(text or "").translate(_ARABIC_INDIC_DIGITS)
+    values: set[str] = set()
+    for raw in re.findall(r"\d+(?:[.,]\d+)?", ascii_text):
+        try:
+            values.add(f"{float(raw.replace(',', '.')):g}")
+        except ValueError:
+            values.add(raw)
+    return values
+
+
+def content_terms(text: str) -> set[str]:
+    """ألفاظ المحتوى: ما يبقى بعد إسقاط أدوات الخطاب والربط القصيرة."""
+    return {
+        token for token in (normalize_arabic(raw) for raw in tokenize(text))
+        if len(token) >= 3 and token not in _CONTEXT_OVERLAP_STOPWORDS
+    }
+
+
+# نُقلت من ``rag_preparation`` كما هي: الردّ المجرّد بنعم/لا يستعمله الآن
+# مسارُ فكّ الاستيضاح وكاشفُ الاعتراض البنيوي معاً.
+_AFFIRMATIVE_REPLIES = {
+    "نعم", "نعمم", "اي", "ايه", "ايوه", "اه", "اها", "اكيد", "تمام",
+    "طبعا", "بالتاكيد", "موافق", "yes", "ok", "okay", "y",
+}
+_NEGATIVE_REPLIES = {"لا", "لأ", "كلا", "مش", "no", "n"}
+
+
+def is_bare_confirmation(question: str) -> bool:
+    """«نعم» وحدها رداً على سؤال استيضاح طرحه البوت نفسه."""
+    tokens = [
+        token for token in normalize_arabic(str(question or "")).split()
+        if token
+    ]
+    if not tokens or len(tokens) > 2:
+        return False
+    return all(
+        token in _AFFIRMATIVE_REPLIES or token in _NEGATIVE_REPLIES
+        for token in tokens
+    )
+
+
+def challenges_previous_answer(question: str, history: list) -> bool:
+    """هل يعترض هذا الدور على جواب المساعد السابق أو يستفسر عنه؟
+
+    القرار بنيويّ بحت — لا عبارة اعتراضٍ واحدة مكتوبة هنا — فيغطي الفصحى
+    والعامية والأخطاء الإملائية وكل صيغةٍ لم تُكتب بعد.
+    """
+    if not config.CHALLENGE_TURN_STRUCTURAL_DETECTION:
+        return False
+    if not history:
+        return False
+    previous = history[-1] if isinstance(history[-1], dict) else None
+    if not previous or not is_fresh(previous):
+        return False
+    answer = str(previous.get("assistant") or "").strip()
+    if not answer:
+        return False
+
+    tokens = tokenize(question)
+    if not tokens or len(tokens) > _CHALLENGE_MAX_TOKENS:
+        return False
+    # تحيةٌ أو ردٌّ مجرّد بنعم/لا ليس اعتراضاً: للأولى مسارُها الاجتماعي،
+    # وللثاني مسارُ فكّ الاستيضاح. الكاشفان قائمان أصلاً — نُعيد استعمالهما.
+    if is_social_greeting(question) or is_bare_confirmation(question):
+        return False
+
+    # (2) كيانٌ جديد = سؤالٌ جديد، لا اعتراض. الأسماء من مفردات المدونة.
+    vocabulary = name_vocabulary.installed()
+    prior_names = set(vocabulary.names_in(
+        "\n".join([str(previous.get("user") or ""), answer])
+    ))
+    prior_names.update(
+        str(item) for item in (previous.get("asserted_entities") or [])
+    )
+    if set(vocabulary.names_in(question)) - prior_names:
+        return False
+
+    # (3) الرجوع إلى ما قبله — بأيّ من ثلاثة مسالك بنيوية.
+    current_terms = content_terms(question)
+    if len(current_terms) <= _CHALLENGE_MIN_STANDALONE_TERMS and len(tokens) <= 3:
+        # دورٌ لا يحمل ما يُبحث به («ليش؟») لا يمكن أن يكون سؤالاً مستقلاً
+        # ما دام قبله جوابُ مساعدٍ طازج: مرجعه الوحيد هو ذلك الجواب.
+        return True
+    answer_terms = content_terms(answer)
+    if current_terms & answer_terms:
+        # يعيد لفظاً من الجواب السابق («غير متوفرة») — أي يتكلم عنه.
+        return True
+    if len(tokens) <= _CHALLENGE_SHORT_TOKENS and any(
+        normalize_arabic(token) in _NEGATIVE_REPLIES for token in tokens
+    ):
+        # نفيٌ قصيرٌ لا يسمّي شيئاً في المدونة («مش صح هاد الكلام») ليس
+        # سؤالاً جديداً: لا موضوع فيه إلا الذي نُفي قبل سطر. أداة النفي
+        # من القائمة المغلقة القائمة أصلاً — لا عبارة اعتراضٍ تُضاف هنا.
+        return True
+    question_numbers = _numeric_literals(question)
+    if question_numbers & _numeric_literals(answer):
+        # يعيد قيمةً أكّدها الجواب السابق («80») — وهذا هو محلّ الاعتراض.
+        return True
+    return False
 
 
 def is_source_metadata_followup(question: str) -> bool:

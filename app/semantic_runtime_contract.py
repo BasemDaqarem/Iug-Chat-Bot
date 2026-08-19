@@ -21,7 +21,7 @@ import hashlib
 import json
 from typing import Any
 
-from app import name_vocabulary, retrieval
+from app import config, name_vocabulary, retrieval
 from app.admissions import (
     ELIGIBILITY_EVALUATOR_VERSION,
     EligibilityResultSet,
@@ -1071,6 +1071,21 @@ def _execute_bound_result_set_operation(
         bot, plan, allowed_collections
     )
     kind = str(referenced.get("kind") or "")
+    if not kind:
+        # جمود: إعادةُ الحساب التي تُصلح الحالة كانت مشروطة بـ`kind`،
+        # وهو بالضبط الحقل الغائب الذي جعل الحالة تحتاج إصلاحاً. عند
+        # غيابه يُشتق النوع من الحقل المطلوب بدل تعطيل المُعيد كلياً.
+        field = str(referenced.get("field") or "")
+        if field == "programs":
+            kind = (
+                "eligible_programs"
+                if str(referenced.get("entity_kind") or "") == "rate"
+                else "program_catalog"
+            )
+        elif field == "faculties":
+            kind = "faculty_catalog"
+        if kind:
+            diagnostics["result_set_kind_inferred_from_field"] = kind
     if evidence is None and kind == "eligible_programs":
         evidence = _filtered_eligible_program_set(
             bot, plan, allowed_collections
@@ -1814,12 +1829,89 @@ def _prepare_set_completeness(prepared: Any) -> dict[str, Any] | None:
     }
 
 
+def _clarification_confidence(semantic: dict[str, Any]) -> float | None:
+    """أدنى ثقة يعلنها المخطط على الأبعاد التي يقوم عليها قرار الاستيضاح.
+
+    كان القرار يُطبَّق بالقوة نفسها عند 0.10 وعند 0.99 لأن هذه الدالة
+    ببساطة لم تكن موجودة ولم يُقرأ أي رقم ثقة هنا.
+
+    غياب الرقم ليس ثقةً منخفضة: يعود ``None`` فتُترك البوابة مفتوحة
+    وتبقى دلالة الاستيضاح كما كانت تماماً لكل مسار لا يعلن ثقة.
+    """
+    by_dimension = semantic.get("confidence_by_dimension") or {}
+    values = []
+    for key in ("overall", "request", "scope", "context"):
+        raw = by_dimension.get(key) if isinstance(by_dimension, dict) else None
+        if raw is None and key == "overall":
+            raw = semantic.get("confidence")
+        if raw is None:
+            continue
+        try:
+            values.append(float(raw))
+        except (TypeError, ValueError):
+            continue
+    return min(values) if values else None
+
+
+def _snapshot_clarification_anchors(plan: Any, frame: Any) -> dict[str, Any]:
+    """المرتكزات القابلة للبحث قبل المسح — للبوابة وحدها، لا للإجابة."""
+    entities = getattr(plan, "entities", {}) or {}
+    anchors = {
+        "claims": [
+            {
+                "canonical_field": getattr(claim, "canonical_field", None),
+                "entity": getattr(claim, "entity", None),
+            }
+            for claim in (getattr(plan, "claims", None) or [])
+        ],
+        "entities": {
+            key: str(entities.get(key))
+            for key in ("faculty", "program", "department", "person_role")
+            if isinstance(entities, dict) and str(entities.get(key) or "").strip()
+        },
+        "reference": str(getattr(frame, "reference", "") or "").strip() or None,
+    }
+    return {key: value for key, value in anchors.items() if value}
+
+
 def _propagate_clarification(plan: Any, frame: Any, semantic: dict[str, Any]) -> None:
     runtime = _runtime(semantic)
     if not (
         str(semantic.get("decision") or "") == "clarify"
         or bool(semantic.get("needs_clarification"))
     ):
+        return
+    # بوابة ثقة: قرار استيضاح بثقة 0.10 كان يُفرض بالقوة نفسها التي يُفرض
+    # بها قرار بثقة 0.99. تحت العتبة تُترك القراءة الحتمية هي الحكم.
+    confidence = _clarification_confidence(semantic)
+    deterministic_wants = bool(getattr(plan, "requires_clarification", False))
+    if (
+        confidence is not None
+        and config.CLARIFICATION_MIN_CONFIDENCE > 0
+        and confidence < config.CLARIFICATION_MIN_CONFIDENCE
+        and not deterministic_wants
+    ):
+        # القراءة الحتمية تصير ذات سلطة فعلية على هذا البُعد وحده: حين
+        # يقول المخطط «استوضح» بثقة دون العتبة بينما القراءة الحتمية لا
+        # ترى التباساً، تفوز الحتمية ويظهر ذلك في RAG_TRACE.
+        runtime["clarification_not_propagated"] = {
+            "reason": "below_planner_confidence",
+            "confidence": confidence,
+            "min_confidence": config.CLARIFICATION_MIN_CONFIDENCE,
+            "deterministic_requires_clarification": deterministic_wants,
+        }
+        _record_semantic_override(
+            semantic,
+            field="requires_clarification",
+            before=True,
+            after=False,
+            source="deterministic_clarification_floor",
+            reason=(
+                f"planner confidence {confidence:.2f} < "
+                f"{config.CLARIFICATION_MIN_CONFIDENCE:.2f}"
+            ),
+            applied=True,
+        )
         return
     slot_contract = semantic.get("semantic_slot_contract")
     proof = (
@@ -1838,10 +1930,27 @@ def _propagate_clarification(plan: Any, frame: Any, semantic: dict[str, Any]) ->
             "proof": dict(proof),
         }
         return
+    anchors = _snapshot_clarification_anchors(plan, frame)
     if hasattr(plan, "requires_clarification"):
         plan.requires_clarification = True
     if hasattr(plan, "is_ambiguous"):
         plan.is_ambiguous = True
+    # المرتكزات تُلتقط قبل المسح وتُسلَّم لبوابة الاسترجاع وحدها. بلا ذلك
+    # كان `has_searchable_anchor` يعود False حتماً، فيُصبح
+    # `skip_general_retrieval` صحيحاً بالبناء ويصل سؤال الاستيضاح للموديل
+    # بصفر مقاطع — 5 من 16 دوراً حياً سلكت هذا الطريق كلها بلا استرجاع.
+    if hasattr(plan, "clarification_anchors"):
+        plan.clarification_anchors = (
+            anchors if config.CLARIFICATION_KEEPS_RETRIEVAL_ANCHORS else {}
+        )
+    runtime["clarification_anchor_snapshot"] = {
+        "claim_count": len(anchors.get("claims") or []),
+        "entity_kinds": sorted(anchors.get("entities") or {}),
+        "reference_present": bool(anchors.get("reference")),
+        "preserved_for_retrieval": bool(
+            anchors and config.CLARIFICATION_KEEPS_RETRIEVAL_ANCHORS
+        ),
+    }
     if hasattr(plan, "claims"):
         # A claim describes what could be retrieved; it is not proof that the
         # sense/reference ambiguity was resolved.  Only the proof branch above

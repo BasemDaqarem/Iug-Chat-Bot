@@ -241,6 +241,7 @@ def run_rag_turn(
             "evidence_ids": trace_summary["selected_evidence_ids"],
             "evidence_sufficient": trace_summary["evidence_sufficient"],
         },
+        asserted_entities=validation_metadata.get("asserted_entities") or [],
         planning=(prepared or {}).get("planning_summary") or None,
     )
 

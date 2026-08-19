@@ -8,8 +8,65 @@ from typing import Callable
 
 import numpy as np
 
-from app import answer_check, retrieval
+from app import answer_check, config, embeddings, retrieval
 from app import sessions as sessions_mod
+
+
+def _memory_similarity_text(prepared: dict, fallback: str) -> str:
+    """النص الذي يُقاس عليه تشابه الذاكرة.
+
+    كان القياس على السؤال الخام: «كم عددهم؟» تشابهه مع «ما التخصصات في
+    كلية التجارة» يقارب الصفر فيُرفض الدور السابق ويُحقن دور واحد فقط.
+    الاستعلام المستقل (بعد حلّ الإحالة) هو التمثيل الصحيح للموضوع، وهو
+    أيضاً ما يُخزَّن مع الدور فيستفيد منه كل دور لاحق.
+    """
+    if not config.MEMORY_SIMILARITY_USES_STANDALONE_QUERY:
+        return fallback
+    metadata = prepared.get("retrieval_metadata") or {}
+    plan = metadata.get("query_plan") or {}
+    standalone = str(plan.get("standalone_query") or "").strip()
+    return standalone or fallback
+
+
+def _evidence_entities(sources) -> list[str]:
+    """أسماء المدونة الحاضرة فعلاً في أدلة هذا الدور."""
+    if not config.SELF_CONSISTENCY_GUARD_ENABLED:
+        return []
+    from app import name_vocabulary
+
+    vocabulary = name_vocabulary.installed()
+    found: list[str] = []
+    for source in sources:
+        for canonical in vocabulary.names_in(source):
+            if canonical not in found:
+                found.append(canonical)
+    return found
+
+
+def _prior_asserted_entities(bot, session_id: str, client_history) -> list[str]:
+    """ما أكّده البوت في الأدوار السابقة من هذه الجلسة.
+
+    مخزّن مع الدور نفسه (``asserted_entities``)، فلا يحتاج إعادة استرجاع
+    ولا استدعاء نموذج — وهو بالضبط ما كان مفقوداً: نص الأدلة يُتلَف في
+    نهاية الدور ولا يبقى إلا ``evidence_ids`` بلا مسار لإعادة الترطيب.
+    """
+    if not config.SELF_CONSISTENCY_GUARD_ENABLED:
+        return []
+    turns = client_history
+    if turns is None:
+        try:
+            turns = bot.get_history(session_id)
+        except Exception:
+            # واجهة اختبارية أو بوت بلا مخزن جلسات: الحارس يصمت ولا يعطّل.
+            turns = []
+    found: list[str] = []
+    for turn in (turns or [])[-config.MAX_HISTORY:]:
+        if not isinstance(turn, dict):
+            continue
+        for name in turn.get("asserted_entities") or []:
+            if name not in found:
+                found.append(str(name))
+    return found
 
 
 def generate_validated_answer(
@@ -40,15 +97,27 @@ def generate_validated_answer(
     ):
         # The structured collection is the only discourse authority for
         # this operation. Previous assistant prose is neither evidence nor
-        # prompt context, and no answer-pipeline embedding is needed.
+        # prompt context.
         user_message = "السؤال الحالي:\n" + conversation_question
-        q_vec = None
         history_turn_ids = []
+        # المتجه كان يُصفَّر هنا أيضاً، فيُحفَظ الدور بلا متجه ويصير
+        # غير مرئي لانتقاء التشابه إلى الأبد (sessions.py: `if not
+        # stored: continue`) — دورٌ بنيوي واحد كان يقطع الذاكرة لما بعده.
+        # التضمين مُكاش، فحسابه هنا شبه مجاني ولا يدخل البرومت.
+        try:
+            q_vec = embeddings.embed_query(
+                _memory_similarity_text(prepared, conversation_question)
+            )
+        except Exception:
+            q_vec = None
     else:
         user_message, q_vec, history_turn_ids = self._build_user_message(
             conversation_question,
             session_id,
             client_history,
+            similarity_question=_memory_similarity_text(
+                prepared, conversation_question
+            ),
             user_constraints_only=bool(
                 retrieval_metadata.get("admission_intent")
             ),
@@ -105,10 +174,119 @@ def generate_validated_answer(
         question=question,
         entity_terms=evidence_map.get("entity_terms", []),
     )
+    # الفحوص عالية الدقة التي كانت خلف `problems()` بلا مستدعٍ. تعمل دائماً
+    # كتشخيص؛ وفي الوضع المُلزِم وحده تُطلق محاولة توليد مصححة واحدة.
+    # ── حارس التناقض الذاتي (T6) ────────────────────────────────────────
+    # الكيانات التي تسندها أدلة هذا الدور، والكيانات التي أكّدها البوت
+    # نفسه في أدوارٍ سابقة من الجلسة نفسها. إنكارُ توثيقِ أيٍّ منها تناقضٌ.
+    known_entities = _evidence_entities(validation_sources)
+    prior_entities = _prior_asserted_entities(
+        self, session_id, client_history
+    )
+    grounding_kwargs = {
+        "sources": validation_sources,
+        "question": question,
+        "asked_level": prepared.get("asked_level"),
+        "evidence_sufficient": evidence_map.get(
+            "coverage_complete", evidence_map.get("sufficient")
+        ),
+        "retrieval_degraded": not prepared.get("chunks"),
+        "known_entities": known_entities,
+        "prior_entities": prior_entities,
+    }
+    grounding = answer_check.grounding_findings(answer, **grounding_kwargs)
+    from app.chatbot import last_generation_truncated
+
+    answer_truncated = last_generation_truncated()
+    enforcing = config.EVIDENCE_GATE_MODE == "enforcing"
+    # التناقض الذاتي بوابةٌ بذاته: هو أشدّ أعطال هذا السجل هدماً للثقة،
+    # ولا يجوز أن ينتظر تفعيل الوضع المُلزِم كله كي يُعالَج.
+    self_contradictions = [
+        item for item in grounding if item.startswith("self_contradiction:")
+    ]
+    contradiction_gating = bool(
+        self_contradictions and config.SELF_CONTRADICTION_IS_GATING
+    )
+    regeneration_allowed = (
+        enforcing
+        or config.ANSWER_REGENERATION_ENABLED
+        or contradiction_gating
+    )
+    generation_count = 1
+    regenerated = False
+    grounding_before = list(grounding)
+    if grounding and regeneration_allowed:
+        # لا يُصاغ أي جواب نهائي من بايثون (LLM_ALWAYS_ANSWER)، فالإلزام
+        # يعني إعادة توليد واحدة بتعليمات تصحيحية — لا استبدال نص.
+        corrections = answer_check.problems(
+            answer,
+            sources=validation_sources,
+            excluded=prepared.get("excluded", []),
+            asked_level=prepared.get("asked_level"),
+            question=question,
+            entity_terms=evidence_map.get("entity_terms", []),
+            evidence_sufficient=grounding_kwargs["evidence_sufficient"],
+            retrieval_degraded=grounding_kwargs["retrieval_degraded"],
+        )
+        if self_contradictions:
+            corrections = list(corrections) + [
+                "أنكرتَ توثيق كيانٍ تسنده أدلة هذا الدور أو سبق أن أكّدته في "
+                "هذه المحادثة: "
+                + "، ".join(
+                    item.split(":", 1)[1].strip()
+                    for item in self_contradictions
+                )
+                + " — لا تقل إنه غير موثّق. اقرأ سطره في الأدلة وأجب منه، "
+                "وإن كان الناقص حقلاً بعينه فسمِّ الحقل الناقص وحده."
+            ]
+        if corrections:
+            if reset_callback is not None:
+                reset_callback()
+            retry_message = (
+                user_message
+                + "\n\nتصحيح إلزامي قبل الإجابة مجدداً:\n"
+                + "\n".join(f"- {item}" for item in corrections)
+            )
+            try:
+                answer = self._complete_llm(
+                    prepared["system"],
+                    retry_message,
+                    **completion_kwargs,
+                )
+                regenerated = True
+                generation_count = 2
+            except Exception:
+                # فشل المحاولة الثانية لا يجوز أن يُسقط جواباً موجوداً.
+                regenerated = False
+            if regenerated:
+                integrity = answer_check.integrity_findings(
+                    answer,
+                    sources=validation_sources,
+                    excluded=prepared.get("excluded", []),
+                    question=question,
+                    entity_terms=evidence_map.get("entity_terms", []),
+                )
+                grounding = answer_check.grounding_findings(
+                    answer, **grounding_kwargs
+                )
+                # أُعيد التوليد: التناقضات الباقية هي وحدها ما يُبوَّب.
+                self_contradictions = [
+                    item for item in grounding
+                    if item.startswith("self_contradiction:")
+                ]
     resolved_fields = list(evidence_map.get("resolved_fields", []))
     missing_fields = list(evidence_map.get("missing_fields", []))
     plan_metadata = retrieval_metadata.get("query_plan", {})
-    if (
+    if self_contradictions and contradiction_gating:
+        turn_status = sessions_mod.TurnStatus.VALIDATION_FAILURE
+    elif answer_truncated:
+        # إجابة مبتورة ليست إجابة موثقة: كانت تُسلَّم بحالة VERIFIED.
+        turn_status = sessions_mod.TurnStatus.VERIFICATION_DEGRADED
+    elif enforcing and grounding:
+        # الوضع المُلزِم: ادعاء واقعي غير مسند بقي بعد محاولة التصحيح.
+        # الجواب يُسلَّم (لا نص من بايثون) لكنه موسوم صراحةً ولا يُعدّ موثقاً.
+        turn_status = sessions_mod.TurnStatus.VALIDATION_FAILURE
+    elif (
         plan_metadata.get("requires_clarification")
         or evidence_map.get("unresolved_clauses")
     ):
@@ -124,12 +302,17 @@ def generate_validated_answer(
     else:
         turn_status = sessions_mod.TurnStatus.INSUFFICIENT_EVIDENCE
 
+    all_findings = list(dict.fromkeys([*integrity, *grounding]))
     generation_outcome = (
-        "first_pass_with_advisories" if integrity else "first_pass"
+        "regenerated_after_grounding_findings" if regenerated
+        else "first_pass_with_advisories" if all_findings
+        else "first_pass"
     )
     verification_outcome = (
-        "advisory_integrity_findings"
-        if integrity else "advisory_integrity_clear"
+        "enforcing_unsupported_claim" if (enforcing and grounding)
+        else "grounding_findings" if grounding
+        else "advisory_integrity_findings" if integrity
+        else "advisory_integrity_clear"
     )
     generation_latency_ms = round(
         (time.perf_counter() - generation_started) * 1000
@@ -141,30 +324,49 @@ def generate_validated_answer(
     }
     retrieval.record_trace({
         "scope": "answer_validation",
-        "strategy": "single_pass_advisory_integrity",
-        "initial_issue_count": len(integrity),
-        "final_issue_count": len(integrity),
-        "generation_count": 1,
+        "strategy": (
+            "enforcing_grounding_gate" if enforcing
+            else "single_pass_advisory_integrity"
+        ),
+        "evidence_gate_mode": config.EVIDENCE_GATE_MODE,
+        "initial_issue_count": len(grounding_before) + len(integrity),
+        "final_issue_count": len(all_findings),
+        "grounding_findings_before": list(grounding_before),
+        "grounding_findings_after": list(grounding),
+        "generation_count": generation_count,
+        "regenerated": regenerated,
+        "answer_truncated": answer_truncated,
         "turn_status": turn_status,
         "generation_outcome": generation_outcome,
         "final_answer_origin": "llm",
         "semantic_verifier": semantic_verifier,
         "verification_outcome": verification_outcome,
-        "advisory_only": True,
+        "advisory_only": not enforcing,
     })
     planner_call_count = int(
         retrieval_metadata.get("semantic_planner_call_count", 0)
     )
     return answer, q_vec, {
-        "answer_check_retry": False,
-        "answer_check_issues": list(integrity),
-        "answer_check_post_retry_issues": [],
+        "answer_check_retry": regenerated,
+        "answer_check_issues": list(all_findings),
+        "answer_check_post_retry_issues": (
+            list(grounding) if regenerated else []
+        ),
         "answer_check_safety_fallback": False,
         "answer_integrity_findings": list(integrity),
-        "answer_integrity_advisory_only": True,
+        "answer_grounding_findings": list(grounding),
+        "answer_integrity_advisory_only": not enforcing,
+        "evidence_gate_mode": config.EVIDENCE_GATE_MODE,
+        "answer_truncated": answer_truncated,
+        # يُخزَّن مع الدور فيصير حارسُ التناقض الذاتي قادراً على مقارنة
+        # جوابٍ لاحق بما أكّده هذا الدور، بلا إعادة استرجاع ولا نموذج.
+        "asserted_entities": answer_check.asserted_entities(
+            answer, validation_sources
+        ) if config.SELF_CONSISTENCY_GUARD_ENABLED else [],
+        "self_contradiction_checked_against": len(prior_entities),
         "final_answer_origin": "llm",
-        "llm_generation_count": 1,
-        "llm_call_count": 1 + planner_call_count,
+        "llm_generation_count": generation_count,
+        "llm_call_count": generation_count + planner_call_count,
         "semantic_planner_call_count": planner_call_count,
         "semantic_verifier_call_count": 0,
         "llm_generation_limit": 1,

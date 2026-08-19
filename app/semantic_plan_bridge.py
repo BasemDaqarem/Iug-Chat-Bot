@@ -15,7 +15,9 @@ from functools import wraps
 from types import SimpleNamespace
 from typing import Any
 
-from app import name_vocabulary
+import re
+
+from app import config, name_vocabulary
 from app.entity_mentions import explicit_corpus_entities
 from app.text_norm import normalize_arabic
 
@@ -82,6 +84,8 @@ def _explicit_comparison_entities(question: str) -> list[str]:
 def _recovery_candidates(
     question: str,
     existing_entities: list[str],
+    *,
+    allow_mixed_kinds: bool = False,
 ) -> tuple[list[str], int]:
     mentions = explicit_corpus_entities(question, limit=6)
     if not mentions:
@@ -102,7 +106,10 @@ def _recovery_candidates(
 
     if not existing_entities:
         mention_kinds = {item.get("kind") for item in mentions if item.get("kind")}
-        if len(mention_kinds) == 1 and len(mentions) == 2:
+        # «هندسة الحاسوب» برنامج و«IT» تحلّ إلى كليةٍ في هذه المدونة، فاشتراط
+        # تطابق النوع كان يمنع أوضح مقارنةٍ في السجل الحي. حين يكون الشكل
+        # صريحاً والكيانان اثنين بالضبط، الاختلافُ في النوع لا يبطل المقارنة.
+        if len(mentions) == 2 and (allow_mixed_kinds or len(mention_kinds) == 1):
             return [str(item["value"]) for item in mentions], len(mentions)
 
     return [], len(mentions)
@@ -208,11 +215,43 @@ def _raw_model_comparison_count(semantic: dict[str, Any]) -> int | None:
     return value if isinstance(value, int) else None
 
 
+# «ما الفرق بين X و Y» شكلٌ صريح لا يحتاج تصنيفَ نموذج كي يُعرَف.
+_COMPARISON_MARKER_RE = re.compile(
+    r"(الفرق|الفروق|الاختلاف|الفروقات|قارن|مقارنه|مقارنة|ايهما|أيهما|"
+    r"vs|افضل\s+.*\s+ام)"
+)
+
+
+def _looks_like_explicit_comparison(question: str) -> bool:
+    return bool(_COMPARISON_MARKER_RE.search(normalize_arabic(question or "")))
+
+
 def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[str, Any] | None:
-    if str(semantic.get("operation") or "") != "compare":
-        return None
-    if semantic.get("needs_clarification") or str(semantic.get("decision") or "") == "clarify":
-        return None
+    question = str(getattr(plan, "original_question", "") or "")
+    declared_compare = str(semantic.get("operation") or "") == "compare"
+    clarifying = bool(
+        semantic.get("needs_clarification")
+        or str(semantic.get("decision") or "") == "clarify"
+    )
+    # المخطط صنّف «ما هو الفرق بين هندسة الحاسوب وال it؟» قائمةً لا مقارنةً،
+    # فلم تعمل مصفوفة المقارنة أصلاً: طرفٌ واحد استُرجع له دليل والطرف
+    # الآخر كُتب من معرفة النموذج ثم نُفي وجوده. الشكل الصريح + كيانان
+    # تعرفهما المدونة كافيان لتقرير أنها مقارنة، مهما قال المخطط.
+    forced = False
+    if not declared_compare or clarifying:
+        mentions = explicit_corpus_entities(question, limit=6)
+        if not (
+            config.COMPARISON_DETERMINISTIC_FALLBACK
+            and _looks_like_explicit_comparison(question)
+            and len(mentions) >= 2
+        ):
+            return None
+        forced = True
+        semantic["operation"] = "compare"
+        if clarifying:
+            semantic["needs_clarification"] = False
+            if str(semantic.get("decision") or "") == "clarify":
+                semantic["decision"] = "planned"
 
     existing_entities = [
         str(value).strip()
@@ -220,8 +259,9 @@ def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[st
         if str(value or "").strip()
     ]
     before_count = len(existing_entities)
-    question = str(getattr(plan, "original_question", "") or "")
-    candidates, explicit_count = _recovery_candidates(question, existing_entities)
+    candidates, explicit_count = _recovery_candidates(
+        question, existing_entities, allow_mixed_kinds=forced,
+    )
     recovered = False
 
     if before_count < 2 and len(candidates) == 2:

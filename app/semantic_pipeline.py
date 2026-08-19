@@ -310,7 +310,17 @@ def _semantic_summary(
                 }
                 & {"programs", "faculties"}
             ):
-                summary.pop("active_result_set", None)
+                # كان `pop`: دور واحد لا يطلب برامج/كليات يمحو المجموعة
+                # النشطة نهائياً، فتنقطع الإحالة «كم عددهم؟» بعده. الحالة
+                # تُوسَم محمولةً/بائتة بدل حذفها، والتحقق يبقى هو الحكم.
+                carried = summary.get("active_result_set")
+                if isinstance(carried, dict):
+                    carried = copy.deepcopy(carried)
+                    carried["carried_through_unrelated_turn"] = True
+                    carried["source"] = (
+                        carried.get("source") or "previous_turn"
+                    )
+                    summary["active_result_set"] = carried
                 summary.pop("active_set", None)
             binding = contract.get("result_set_binding")
             if isinstance(binding, dict):
@@ -505,7 +515,17 @@ def _apply_registered_projection(
     if "runtime" in components:
         from app.semantic_runtime_contract import _propagate_clarification
 
-        _propagate_clarification(plan, frame, decision)
+        # كان الاستيضاح يُطبَّق خارج حارس `applied`، فيُفرض حتى حين رفض
+        # `_apply_semantic_plan_base` القراءة الدلالية كلها. قراءةٌ مرفوضة
+        # لا يجوز أن يبقى منها أقوى قرار فيها.
+        if applied:
+            _propagate_clarification(plan, frame, decision)
+        else:
+            runtime = decision.get("semantic_runtime_contract")
+            if isinstance(runtime, dict):
+                runtime["clarification_not_propagated"] = {
+                    "reason": "semantic_reading_not_applied",
+                }
         slot_contract = decision.get("semantic_slot_contract")
         referenced = (
             slot_contract.get("referenced_result_set")

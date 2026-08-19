@@ -615,6 +615,18 @@ def _metadata_name_matches(expected: str, actual: str) -> bool:
     return _same_name(expected, actual)
 
 
+_FACULTY_PREFIX_RE = re.compile(r"^(?:كليه|كلية)\s+")
+
+
+def _faculty_key(value: object) -> str:
+    """اسم الكلية بلا بادئة «كلية».
+
+    المدونة تكتب الكلية نفسها بصيغتين («كلية الآداب» و«الآداب»)، فكان
+    البرنامج الواحد يمرّ مرتين بمفتاحين مختلفين ويظهر مكرراً في القائمة.
+    """
+    return _FACULTY_PREFIX_RE.sub("", _normalized(value)).strip()
+
+
 def _complete_program_set(
     bot: Any,
     plan: Any,
@@ -641,21 +653,37 @@ def _complete_program_set(
     explicit_degree = _degree_from_text(
         str(getattr(plan, "original_question", "") or "")
     )
-    if not faculty and not explicit_degree:
-        # Keep unscoped programme discovery on the ordinary retrieval path.
-        # A named faculty or an explicit academic degree is required before
-        # this resolver may claim that its structured catalogue is complete.
-        return None
     scope = dict(getattr(claim, "scope", {}) or {})
-    degree = (
-        (explicit_degree if not faculty else None)
+    # إشارة المرحلة قد تأتي من نص السؤال أو من نطاق الادعاء أو من الكيانات.
+    # «غير مقيَّد» يعني غياب الكلية **وغياب** المرحلة من كل هذه المصادر.
+    degree_signal = (
+        explicit_degree
         or scope.get("degree_level")
         or (entities.get("degree_level") if isinstance(entities, dict) else None)
-        or explicit_degree
-        or "bachelor"
     )
+    unscoped = not faculty and not degree_signal
+    if unscoped and not config.UNSCOPED_PROGRAM_CATALOG_ENABLED:
+        # Historic behaviour: unscoped programme discovery stayed on the
+        # ordinary retrieval path.
+        return None
+    if unscoped:
+        # «ايش في تخصصات عندكم في الجامعة؟» كان يسقط إلى استرجاع top-K
+        # فيعيد عيّنةً مبتورةً من كلياتٍ قليلة (بلا الهندسة ولا تكنولوجيا
+        # المعلومات ولا الاقتصاد) ويقدّمها كأنها القائمة. السجلّ المنظم
+        # يعدّها كاملةً ومجموعةً بالكلية وموسومةً بالمرحلة — ولا يختار
+        # مرحلةً بالنيابة عن السائل حين لم يذكر واحدة.
+        degree = None
+    elif faculty:
+        degree = (
+            scope.get("degree_level")
+            or (entities.get("degree_level") if isinstance(entities, dict) else None)
+            or explicit_degree
+            or "bachelor"
+        )
+    else:
+        degree = degree_signal
 
-    entries: list[tuple[str, str, str]] = []
+    entries: list[tuple[str, str, str, str]] = []
     seen: set[str] = set()
     sources: list[str] = []
     store = bot._uploaded
@@ -684,11 +712,19 @@ def _complete_program_set(
             if not program:
                 continue
             identity = str(item.get("canonical_id") or "").strip()
-            key = identity or _normalized(program)
+            # المفتاح كان اسم البرنامج وحده، و«الأحياء» موجود في كلية
+            # العلوم وكلية التربية معاً — فكان أحدهما يبتلع الآخر. المفتاح
+            # الآن (برنامج + كلية + مرحلة) وهو ما يمنع التكرار أيضاً حين
+            # يصل السجل نفسه من مقطعين.
+            key = identity or "|".join((
+                _normalized(program),
+                _faculty_key(actual_faculty),
+                _normalized(actual_degree),
+            ))
             if not key or key in seen:
                 continue
             seen.add(key)
-            entries.append((program, actual_faculty, collection))
+            entries.append((program, actual_faculty, actual_degree, collection))
             if collection not in sources:
                 sources.append(collection)
 
@@ -703,15 +739,16 @@ def _complete_program_set(
         "entity_kind": "faculty" if faculty else None,
         "filters": {
             **({"faculty": faculty} if faculty else {}),
-            "degree_level": degree,
+            **({"degree_level": degree} if degree else {}),
         },
         "members": [
             {
                 "faculty": actual_faculty,
                 "program": program,
+                "degree_level": actual_degree,
                 "sources": [source],
             }
-            for program, actual_faculty, source in entries
+            for program, actual_faculty, actual_degree, source in entries
         ],
         "unique_count": len(entries),
         "completeness_verified": True,
@@ -722,18 +759,36 @@ def _complete_program_set(
     if hasattr(plan, "verified_result_set") or hasattr(plan, "__dict__"):
         plan.verified_result_set = state
 
-    degree_label = {
-        "bachelor": "بكالوريوس",
-        "masters": "ماجستير",
-        "phd": "دكتوراه",
-    }.get(str(degree), str(degree or "غير محدد"))
+    def _degree_label(value: object) -> str:
+        return {
+            "bachelor": "بكالوريوس",
+            "masters": "ماجستير",
+            "master": "ماجستير",
+            "phd": "دكتوراه",
+            "doctorate": "دكتوراه",
+        }.get(str(value or ""), str(value or "غير محدد"))
+
+    # مجموعةٌ بالكلية وموسومةٌ بالمرحلة: القائمة المسطّحة كانت تُقرأ ككتلة
+    # من تسعين سطراً بلا بنية، ويتعذّر معها تمييز مرحلة البرنامج أصلاً.
+    grouped: dict[str, list[tuple[str, str]]] = {}
+    for program, actual_faculty, actual_degree, _source in entries:
+        grouped.setdefault(actual_faculty or "غير مسماة", []).append(
+            (program, actual_degree)
+        )
+    body: list[str] = []
+    for faculty_name in sorted(grouped):
+        members = grouped[faculty_name]
+        body.append(f"{faculty_name} ({len(members)}):")
+        for program, actual_degree in members:
+            body.append(f"  - {program} — {_degree_label(actual_degree)}")
     lines = [
         _COMPLETE_PROGRAM_HEADER,
         *([f"الكلية: {faculty}"] if faculty else ["النطاق: جميع الكليات"]),
-        f"المرحلة: {degree_label}",
+        f"المرحلة: {_degree_label(degree) if degree else 'جميع المراحل'}",
+        f"عدد الكليات: {len(grouped)}",
         f"عدد البرامج الفريدة: {len(entries)}",
-        "البرامج:",
-        *(f"- {program}" for program, _faculty, _source in entries),
+        "البرامج مجموعةً بالكلية:",
+        *body,
     ]
     if sources:
         lines.append("المصادر المهيكلة: " + "، ".join(sources))
@@ -743,6 +798,8 @@ def _complete_program_set(
         "field": "programs",
         "entity": faculty,
         "degree_level": degree,
+        "unscoped": bool(unscoped),
+        "faculty_count": len(grouped),
         "unique_count": len(entries),
         "source_count": len(sources),
     })

@@ -12,6 +12,7 @@ import re
 import sys
 import threading
 import time
+from contextvars import ContextVar
 from datetime import date
 from typing import Callable, List
 from uuid import uuid4
@@ -19,6 +20,7 @@ from uuid import uuid4
 import numpy as np
 
 from app import (
+    answer_check,
     auth,
     config,
     embeddings,
@@ -71,6 +73,16 @@ from app.semantic_rag import (
 )
 
 log = get_logger("chatbot")
+
+# هل بُترت آخر إجابة توليد (finish_reason=length بعد نفاد المحاولات)؟
+# كانت تُسلَّم بلا أي علامة تصل إلى الميتاداتا أو حالة الدور.
+_ANSWER_TRUNCATED: ContextVar[bool] = ContextVar(
+    "answer_generation_truncated", default=False
+)
+
+
+def last_generation_truncated() -> bool:
+    return bool(_ANSWER_TRUNCATED.get())
 
 
 def run_semantic_planner(*args, **kwargs):
@@ -198,11 +210,26 @@ class IUGChatbot:
         ))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _embedding_space_degraded() -> bool:
+        """هل سقط المزود إلى بادئات Query:/Document: بعد بناء الفهرس؟
+
+        السقوط ينتج فضاء متجهات مختلفاً عن الفهرس المحفوظ بلا أي خطأ
+        ظاهر — الاسترجاع يتحول ضجيجاً صامتاً. نجعله مرئياً في /health
+        وقاطعاً للجاهزية بدل خدمة استعلامات من فضاء غير مطابق.
+        """
+        return bool(
+            config.EMBED_PREFIX_FALLBACK_FATAL
+            and embeddings.task_parameter_mode() == "prefix"
+        )
+
     def readiness(self) -> dict:
+        embedding_degraded = self._embedding_space_degraded()
         index_ready = bool(
             self._readiness_state == "ready"
             and self._kb.index_ready
             and self._uploaded.index_ready
+            and not embedding_degraded
         )
         mongo_governance = file_catalog.runtime_governance_snapshot(
             schedule_refresh=False
@@ -221,6 +248,7 @@ class IUGChatbot:
             "embedding_passage_profile": config.embedding_profile(query=False),
             "embedding_query_profile": config.embedding_profile(query=True),
             "embedding_task_mode": embeddings.task_parameter_mode(),
+            "embedding_vector_space_degraded": embedding_degraded,
             "index_backend": config.INDEX_BACKEND,
             "dense_index": self._uploaded.dense_index_report,
             "failed_sources": self._uploaded.failed_sources,
@@ -238,6 +266,16 @@ class IUGChatbot:
         for injected in-memory corpora.  Once production initialization starts,
         readiness is enforced strictly.
         """
+        if self._embedding_space_degraded():
+            # يسبق فحص الحالة «new»: فضاء متجهات مختلف عن الفهرس يعني
+            # استرجاعاً عشوائياً، وهذا أسوأ من رفض واضح.
+            raise ServiceNotReadyError(
+                "تعطّل فضاء متجهات التضمين: المزوّد رفض حقل task فسقط "
+                "النظام إلى بادئات مختلفة عن الفهرس المحفوظ. أعد بناء "
+                "الفهرس أو أصلح المزوّد "
+                "(EMBED_PREFIX_FALLBACK_FATAL=false لتجاوز الفحص).",
+                details={"embedding_task_mode": embeddings.task_parameter_mode()},
+            )
         if self._readiness_state == "new":
             return
         if (
@@ -292,10 +330,12 @@ class IUGChatbot:
         *, status: str = sessions_mod.TurnStatus.VERIFIED,
         verification: dict | None = None,
         planning: dict | None = None,
+        asserted_entities: list | None = None,
     ):
         self._sessions.push(
             sid, user, assistant, embedding, status=status,
             verification=verification, planning=planning,
+            asserted_entities=asserted_entities,
         )
 
     def clear_history(self, sid: str):
@@ -364,6 +404,7 @@ class IUGChatbot:
         *,
         user_constraints_only: bool = False,
         context_mode: str = "independent",
+        similarity_question: str | None = None,
     ):
         """(نص رسالة المستخدم مع الذاكرة المنتقاة، متجه السؤال). مشترك بين
         المسار العادي والبثّ، فالذاكرة تُبنى بنفس الطريقة في الحالتين.
@@ -385,7 +426,9 @@ class IUGChatbot:
                 else sessions_mod.format_user_memory(prompt_history)
             )
             try:
-                q_vec = embeddings.embed_query(question)
+                q_vec = embeddings.embed_query(
+                    similarity_question or question
+                )
             except Exception:
                 q_vec = None
             return (
@@ -400,6 +443,7 @@ class IUGChatbot:
         history = self.get_history(session_id)
         memory_text, q_vec, history_turn_ids = self._memory_block(
             question, history,
+            similarity_question=similarity_question,
             user_constraints_only=user_constraints_only,
             include_history=include_history,
             include_last_assistant=(
@@ -426,6 +470,7 @@ class IUGChatbot:
         started = time.perf_counter()
         usage = {
             "calls": 0,
+            "truncated": False,
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "reasoning_tokens": 0,
@@ -435,6 +480,10 @@ class IUGChatbot:
 
         def capture_usage(item: dict) -> None:
             usage["calls"] += 1
+            # finish_reason=length بعد نفاد المحاولات = إجابة مبتورة
+            # سُلِّمت كما هي. كانت تختفي هنا تماماً.
+            if str(item.get("finish_reason") or "") == "length_exhausted":
+                usage["truncated"] = True
             for key in (
                 "prompt_tokens", "completion_tokens", "reasoning_tokens",
                 "total_tokens",
@@ -503,10 +552,13 @@ class IUGChatbot:
                 "usage": usage_metadata(),
             })
             raise
+        if component == "answer_generation":
+            _ANSWER_TRUNCATED.set(bool(usage["truncated"]))
         retrieval.record_trace({
             "scope": "llm_completion",
             "component": component,
             "status": "applied",
+            "answer_truncated": bool(usage["truncated"]),
             "latency_ms": round((time.perf_counter() - started) * 1000),
             "max_tokens": max_tokens or config.LLM_MAX_TOKENS,
             "model": model or config.CHAT_API_MODEL,
@@ -522,6 +574,7 @@ class IUGChatbot:
         question: str,
         history: list,
         *,
+        similarity_question: str | None = None,
         user_constraints_only: bool = False,
         include_history: bool = True,
         include_last_assistant: bool = False,
@@ -530,8 +583,11 @@ class IUGChatbot:
         الدور عند الحفظ فلا يُعاد حسابه لاحقاً (embed_query نفسه مُكاش، فالنداء
         مجاني عندما سبق للاسترجاع تضمين السؤال ذاته). عند فشل التضمين نعود
         بأمان للسلوك القديم حرفياً: طيّ آخر الأدوار كلها بلا انتقاء."""
+        # المتجه يُحسب على الاستعلام المستقل حين يتوفر: متابعةٌ ناقصة
+        # («كم عددهم؟») تشابهها مع سؤال الموضوع يقارب الصفر، فكانت تُرفض
+        # كل الأدوار السابقة ويُحقن دور واحد. النص المُحال يمثل الموضوع.
         try:
-            vec = embeddings.embed_query(question)
+            vec = embeddings.embed_query(similarity_question or question)
         except Exception as exc:
             log.warning("⚠️ تعذّر تضمين السؤال للذاكرة — fallback نصي: %s", exc)
             prompt_history = history if include_history else []
@@ -1440,9 +1496,23 @@ class IUGChatbot:
             q_vec = None
         metadata = prepared.get("retrieval_metadata", {})
         planner_calls = int(metadata.get("semantic_planner_call_count", 1))
+        # هذا المسار كان يكتب `answer_check_issues: []` و
+        # `direct_general_low_risk` نصاً ثابتاً بلا أي فحص — أي جواب يخرج
+        # منه كان «سليماً» بحكم الكتابة لا بحكم الفحص. الفحوص نفسها
+        # المستخدمة في المسار العادي تعمل هنا الآن؛ الأدلة فارغة عمداً،
+        # فأي رابط/بريد/هاتف/نسبة في جواب «عام» يظهر بوصفه غير مسند.
+        integrity = answer_check.integrity_findings(
+            answer,
+            sources=[question],
+            excluded=[],
+            question=question,
+            entity_terms=[],
+        )
         validation = {
             "answer_check_retry": False,
-            "answer_check_issues": [],
+            "answer_check_issues": list(integrity),
+            "answer_integrity_findings": list(integrity),
+            "answer_integrity_advisory_only": True,
             "answer_check_post_retry_issues": [],
             "answer_check_safety_fallback": False,
             "final_answer_origin": "semantic_planner_direct",
@@ -1459,7 +1529,10 @@ class IUGChatbot:
                 "status": "not_applicable",
                 "decision": None,
             },
-            "verification_outcome": "direct_general_low_risk",
+            "verification_outcome": (
+                "direct_general_integrity_findings" if integrity
+                else "direct_general_integrity_clear"
+            ),
             "history_turn_ids_used": [],
             "prompt_sha256": None,
             "generation_latency_ms": 0,

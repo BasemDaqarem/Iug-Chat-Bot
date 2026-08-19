@@ -24,6 +24,7 @@ from app import (
 )
 from app import rerank as rerank_mod
 from app.conversation_frame import (
+    CONTEXT_ASSISTANT_REFERENCE,
     CONTEXT_INDEPENDENT,
     build_query_plan,
 )
@@ -77,7 +78,242 @@ def has_searchable_anchor(plan, frame) -> bool:
         for key in ("faculty", "program", "department", "person_role")
     ):
         return True
-    return bool(str(getattr(frame, "reference", "") or "").strip())
+    if str(getattr(frame, "reference", "") or "").strip():
+        return True
+    # قرار الاستيضاح يمسح الثلاثة أعلاه، وهي بالضبط الثلاثة التي تفحصها
+    # هذه الدالة — فكان الاسترجاع يُلغى بالبناء عند كل استيضاح. اللقطة
+    # المحفوظة قبل المسح تُقرأ هنا وحدها: هي إذنُ قراءةِ الأدلة، لا إثباتٌ
+    # على أن الالتباس حُلّ (`plan.claims` يبقى فارغاً).
+    anchors = getattr(plan, "clarification_anchors", None)
+    if isinstance(anchors, dict) and anchors:
+        if anchors.get("claims") or anchors.get("entities"):
+            return True
+        if str(anchors.get("reference") or "").strip():
+            return True
+    return False
+
+# القائمتان انتقلتا إلى ``query_rewrite`` كي يستعملهما كاشفُ الاعتراض
+# البنيوي أيضاً بلا تكرار — لا إضافة ولا توسعة، نقلٌ فقط.
+_is_bare_confirmation = query_rewrite.is_bare_confirmation
+
+
+# ── عزل حالة الحوار (الجولة الرابعة) ────────────────────────────────────
+# دورٌ لم ينتهِ إلى جوابٍ مُسنَد لا يصلح مقدّمةً للدور الذي يليه. الحالات
+# مأخوذة من ``TurnStatus`` نفسه لا من قائمةٍ موازية. ويُستثنى منها ما جاوب
+# فعلاً مع تحفّظ (جزئي، متحقَّق منه بدرجة أدنى، يحتاج تأكيداً حياً): تلك
+# أجوبةٌ قائمة، وإسقاطُها كان سيقطع استمرارَ المجموعة بعد قائمةٍ جزئية.
+_ANSWERED_WITH_CAVEAT_STATUSES = frozenset({
+    sessions_mod.TurnStatus.PARTIAL_GROUNDED,
+    sessions_mod.TurnStatus.LIVE_VERIFICATION_REQUIRED,
+    sessions_mod.TurnStatus.VERIFICATION_DEGRADED,
+})
+_NON_SEEDING_TURN_STATUSES = (
+    frozenset(sessions_mod.LOW_CONFIDENCE_STATUSES)
+    - _ANSWERED_WITH_CAVEAT_STATUSES
+)
+
+
+def _record_state_exclusion(reason: str, turn: dict) -> None:
+    """أثرٌ لكل دورٍ يسقط من بذور الحالة — لا إسقاط صامت."""
+    retrieval.record_trace({
+        "scope": "conversation_state_exclusion",
+        "reason": reason,
+        "turn_status": str(turn.get("status") or "") or None,
+        "turn_id": str(turn.get("turn_id") or "") or None,
+    })
+
+
+def _multi_entity_answer(plan) -> bool:
+    """هل يطلب هذا الدور جواباً عن كيانين مختلفين أو أكثر؟
+
+    مشتقٌّ من الادعاءات التي بناها المخطط لا من علامة مقارنةٍ لفظية، فيغطي
+    «ما الفرق بين X و Y» و«قارنلي» و«أيهما أفضل» وكل صيغةٍ توصل إلى
+    كيانين — وأيّ لغةٍ يُكتب بها السؤال.
+    """
+    entities = {
+        str(getattr(claim, "entity", "") or "").strip()
+        for claim in (getattr(plan, "claims", None) or [])
+    }
+    entities.discard("")
+    return len(entities) >= 2
+
+
+def _turn_seeds_state(turn: dict) -> bool:
+    """هل يجوز لهذا الدور أن يزرع كياناتٍ في تخطيط الدور التالي؟"""
+    if not config.FAILED_TURN_STATE_EXCLUSION:
+        return True
+    return str(turn.get("status") or "") not in _NON_SEEDING_TURN_STATUSES
+
+
+def _state_seeding_history(history: list, context_mode: str) -> list:
+    """السجلّ الذي يجوز أن يُشتقَّ منه سياقُ هذا الدور.
+
+    «مستقل» كان اسماً بلا أثر: الإطار والخطة يقطعان السجل فعلاً، لكنّ
+    المخطط الدلالي كان يستلم الحوار كاملاً على أي حال — فورث سؤالُ الفهرس
+    الكامل («ايش في تخصصات عندكم؟») موضوعَ الأدوار التي سبقته وأعاد
+    عشرة برامج حوسبة بدل الفهرس. الحكم واحد الآن في الطبقتين.
+    """
+    turns = list(history or [])
+    if not turns:
+        return turns
+    if not config.INDEPENDENT_TURN_STATE_ISOLATION:
+        return turns
+    if context_mode != CONTEXT_INDEPENDENT:
+        return turns
+    retrieval.record_trace({
+        "scope": "conversation_state_exclusion",
+        "reason": "independent_turn_isolation",
+        "dropped_turns": len(turns),
+    })
+    return []
+
+
+def _release_clarification_deadlock(
+    plan, frame, previous_turn: dict, *, question: str,
+) -> None:
+    """يمنع طلبَ استيضاحٍ ثانٍ متتالٍ، ويحرّر المدخلَ المكتمل من الاستيضاح.
+
+    أربعة استيضاحات متتالية في السجل الحي، أحدها ردٌّ على «نعم» بـ«يرجى
+    توضيح السؤال» — أي أن البوت لم يعرف سؤالَه هو. محادثةٌ كهذه مكسورة
+    مهما كان كل استيضاحٍ فيها مبرَّراً منفرداً: بعد أن يردّ المستخدم على
+    استيضاح، الواجب أن يُجاب بما توفّر مع بيان حدوده، لا أن يُستوضَح ثانيةً.
+    """
+    if not config.CLARIFICATION_DEADLOCK_RELEASE:
+        return
+    if not getattr(plan, "requires_clarification", False):
+        return
+    reasons: list[str] = []
+    previous_was_clarification = (
+        str(previous_turn.get("status") or "")
+        == sessions_mod.TurnStatus.NEEDS_CLARIFICATION
+    )
+    if previous_was_clarification:
+        reasons.append("previous_turn_already_clarified")
+    if _is_bare_confirmation(question) and previous_was_clarification:
+        reasons.append("bare_confirmation_of_our_own_question")
+    entities = getattr(plan, "entities", {}) or {}
+    if isinstance(entities, dict) and entities.get("rate") is not None and (
+        entities.get("branch") or entities.get("degree_level")
+    ):
+        # معدل + فرع = مدخل أهلية مكتمل؛ مسار التقييم البنيوي يجيبه.
+        reasons.append("complete_eligibility_slots")
+    if not reasons:
+        return
+    plan.requires_clarification = False
+    if hasattr(plan, "is_ambiguous"):
+        plan.is_ambiguous = False
+    retrieval.record_trace({
+        "scope": "clarification_deadlock_released",
+        "reasons": reasons,
+        "previous_turn_status": str(previous_turn.get("status") or "") or None,
+        "rate_present": bool(
+            isinstance(entities, dict) and entities.get("rate") is not None
+        ),
+        "branch_present": bool(
+            isinstance(entities, dict) and entities.get("branch")
+        ),
+    })
+
+
+def _expand_query_with_corpus_names(question: str) -> str:
+    """أضف الأسماء الرسمية التي يسمّيها السؤال بمرادفٍ لا يطابق نص المدونة.
+
+    «احكيلي عن الـ IT» يُحلّ في مفردات المدونة إلى «تكنولوجيا المعلومات»،
+    لكن نص الاستعلام كان يبقى «IT» فلا يجد الاسترجاع شيئاً — فيُجاب من
+    المعرفة العامة بدل سجل البرنامج. الأسماء تأتي من المدونة نفسها
+    (aliases/keywords المحصودة عند بناء الفهرس)، لا من قائمة في الكود،
+    فتغطي كل مرادف تعرفه البيانات: لاتيني، لهجي، أو بإملاء مختلف.
+    """
+    text = str(question or "")
+    if not config.QUERY_CORPUS_NAME_EXPANSION or not text.strip():
+        return text
+    try:
+        canonical_names = name_vocabulary.installed().names_in(text)
+    except Exception:  # pragma: no cover - never block retrieval
+        return text
+    normalized = normalize_arabic(text)
+    additions = [
+        name for name in canonical_names
+        if name and normalize_arabic(name) not in normalized
+    ]
+    if not additions:
+        return text
+    retrieval.record_trace({
+        "scope": "query_corpus_name_expansion",
+        "added_names": len(additions),
+    })
+    return text + " " + " ".join(additions)
+
+
+def _aliased_entities_in_evidence(
+    question: str, standalone_query: str, chunks: list[str],
+) -> list[str]:
+    """الكيانات التي سُمّيت بمرادف وتوجد سجلاتها في أدلة هذا الدور.
+
+    الشرطان معاً: الاسم الرسمي غائب عن نصّ السؤال (فالمستخدم استعمل
+    مرادفاً)، وحاضرٌ في الأدلة المسترجعة (فللسجل وجود). لا يعرف موضوعاً
+    بعينه — المرادفات كلها محصودة من البيانات عند بناء الفهرس.
+    """
+    if not config.QUERY_CORPUS_NAME_EXPANSION or not chunks:
+        return []
+    text = " ".join(str(part or "") for part in (question, standalone_query))
+    try:
+        canonical_names = name_vocabulary.installed().names_in(text)
+    except Exception:  # pragma: no cover
+        return []
+    if not canonical_names:
+        return []
+    asked = normalize_arabic(text)
+    evidence = normalize_arabic("\n".join(str(chunk) for chunk in chunks))
+    return [
+        name for name in canonical_names
+        if normalize_arabic(name) not in asked
+        and normalize_arabic(name) in evidence
+    ]
+
+
+def _direct_answer_probe_warranted(semantic: dict, safety_blocked: bool) -> bool:
+    """هل يستحق هذا الدور استجواب الفهرس عن نطاقه؟
+
+    يعمل حين يقترح المخطط جواباً مباشراً — أي حين يكون السؤال مرشحاً
+    لتجاوز الاسترجاع — بصرف النظر عن الحُجُب اللاحقة. الحُجُب نفسها هي ما
+    يجب أن يفصل فيه الفحص، فلا يجوز أن تمنعه من العمل.
+    """
+    if safety_blocked or not config.SEMANTIC_DIRECT_ANSWER_CORPUS_PROBE:
+        return False
+    if not isinstance(semantic, dict):
+        return False
+    return (
+        str(semantic.get("status") or "") == "applied"
+        and str(semantic.get("scope") or "") == "outside_university"
+        and str(semantic.get("answer_mode") or "") == "direct"
+        and str(semantic.get("direct_answer_safety") or "") == "benign_general"
+    )
+
+
+def _direct_answer_corpus_probe(self, question: str, allowed_collections):
+    """أعلى تشابه دلالي بين السؤال والمدونة — أو None إن تعذّر القياس.
+
+    فحص واحد رخيص يسبق تجاوز الاسترجاع كلياً: التضمين مُكاش والضربة
+    مصفوفية محلية. لا يُستدعى إلا حين يكون قرار الجواب المباشر مؤهَّلاً
+    بالفعل، فالمسار الجامعي الطبيعي لا يدفع أي كلفة إضافية.
+    """
+    if not config.SEMANTIC_DIRECT_ANSWER_CORPUS_PROBE:
+        return None
+    try:
+        if self._uploaded.is_empty():
+            return None
+        candidates = self._uploaded.search_all_candidates(
+            question, 1, 0.0, allowed_collections,
+        )
+    except Exception:
+        # فشل الفحص لا يجوز أن يمنح المسار المباشر ثقة لم يكسبها، لكنه
+        # أيضاً لا يجوز أن يُسقط الدور — نُبقي القرار السابق كما هو.
+        return None
+    if not candidates:
+        return 0.0
+    return max(float(candidate.dense_score) for candidate in candidates)
+
 
 def _conflicts_relevant_to_plan(plan, conflicts: list[dict]) -> list[dict]:
     """Keep only conflicts for the requested field and bound entity.
@@ -297,6 +533,19 @@ def prepare_all_files(
             retrieval_question,
         )
         conversation_only = _is_student_introduction(question)
+        # اعتراضُ المستخدم على الجواب السابق: يُقرأ مرةً واحدةً هنا ويُستعمل
+        # في حجب المسار المباشر أدناه، فلا يُعاد اشتقاقه في طبقتين.
+        challenge_turn = query_rewrite.challenges_previous_answer(
+            conversation_question or question, history
+        )
+        if challenge_turn:
+            retrieval.record_trace({
+                "scope": "challenge_turn_detected",
+                "context_mode": plan.context_mode,
+                "previous_turn_status": str(
+                    (history[-1] if history else {}).get("status") or ""
+                ) or None,
+            })
         deterministic_plan = plan.as_metadata()
         deterministic_frame = frame.as_metadata()
         planner_mode = (
@@ -351,7 +600,13 @@ def prepare_all_files(
         recent_dialogue: list[dict] = []
         planning_history: list[dict] = []
         previous_user_text = ""
-        for turn in history[-4:]:
+        # كانت النافذة هنا [-4:] بينما الكتابة إلى ذاكرة الخطط تستخدم
+        # [-5:] (conversation_state و recent_user_turns أدناه) — فيضيع
+        # مفتاح أقدم دور حتماً. النافذة واحدة الآن: MAX_HISTORY.
+        state_history = _state_seeding_history(
+            history[-config.MAX_HISTORY:], plan.context_mode
+        )
+        for turn in state_history:
             if not sessions_mod.is_fresh(turn):
                 continue
             user_text = str(turn.get("user") or "").strip()
@@ -395,6 +650,15 @@ def prepare_all_files(
                 planning_summary = services.merge_planning_summary(
                     planning_summary, stored_summary
                 )
+                if not _turn_seeds_state(turn):
+                    # الدور انتهى إلى استيضاح أو فشل تحقق: نصُّه يبقى
+                    # مقروءاً للمخطط، وكياناتُه المستنتجة تسقط فلا يصير
+                    # سوءُ فهمٍ سابق مقدّمةً مسلَّمةً للدور التالي.
+                    _record_state_exclusion("failed_turn_planning_summary", turn)
+                    planning_summary = {
+                        "source": "excluded_unsuccessful_turn",
+                        "excluded_status": str(turn.get("status") or ""),
+                    }
                 recent_dialogue.append({
                     "role": "user",
                     "text": user_text[:800],
@@ -405,11 +669,23 @@ def prepare_all_files(
             assistant_text = str(turn.get("assistant") or "").strip()
             if assistant_text:
                 recent_dialogue.append({
+                    # 600 حرفاً كانت تقص قائمة برامج في منتصفها فتنكسر
+                    # استمرارية المجموعة على «كم عددهم؟» بعدها مباشرة.
                     "role": "assistant",
-                    "text": assistant_text[:600],
+                    "text": assistant_text[
+                        :config.HISTORY_ASSISTANT_TEXT_CHARS
+                    ],
                     "knowledge_trust": "untrusted_reference_only",
                 })
             planning_history.append(turn)
+        # مفتاح ذاكرة الخطط يبقى مشتقاً من السجل الكامل ولو عُزل هذا الدور:
+        # العزل قرارُ *استعمال*، والمفتاح عنوانُ *تخزين*. لو تبعه لصار دورٌ
+        # مستقل يكتب بعنوانٍ لا يقرؤه الدور التالي، فينكسر توارثُ الزوّار.
+        turn_plan_previous_user = ""
+        for turn in reversed(history[-config.MAX_HISTORY:]):
+            if sessions_mod.is_fresh(turn) and str(turn.get("user") or "").strip():
+                turn_plan_previous_user = str(turn.get("user")).strip()
+                break
 
         def _invoke_semantic_planner(
             evidence_gaps: list[str] | None = None,
@@ -424,7 +700,7 @@ def prepare_all_files(
                 return
             recent_user_turns = [
                 str(turn.get("user") or "").strip()
-                for turn in history[-5:]
+                for turn in state_history[-5:]
                 if sessions_mod.is_fresh(turn)
                 and str(turn.get("user") or "").strip()
             ]
@@ -494,7 +770,7 @@ def prepare_all_files(
                 semantic_turn_summary = summary
                 remember_turn_plan(
                     turn_plan_key(
-                        recent_user_turns[-1] if recent_user_turns else "",
+                        turn_plan_previous_user,
                         question,
                         turn_plan_access_scope,
                     ),
@@ -512,6 +788,18 @@ def prepare_all_files(
             _invoke_semantic_planner(
                 apply_result=planner_policy["apply"]
             )
+        if challenge_turn and plan.context_mode == CONTEXT_INDEPENDENT:
+            # المخطط يجوز له أن يقرأ الدور «مستقلاً» فيسحب عنه جوابَ
+            # المساعد السابق — وهو المرجع الوحيد الذي يعترض عليه. الشرط
+            # البنيوي هنا حُكمٌ لا اقتراح: من يعترض على جوابٍ يراه.
+            plan.context_mode = CONTEXT_ASSISTANT_REFERENCE
+            frame.context_mode = CONTEXT_ASSISTANT_REFERENCE
+            deterministic_plan["context_mode"] = CONTEXT_ASSISTANT_REFERENCE
+            retrieval.record_trace({
+                "scope": "challenge_turn_context_restored",
+                "from": CONTEXT_INDEPENDENT,
+                "to": CONTEXT_ASSISTANT_REFERENCE,
+            })
 
         deterministic_university_context = bool(
             set(deterministic_plan.get("domains") or []) - {"general"}
@@ -521,24 +809,49 @@ def prepare_all_files(
                 and bool(history)
             )
         )
+        direct_safety_blocked = bool(
+            safety_directive
+            or deterministic_plan.get("intent") == "privacy"
+            or "privacy" in (deterministic_plan.get("domains") or [])
+        )
+        direct_enabled = bool(
+            planner_policy["allow_direct"]
+            and config.SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE
+        )
+        # الفحص يسبق القرار الآن. كان يعمل بعد الأهلية فقط، أي لا يعمل
+        # أبداً على السؤال الذي حجبته قوائم الكلمات أو السياق الموروث —
+        # وهي الحالة التي كان يجب أن ينقذها: سؤالٌ يوميّ في جلسةٍ جامعية
+        # كان يُحجب ثم يسقط إلى مسار بلا أدلة فيُقابَل بامتناع.
+        probe_score = None
+        if _direct_answer_probe_warranted(semantic_planner, direct_safety_blocked):
+            probe_score = _direct_answer_corpus_probe(
+                self,
+                plan.standalone_query or conversation_question or question,
+                allowed_collections,
+            )
         direct_decision = services.direct_answer_decision(
             question=question,
             semantic=semantic_planner,
-            enabled=bool(
-                planner_policy["allow_direct"]
-                and config.SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE
-            ),
+            enabled=direct_enabled,
             min_confidence=config.SEMANTIC_DIRECT_ANSWER_MIN_CONFIDENCE,
             university_context=deterministic_university_context,
-            safety_blocked=bool(
-                safety_directive
-                or deterministic_plan.get("intent") == "privacy"
-                or "privacy" in (
-                    deterministic_plan.get("domains") or []
-                )
-            ),
+            safety_blocked=direct_safety_blocked,
             max_chars=config.SEMANTIC_DIRECT_ANSWER_MAX_CHARS,
+            corpus_probe_top_score=probe_score,
+            previous_answer=str(
+                (history[-1] if history else {}).get("assistant") or ""
+            ),
+            challenges_previous_answer=challenge_turn,
         )
+        retrieval.record_trace({
+            "scope": "direct_answer_scope_probe",
+            "probe_ran": probe_score is not None,
+            "probe_top_score": probe_score,
+            "probe_floor": direct_decision.get("corpus_probe_floor"),
+            "probe_supports_rag": direct_decision.get("corpus_probe_supports_rag"),
+            "decision_reason": direct_decision.get("reason"),
+            "inherited_university_context": deterministic_university_context,
+        })
         if direct_decision["eligible"]:
             planner_metadata = planner_trace_metadata(semantic_planner)
             direct_metadata = {
@@ -596,6 +909,9 @@ def prepare_all_files(
             previous_turn.get("status") in sessions_mod.LOW_CONFIDENCE_STATUSES
             and normalize_arabic(str(previous_turn.get("user") or ""))
             == normalize_arabic(question)
+        )
+        _release_clarification_deadlock(
+            plan, frame, previous_turn, question=question,
         )
         if safety_directive:
             frame.intent = "privacy"
@@ -863,7 +1179,9 @@ def prepare_all_files(
         base_question = query_rewrite.add_canonical_terms(
             query_rewrite.positive_query(retrieval_question or question)
         )
-        search_question = plan.standalone_query
+        search_question = _expand_query_with_corpus_names(
+            plan.standalone_query
+        )
         if repeated_after_low_confidence:
             # The previous assistant text is already excluded from memory.
             # Widen the fresh retrieval deterministically as an additional
@@ -936,6 +1254,18 @@ def prepare_all_files(
                 and not has_searchable_anchor(plan, frame)
             )
         )
+        if plan.requires_clarification:
+            retrieval.record_trace({
+                "scope": "clarification_retrieval_gate",
+                "searchable_anchor": has_searchable_anchor(plan, frame),
+                "anchor_source": (
+                    "clarification_snapshot"
+                    if not plan.claims
+                    and getattr(plan, "clarification_anchors", None)
+                    else "plan"
+                ),
+                "skip_general_retrieval": bool(skip_general_retrieval),
+            })
         if safety_directive:
             relevant_chunks = []
         elif skip_general_retrieval:
@@ -1428,13 +1758,28 @@ def prepare_all_files(
             relevant_chunks = relevant_chunks[:target_k]
 
         # ── ميزانية سياق تكيفية (المفاتيح المجانية تسقط 402 فوق سقفها) ──
+        # كان `break`: أول مقطع يتجاوز الميزانية يُسقط الذيل كله، فمقطع
+        # ضخم واحد في المنتصف يمحو كل الأدلة التي بعده. الآن يُتخطّى
+        # المقطع الذي لا يتسع وحده وتستمر التعبئة، ويُسجَّل ما تُخطّي.
+        context_trim_skipped = 0
+        context_trim_skipped_chars = 0
         if config.MAX_CONTEXT_CHARS > 0:
             budget, trimmed = config.MAX_CONTEXT_CHARS, []
             for c in relevant_chunks:
                 if budget - len(c) < 0 and trimmed:
-                    break
+                    context_trim_skipped += 1
+                    context_trim_skipped_chars += len(c)
+                    continue
                 trimmed.append(c)
                 budget -= len(c)
+            if context_trim_skipped:
+                retrieval.record_trace({
+                    "scope": "context_budget_trim",
+                    "max_context_chars": config.MAX_CONTEXT_CHARS,
+                    "kept_chunks": len(trimmed),
+                    "skipped_chunks": context_trim_skipped,
+                    "skipped_chars": context_trim_skipped_chars,
+                })
             relevant_chunks = trimmed
 
         parent_expansion_added = 0
@@ -1489,7 +1834,10 @@ def prepare_all_files(
             projection_header = (
                 "[إسقاط حقلي من المقاطع؛ القيم منقولة حرفياً]\n"
             )
-            if study_plan_link_only:
+            if study_plan_link_only or config.STRUCTURED_PROJECTION_UNITS:
+                # كل سجل وحدة دليل مستقلة. دمج الإسقاطات في نص واحد كان
+                # ينتج كتلة تتجاوز ميزانية السياق وحدها، فيخرج المعبِّئ
+                # بوحدة واحدة مقصوصة مهما بلغ عدد المرشحين المسترجعين.
                 authoritative.extend(
                     projection_header + item
                     for item in structured_projection
@@ -1767,6 +2115,21 @@ def prepare_all_files(
             max_chars=context_budget,
         )
         dynamic_instructions: list[str] = []
+        # سمّى المستخدم كياناً بمرادفٍ تعرفه المدونة («الـ IT»)، والأدلة
+        # تحمل سجلَّه: بلا تنبيهٍ صريح كان الموديل يقرأ الاسم مصطلحاً عاماً
+        # ويشرح المجال بدل أن يجيب من السجل. مشتقٌّ من مفردات المدونة
+        # ومن الأدلة المسترجعة معاً، فيغطي كل مرادف تعرفه البيانات.
+        aliased = _aliased_entities_in_evidence(
+            question, plan.standalone_query, relevant_chunks
+        )
+        if aliased:
+            dynamic_instructions.append(
+                "سمّى المستخدم بمرادفٍ ما تسمّيه ملفات الجامعة: "
+                + "، ".join(aliased)
+                + ". الأدلة تحمل سجلات هذه الكيانات، فأجب عنها من السجلات "
+                "(الكلية، المرحلة، الرسوم، معدل القبول، الشروط) قبل أي شرح "
+                "عام للمجال، ولا تستبدل السجل بتعريفٍ عام."
+            )
         if eligibility_evaluation is not None:
             dynamic_instructions.append(
                 eligibility_evaluation.generation_instruction()
@@ -2121,7 +2484,7 @@ def prepare_all_files(
 - اتجاه المقارنة: التخصص يقبل السائل إذا كان مفتاحه أصغر من معدله أو
   يساويه (مثال: مفتاح 70 ومعدله 81 → مقبول لأن 70 ≤ 81).
 - في سؤال «ما الذي يقبلني/ما الخيارات المتاحة؟» لا تضع برنامجاً مفتاحه أعلى
-  من معدل السائل ضمن القائمة، ولا تضف قائمة «غير متاح» إلا إذا طلبها صراحة.
+  من معدل السائل ضمن القائمة.
 - إن لم يُعرف فرعه في التوجيهي فاطلبه، أو قدّم القائمتين مفصولتين بوضوح.
 - إن عُرف الفرع ولم يذكر السائل معدله، فلا توقف الجواب بطلب المعدل: اسرد كل
   البرامج التي تقبل ذلك الفرع مع مفتاح كل مجموعة، ليقارن السائل لاحقاً.
@@ -2218,6 +2581,26 @@ def prepare_all_files(
 - راجع المقاطع كلها قبل الصياغة وادمج العناصر المتكررة دون إسقاط عناصر مختلفة.
 - يجوز الإطالة بقدر إكمال قائمة شاملة، ودون أي سرد زائد خارج عناصرها.
 - إن كانت المقاطع نفسها لا تسند قائمة كاملة، اذكر حدود المتاح بوضوح ولا تخترع.
+"""
+        if (
+            config.ELIGIBILITY_SHORTFALL_PHRASING
+            and active_constraints["rate"] is not None
+            and (admission_table or complete_list_requested)
+        ):
+            # كانت هذه التعليمة معلّقةً على مسار `admission_table` وحده، وقياسٌ
+            # على السلك أظهر أن سؤال «المتاح لمعدل 77» يمرّ على مسار القائمة
+            # الكاملة، فلا تصل التعليمة إلى الطلب أصلاً. الشرط الآن هو وجود
+            # القيد الرقمي نفسه، أياً كان المسار الذي حمله.
+            system += """
+
+تعليمات خاصة بهذا السؤال (فرق الأهلية عن غياب البيانات):
+- «معدله أقل من المفتاح» ليس «المعلومة غير متوفرة». إن كان المفتاح موثقاً
+  في الأدلة والمعدل دونه، فالجواب: لا يحقق الشرط حالياً — مع ذكر الرقم
+  المطلوب ورقم السائل معاً. لا تقل «غير متوفرة» عن رقمٍ هو أمامك.
+- «غير متوفر» تُقال فقط حين لا يوجد سطرٌ في الأدلة يحمل القيمة أصلاً.
+- بعد سرد ما يقبله معدله، أضف قسماً منفصلاً بعنوان «غير متاحة» يسمّي
+  الكليات/البرامج التي استُبعدت ومفتاح كلٍّ منها، ليعرف السائل ما فاته
+  ولماذا. الاستبعاد الصامت يخفي عنه نصف الجواب.
 """
         if query_rewrite.is_multi_part_question(question):
             system += """
@@ -2380,12 +2763,20 @@ def prepare_all_files(
             "safety_directive_applied": bool(safety_directive),
             "pipeline_version": config.RAG_PIPELINE_VERSION,
         }
+        multi_entity_answer = _multi_entity_answer(plan)
         if admission_table or complete_list_requested:
             generation_max_tokens = config.LLM_COVERAGE_MAX_TOKENS
         elif plan.is_compound:
             generation_max_tokens = config.LLM_MULTIPART_MAX_TOKENS
+        elif multi_entity_answer and config.COMPARISON_MULTIPART_TOKEN_BUDGET:
+            # جوابٌ عن كيانين ميزانيتُه ميزانيةُ طرفين. حين لا يُرصد
+            # `is_compound` كانت المقارنة تُولَّد على ميزانية الطرف الواحد،
+            # وهي بعد رموز التفكير المخفية تكفي لملخصٍ عامٍّ فقط — وهذا
+            # بالضبط شكلُ الجواب الذي كان يخرج بلا رسوم ولا معدلات.
+            generation_max_tokens = config.LLM_MULTIPART_MAX_TOKENS
         else:
             generation_max_tokens = None
+        retrieval_metadata["multi_entity_answer"] = multi_entity_answer
         retrieval_metadata["generation_max_tokens"] = (
             generation_max_tokens or config.LLM_MAX_TOKENS
         )

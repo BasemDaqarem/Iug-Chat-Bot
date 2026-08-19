@@ -579,6 +579,49 @@ class NameVocabulary:
                         best, best_length = canonical, len(phrase)
         return best
 
+    def names_in(self, text: object) -> list[str]:
+        """Every official name in a span, longest-first and non-overlapping.
+
+        ``longest_name_in`` answers «what is this about?» and returns one
+        name, so a comparison sentence («الفرق بين هندسة الحاسوب وال it»)
+        yields only the longer side and the second entity is never retrieved
+        for. This returns both, in reading order, each canonical name once.
+        """
+        tokens = _key(text).split()
+        if not tokens:
+            return []
+        span = max(1, self._max_tokens)
+        matches: list[tuple[int, int, str]] = []
+        for start, head in enumerate(tokens):
+            heads = _declitic_forms(head)
+            stop = min(len(tokens), start + span)
+            for end in range(stop, start, -1):
+                tail = tokens[start + 1 : end]
+                for candidate_head in heads:
+                    phrase = " ".join([candidate_head, *tail])
+                    canonical = self.canonical_by_surface.get(phrase)
+                    if canonical:
+                        matches.append((start, end, canonical))
+                        break
+                else:
+                    continue
+                break
+        # الأطول أولاً كي لا يبتلع اسمٌ قصير مدىً يخص اسماً أطول يحتويه.
+        matches.sort(key=lambda item: (item[0] - item[1], item[0]))
+        claimed: set[int] = set()
+        found: list[tuple[int, str]] = []
+        for start, end, canonical in matches:
+            positions = set(range(start, end))
+            if positions & claimed:
+                continue
+            claimed |= positions
+            found.append((start, canonical))
+        result: list[str] = []
+        for _start, canonical in sorted(found):
+            if canonical not in result:
+                result.append(canonical)
+        return result
+
 
 def _key(value: object) -> str:
     """One spelling rule for both sides of every comparison.

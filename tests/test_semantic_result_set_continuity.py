@@ -1,6 +1,7 @@
 import time
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from app import chatbot as chatbot_module
@@ -618,7 +619,21 @@ def test_exhaustiveness_integrity_is_contradiction_based_not_overstrict():
     assert "المجموعة مكتملة" in repaired
 
 
-def test_structured_answer_ignores_prior_assistant_text_and_skips_embedding():
+def test_structured_answer_ignores_prior_assistant_text_but_stores_embedding(
+    monkeypatch,
+):
+    """المسار المهيكل يتجاهل نص المساعد السابق، لكنه **يخزّن** متجه الدور.
+
+    كان هذا الاختبار يؤكد ``vector is None`` — وهو العطل نفسه (جولة 1، C3):
+    دور بلا متجه يصير غير مرئي لانتقاء التشابه إلى الأبد
+    (``sessions.py`` ``if not stored: continue``). التأكيد الأصلي كان يمرّ
+    محلياً لأن ``embed_query`` كانت تفشل بلا مفتاح تضمين، لا لأن السلوك صحيح.
+    """
+    sentinel = np.zeros((4, 1), dtype=np.float32)
+    monkeypatch.setattr(
+        chatbot_module.embeddings, "embed_query", lambda _text: sentinel
+    )
+
     class PipelineBot:
         _generate_validated_answer = IUGChatbot._generate_validated_answer
 
@@ -660,7 +675,7 @@ def test_structured_answer_ignores_prior_assistant_text_and_skips_embedding():
     )
 
     assert answer == "عدد البرامج في المجموعة هو 2."
-    assert vector is None
+    assert vector is sentinel, "الدور المهيكل يجب أن يحمل متجهه"
     assert bot.message_build_calls == 0
     assert bot.answer_calls == 1
     assert metadata["history_turn_ids_used"] == []

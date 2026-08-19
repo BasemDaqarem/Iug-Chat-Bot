@@ -44,6 +44,12 @@ EMBED_QUERY_TASK = os.getenv("EMBED_QUERY_TASK", "retrieval.query")
 EMBED_PASSAGE_TASK = os.getenv("EMBED_PASSAGE_TASK", "retrieval.passage")
 EMBED_DIMENSIONS = max(0, int(os.getenv("EMBED_DIMENSIONS", "1024")))
 EMBED_PROFILE_VERSION = os.getenv("EMBED_PROFILE_VERSION", "task-aware-v2")
+# سقوط المزود إلى بادئات Query:/Document: يعني فضاء متجهات مختلفاً عن
+# الفهرس المحفوظ، بلا أي خطأ ظاهر — استرجاع يتحول ضجيجاً بصمت.
+# true = تفشل الجاهزية بدل خدمة استعلامات من فضاء غير مطابق.
+EMBED_PREFIX_FALLBACK_FATAL = os.getenv(
+    "EMBED_PREFIX_FALLBACK_FATAL", "true"
+).lower() == "true"
 EMBED_QUERY_TIMEOUT_SECONDS = float(
     os.getenv("EMBED_QUERY_TIMEOUT_SECONDS", "30")
 )
@@ -53,14 +59,35 @@ EMBED_INDEX_TIMEOUT_SECONDS = float(
 
 
 def embedding_profile(*, query: bool) -> str:
-    """Stable signature for a query or persisted passage vector space."""
+    """Stable signature for a query or persisted passage vector space.
+
+    البصمة كانت تغطي الموديل والمهمة فقط، بينما سقوط المزود إلى بادئات
+    ``Query:``/``Document:`` ينتج فضاء متجهات آخر بلا أي أثر في البصمة.
+    اللاحقة تُضاف **فقط** عند السقوط الفعلي، فتبقى بصمات الفهارس القائمة
+    (task / unprobed) مطابقة حرفياً لما قبل هذا التعديل — لا إعادة تضمين.
+    """
     task = EMBED_QUERY_TASK if query else EMBED_PASSAGE_TASK
-    return "|".join((
+    parts = [
         EMBED_PROFILE_VERSION,
         EMBED_MODEL,
         task,
         str(EMBED_DIMENSIONS or "provider-default"),
-    ))
+    ]
+    if embedding_task_mode() == "prefix":
+        parts.append("prefix-fallback")
+    return "|".join(parts)
+
+
+def embedding_task_mode() -> str:
+    """``task`` | ``prefix`` | ``unprobed`` — read lazily to avoid a cycle."""
+    try:
+        from app.embeddings import task_parameter_mode
+    except Exception:  # pragma: no cover - import-time/partial-init safety
+        return "unprobed"
+    try:
+        return task_parameter_mode()
+    except Exception:  # pragma: no cover
+        return "unprobed"
 
 # ── Caching (in-process TTL + LRU) ────────────────────────────────────────
 # Only the query-embedding cache is used: question hash → its deterministic
@@ -203,9 +230,23 @@ ADMISSION_TABLE_MAX_CHUNKS = int(os.getenv("ADMISSION_TABLE_MAX_CHUNKS", "150"))
 MAX_CONTEXT_CHARS = int(os.getenv("MAX_CONTEXT_CHARS", "28000"))
 # حدود أدق حسب شكل السؤال. يبقى MAX_CONTEXT_CHARS سقف GitHub العام،
 # وهذه الحدود تقلل الكلفة للأسئلة المباشرة من دون خفض سقف القوائم الكبيرة.
-DIRECT_CONTEXT_CHARS = int(os.getenv("DIRECT_CONTEXT_CHARS", "6000"))
+# كانت 6000: الإسقاط الحقلي يصل ككتلة واحدة ضخمة فتلتهم الميزانية كلها
+# ويخرج المعبِّئ بمقطع واحد. بعد التعبئة العادلة أدناه صار السقف يحدّد
+# «كم وحدة دليل تصل» فعلاً، فرُفع إلى 9000 (ما زال دون سقف المركّب).
+DIRECT_CONTEXT_CHARS = int(os.getenv("DIRECT_CONTEXT_CHARS", "9000"))
 COMPOUND_CONTEXT_CHARS = int(os.getenv("COMPOUND_CONTEXT_CHARS", "12000"))
 LIST_CONTEXT_CHARS = int(os.getenv("LIST_CONTEXT_CHARS", "18000"))
+# أكبر حصة يجوز لوحدة دليل واحدة أن تأخذها من ميزانية السياق ما دامت
+# وحدات أخرى تنتظر. 0 = تعطيل السقف (سلوك ما قبل الإصلاح: أول وحدة
+# ضخمة تبتلع الميزانية كلها ويُسلَّم للموديل مقطع واحد).
+CONTEXT_UNIT_MAX_SHARE = float(os.getenv("CONTEXT_UNIT_MAX_SHARE", "0.4"))
+# أصغر بقية مفيدة من وحدة مقصوصة؛ أقل منها تُسقط بدل حشو الصدر.
+CONTEXT_UNIT_MIN_CHARS = int(os.getenv("CONTEXT_UNIT_MIN_CHARS", "200"))
+# الإسقاط الحقلي يدخل كوحدة لكل سجل بدل كتلة واحدة مدموجة. false =
+# السلوك القديم (كتلة واحدة) وهو ما كان يُفرغ السياق من كل ما بعده.
+STRUCTURED_PROJECTION_UNITS = os.getenv(
+    "STRUCTURED_PROJECTION_UNITS", "true"
+).lower() == "true"
 
 # ── Reranker (خطة التحسين م2 — خلف فلاغ حتى يثبت القياس جدواه) ────────────
 # القوائم والأسئلة المركبة تحتاج تغطية أوسع بلا reranker؛ أما البحث الدقيق
@@ -260,6 +301,95 @@ SEMANTIC_PLANNER_MAX_TOKENS = int(os.getenv(
 SEMANTIC_PLANNER_MIN_CONFIDENCE = float(os.getenv(
     "SEMANTIC_PLANNER_MIN_CONFIDENCE", "0.82"
 ))
+# ── الاستيضاح (سبب الحلقة المفرغة: قرار استيضاح ⇒ استرجاع فارغ حتماً) ────
+# أدنى ثقة يعلنها المخطط كي يُفرض قرار «استوضح». دونها تبقى القراءة
+# الحتمية هي الحكم. 0 = السلوك القديم (كل قرار استيضاح يُفرض بلا ثقة).
+CLARIFICATION_MIN_CONFIDENCE = float(os.getenv(
+    "CLARIFICATION_MIN_CONFIDENCE", str(SEMANTIC_PLANNER_MIN_CONFIDENCE)
+))
+# الاستيضاح لا يمسح ما يمكن البحث به: المرتكزات تُلتقط قبل المسح وتُسلَّم
+# لبوابة الاسترجاع، فيصبح سؤال الاستيضاح مُسنَداً بأدلة بدل أن يكون أعمى.
+# false = السلوك القديم (استرجاع فارغ بالبناء عند كل استيضاح).
+CLARIFICATION_KEEPS_RETRIEVAL_ANCHORS = os.getenv(
+    "CLARIFICATION_KEEPS_RETRIEVAL_ANCHORS", "true"
+).lower() == "true"
+# لا استيضاحان متتاليان على الموضوع نفسه: بعد أن يردّ المستخدم على
+# استيضاح، يُجاب بما توفّر مع بيان الحدود. ويحرّر أيضاً المدخلَ المكتمل
+# (معدل + فرع) الذي كان يُستوضَح رغم أنه كافٍ لمسار الأهلية البنيوي.
+# false = السلوك القديم (أربعة استيضاحات متتالية في السجل الحي).
+CLARIFICATION_DEADLOCK_RELEASE = os.getenv(
+    "CLARIFICATION_DEADLOCK_RELEASE", "true"
+).lower() == "true"
+# «ما الفرق بين X و Y» شكلٌ صريح: حين يحمل السؤال علامةَ مقارنة وكيانين
+# تعرفهما المدونة، تُعامل مقارنةً ولو صنّفها المخطط قائمةً — وإلا استُرجع
+# لطرفٍ واحد وكُتب الطرف الآخر من معرفة النموذج ثم نُفي وجوده.
+# false = السلوك القديم (تصنيف المخطط هو الحكم الوحيد).
+COMPARISON_DETERMINISTIC_FALLBACK = os.getenv(
+    "COMPARISON_DETERMINISTIC_FALLBACK", "true"
+).lower() == "true"
+# سؤال «ايش في تخصصات عندكم؟» بلا كلية ولا مرحلة كان يُترك لاسترجاع
+# top-K فيعيد عيّنةً مبتورةً يقدّمها كأنها القائمة الكاملة. السجلّ المنظم
+# يعدّها كاملةً، مجموعةً بالكلية، وموسومةً بالمرحلة، وبلا تكرار.
+# false = السلوك القديم.
+UNSCOPED_PROGRAM_CATALOG_ENABLED = os.getenv(
+    "UNSCOPED_PROGRAM_CATALOG_ENABLED", "true"
+).lower() == "true"
+# يُوسَّع نص الاستعلام بالأسماء الرسمية التي سمّاها السؤال بمرادف لا
+# يطابق نص المدونة («الـ IT» ← «تكنولوجيا المعلومات»). الأسماء محصودة من
+# البيانات عند بناء الفهرس، لا مكتوبة في الكود. false = السلوك القديم.
+QUERY_CORPUS_NAME_EXPANSION = os.getenv(
+    "QUERY_CORPUS_NAME_EXPANSION", "true"
+).lower() == "true"
+# كتلة «سياسة المصدر في هذا الدور» المشروطة بحالة الأدلة (جولة 3).
+# false = العودة إلى صياغة جولة 2 الصارمة في كل الأحوال — وهي التي كانت
+# تحوّل سؤالاً يومياً بلا أدلة إلى امتناع، لكنها أدقّ على الأسئلة المسمّاة.
+PROMPT_EVIDENCE_CONDITIONAL_SOURCE_POLICY = os.getenv(
+    "PROMPT_EVIDENCE_CONDITIONAL_SOURCE_POLICY", "true"
+).lower() == "true"
+# مجلَّد تفريغ الطلب كما يُرسَل فعلاً (messages فقط، بلا مفاتيح ولا
+# ترويسات). فارغ = مغلق — وهو الافتراض؛ يُفتح في التطوير وحده لأن
+# التفريغ يحوي نصّ المستخدم.
+PROMPT_WIRE_DUMP_DIR = os.getenv("PROMPT_WIRE_DUMP_DIR", "")
+# ── الجولة الرابعة: سلامة حالة الحوار ──────────────────────────────────
+# دورٌ يعترض على جواب البوت («كيف غير متوفرة وانت تقول 80؟») كان يُصنَّف
+# مستقلاً، فيُقطع عنه السجل ويصير بلا موضوع، فيخرج تحيةً. الكشف بنيوي:
+# دورٌ قصير بلا كيانٍ جديد يتقاطع مع ما أكّده الجواب السابق (قيمه وكياناته)
+# = تصحيح. لا قائمة عبارات اعتراض. false = السلوك القديم.
+CHALLENGE_TURN_STRUCTURAL_DETECTION = os.getenv(
+    "CHALLENGE_TURN_STRUCTURAL_DETECTION", "true"
+).lower() == "true"
+# «مستقل» يعني مستقلاً: سؤالٌ صُنِّف independent لا يورث كياناتِ السجل ولا
+# ملخصات تخطيطه إلى المخطط الدلالي. كان السجل يُسلَّم كاملاً مهما كان
+# النمط، فورث سؤالُ الفهرس الكامل موضوعَ الأدوار السابقة (الحوسبة وحدها).
+# false = السلوك القديم (السجل يُسلَّم دائماً).
+INDEPENDENT_TURN_STATE_ISOLATION = os.getenv(
+    "INDEPENDENT_TURN_STATE_ISOLATION", "true"
+).lower() == "true"
+# دورٌ انتهى إلى استيضاح أو فشل تحقق أو غياب زائف لا يصير سياقاً موثوقاً
+# للدور التالي: يبقى في النص المعروض، ويسقط من بذور الكيانات والمجموعة.
+# هكذا يبقى العطبُ محصوراً في دوره بدل أن يسمّم بقية الجلسة.
+# false = السلوك القديم (كل دور يورّث حالته مهما انتهى).
+FAILED_TURN_STATE_EXCLUSION = os.getenv(
+    "FAILED_TURN_STATE_EXCLUSION", "true"
+).lower() == "true"
+# موضع كتلة الأدلة في البرومت: الأدلة تُنقل إلى آخر البرومت ملاصقةً
+# للسؤال، و«خريطة الأدلة» تُرفع فوقها كي لا يليها عنوانٌ يصفها بأنها
+# «تشخيصية وليست بوابة». تجربة موضعٍ فقط — لا تُغيَّر معها صياغة السياسة.
+# false = الترتيب القديم (الأدلة في الوسط).
+PROMPT_EVIDENCE_ADJACENT_TO_QUESTION = os.getenv(
+    "PROMPT_EVIDENCE_ADJACENT_TO_QUESTION", "true"
+).lower() == "true"
+# مقارنة بين كيانين تحتاج ميزانية توليدٍ لطرفين لا لطرف واحد؛ كانت تُنفَّذ
+# أحياناً على LLM_MAX_TOKENS فتخرج ملخصاً عاماً بلا أرقام.
+# false = السلوك القديم (ميزانية الطرف الواحد).
+COMPARISON_MULTIPART_TOKEN_BUDGET = os.getenv(
+    "COMPARISON_MULTIPART_TOKEN_BUDGET", "true"
+).lower() == "true"
+# «نقص المعدل» ليس «نقص البيانات»: حين تكون العتبة موثقة والمعدل أقل منها،
+# تُصاغ الإجابة نقصَ أهلية لا غياب معلومة. false = السلوك القديم.
+ELIGIBILITY_SHORTFALL_PHRASING = os.getenv(
+    "ELIGIBILITY_SHORTFALL_PHRASING", "true"
+).lower() == "true"
 SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE = os.getenv(
     "SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE", "true"
 ).lower() == "true"
@@ -268,6 +398,16 @@ SEMANTIC_DIRECT_ANSWER_MIN_CONFIDENCE = float(os.getenv(
 ))
 SEMANTIC_DIRECT_ANSWER_MAX_CHARS = int(os.getenv(
     "SEMANTIC_DIRECT_ANSWER_MAX_CHARS", "1800"
+))
+# قبل أن يتجاوز المسار المباشر الاسترجاعَ كلياً، يُسأل الفهرس سؤالاً
+# واحداً رخيصاً: هل في المدونة ما يشبه هذا السؤال؟ فوق الأرضية يُفرض
+# مسار RAG مهما قال المخطط عن «خارج نطاق الجامعة».
+# false = السلوك القديم (تصنيف الموديل لنطاقه هو الحكم الوحيد).
+SEMANTIC_DIRECT_ANSWER_CORPUS_PROBE = os.getenv(
+    "SEMANTIC_DIRECT_ANSWER_CORPUS_PROBE", "true"
+).lower() == "true"
+SEMANTIC_DIRECT_ANSWER_CORPUS_PROBE_FLOOR = float(os.getenv(
+    "SEMANTIC_DIRECT_ANSWER_CORPUS_PROBE_FLOOR", "0.45"
 ))
 HIERARCHICAL_CHUNKING_ENABLED = os.getenv(
     "HIERARCHICAL_CHUNKING_ENABLED", "true"
@@ -278,24 +418,93 @@ EVIDENCE_MAP_RETRY_ENABLED = os.getenv(
     os.getenv("EVIDENCE_CONTRACT_ENABLED", "true"),
 ).lower() == "true"
 EVIDENCE_CONTRACT_ENABLED = EVIDENCE_MAP_RETRY_ENABLED
+# ── بوابة الأدلة (D3) ─────────────────────────────────────────────────────
+# "advisory"  = السلوك اليوم: النتائج تشخيصية ولا توقف جواباً.
+# "enforcing" = ادعاء واقعي غير مسند يستحق محاولة توليد مصححة واحدة، وإن
+#               بقي غير مسند يُسلَّم الجواب موسوماً VALIDATION_FAILURE.
+#               (لا يُصاغ أي جواب نهائي من بايثون — LLM_ALWAYS_ANSWER.)
+EVIDENCE_GATE_MODE = os.getenv("EVIDENCE_GATE_MODE", "advisory").strip().lower()
+if EVIDENCE_GATE_MODE not in {"advisory", "enforcing"}:
+    raise ValueError("EVIDENCE_GATE_MODE must be advisory or enforcing")
+# محاولة توليد مصححة واحدة على الأكثر. الكلفة: استدعاء LLM ثانٍ (~زمن
+# التوليد نفسه) على الأدوار التي يرصد فيها الفاحص ادعاءً غير مسند فقط.
+# يُفعَّل ضمناً في الوضع المُلزِم؛ الافتراض هنا false كما اليوم.
+ANSWER_REGENERATION_ENABLED = os.getenv(
+    "ANSWER_REGENERATION_ENABLED", "false"
+).lower() == "true"
+# ── حارس التناقض الذاتي (جولة 2، T6) ─────────────────────────────────────
+# البوت كان ينفي في الدور 12 ما أثبته في الدور 6 من الجلسة نفسها، ولا شيء
+# في النظام يقارن جواباً بما قاله البوت قبل قليل: نص الأدلة يُتلَف في نهاية
+# الدور ولا يبقى إلا evidence_ids بلا مسار لإعادة الترطيب. هذا الحارس
+# يخزّن مع كل دور أسماءَ الكيانات التي أكّدها (رخيص وحتمي، بلا نموذج)،
+# ويرصد إنكارها لاحقاً. false = السلوك القديم (بلا أي فحص تناقض).
+SELF_CONSISTENCY_GUARD_ENABLED = os.getenv(
+    "SELF_CONSISTENCY_GUARD_ENABLED", "true"
+).lower() == "true"
+# تناقضُ البوت لنفسه داخل المحادثة نفسها أشدُّ ما يهدم الثقة، فيُعامل
+# بوابةً حتى في الوضع الاستشاري: يُطلق محاولة توليد مصححة واحدة.
+# false = يبقى تشخيصاً فقط ما لم يكن EVIDENCE_GATE_MODE=enforcing.
+SELF_CONTRADICTION_IS_GATING = os.getenv(
+    "SELF_CONTRADICTION_IS_GATING", "true"
+).lower() == "true"
 PARENT_EXPANSION_MAX_CHUNKS = int(
     os.getenv("PARENT_EXPANSION_MAX_CHUNKS", "4")
 )
-# Product/UI invariant.  ``frontend/chat.js`` mirrors this value because the
-# static client is intentionally build-tool free.
-CHAT_TURN_LIMIT = 20
+# ⚠️ UI-only. لا يقرؤه أي مسار خادم؛ الحدّ الفعلي المفروض على الخادم هو
+# RATE_LIMIT_CHAT_PER_MIN، وسقف الذاكرة هو MAX_HISTORY. النسخة المرآة
+# ``frontend/chat.js`` (MAX_QUESTIONS) هي ما ينفَّذ فعلاً في المتصفح؛
+# غيّرهما معاً — العميل الساكن بلا أدوات بناء عن قصد.
+CHAT_TURN_LIMIT = 20  # UI-only mirror of frontend/chat.js MAX_QUESTIONS
 # الذاكرة القصيرة للمحادثة: آخر 5 أدوار فقط (FIFO)، كل دور يحمل متجه سؤاله
 # المحسوب مرة واحدة عند الحفظ — لا يُعاد حسابه أبداً.
 MAX_HISTORY = 5
 # حد التشابه (cosine على متجهات مطبّعة) لاعتبار دور سابق «ذا صلة» بالسؤال
 # الحالي فيُحقن في البرومت. الدور الأحدث يُحقن دائماً (استمرارية الحوار).
 MEMORY_MIN_SIM = float(os.getenv("MEMORY_MIN_SIM", "0.45"))
+# يُقاس تشابه الذاكرة على الاستعلام المستقل (بعد حلّ الإحالة) لا على
+# السؤال الخام. false = السلوك القديم: «كم عددهم؟» تشابهها صفر تقريباً مع
+# «ما التخصصات في كلية التجارة» فيُرفض كل ما قبلها.
+MEMORY_SIMILARITY_USES_STANDALONE_QUERY = os.getenv(
+    "MEMORY_SIMILARITY_USES_STANDALONE_QUERY", "true"
+).lower() == "true"
+# دور بلا طابع زمني: true = يُعامل «مجهول النضارة» فيُقبل، false = قديم.
+# الافتراضي false عن قصد — هو ما يمنع سؤال اليوم القصير من وراثة موضوع
+# محادثة الأمس (ثبت حياً قبل إضافة الطابع الزمني).
+MEMORY_MISSING_TIMESTAMP_FRESH = os.getenv(
+    "MEMORY_MISSING_TIMESTAMP_FRESH", "false"
+).lower() == "true"
 # «نضارة» الدور: المتابعات القصيرة («أذكرهم»، «كم هيكلفني؟») تُسلسَل فقط على
 # دورٍ أحدث من هذه المدة — السجل دائم عبر الأيام، وبدونها سؤالُ اليوم القصير
 # كان يرث موضوعَ محادثة الأمس (ثبت حياً: «أذكرهم» أجابت بإيميلات رؤساء الأقسام
 # من جلسة سابقة بدل أسماء الكليات).
 MEMORY_FRESH_MINUTES = int(os.getenv("MEMORY_FRESH_MINUTES", "45"))
-SIM_THRESHOLD = 0.25
+# عتبة التشابه الدلالي للمرشح «الواثق». كانت ثابتة في الكود، فلم يكن
+# ممكناً معايرتها على مجموعة تقييم بلا تعديل مصدر.
+# كم دوراً غير متصل يجوز تخطّيه أثناء البحث عن آخر مجموعة نتائج نشطة.
+# كان `break` (أي 0): سؤال متابعة عام واحد كان يبتر سلسلة الإحالة للأبد.
+RESULT_SET_MAX_INTERPOSED_TURNS = int(
+    os.getenv("RESULT_SET_MAX_INTERPOSED_TURNS", "1")
+)
+SIM_THRESHOLD = float(os.getenv("SIM_THRESHOLD", "0.25"))
+# شبكة أمان الأرضية: حين لا يعبر أي مرشح العتبة الدلالية ولا يطابق BM25،
+# نُبقي أفضل N مرشحاً مدموجاً موسوماً below_threshold بدل إرجاع لا شيء
+# (سؤال معاد صياغته بلا تقاطع لفظي كان يعيد صفر مرشحين حرفياً).
+# 0 = السلوك القديم تماماً.
+RETRIEVAL_FLOOR_RESCUE_TOP_N = int(
+    os.getenv("RETRIEVAL_FLOOR_RESCUE_TOP_N", "1")
+)
+# أقل عدد مرشحين *واثقين* يقبله فلتر الميتاداتا قبل إعادة المحاولة على
+# كامل النطاق المسموح. كان الشرط «صفر مرشحين» فقط، فنتيجة واحدة خاطئة
+# لكنها واثقة كانت تمنع شبكة الأمان من العمل. 0 = السلوك القديم.
+METADATA_FILTER_MIN_CONFIDENT = int(
+    os.getenv("METADATA_FILTER_MIN_CONFIDENT", "2")
+)
+# مصطلحات المجال (الجامعة/كلية/تخصص/طالب…) كانت ضمن كلمات الإيقاف
+# فتُحذف من استعلام BM25 — وهي أعلى الكلمات تمييزاً في مدونة جامعية.
+# true = إعادة السلوك القديم.
+LEXICAL_DOMAIN_STOPWORDS = os.getenv(
+    "LEXICAL_DOMAIN_STOPWORDS", "false"
+).lower() == "true"
 
 # ── Hybrid retrieval (dense embeddings + lexical BM25, fused with RRF) ─────
 # Lexical BM25 catches exact Arabic terms — fee numbers, course codes, names —
@@ -321,7 +530,11 @@ INDEX_CACHE_DIR = os.getenv("INDEX_CACHE_DIR", ".index_cache")
 #   SESSION_BACKEND = "mongo"  → chat_sessions collection (survives restarts)
 #                   = "memory" → in-process (lost on restart; used by tests)
 SESSION_BACKEND = os.getenv("SESSION_BACKEND", "mongo")
-LLM_MAX_TOKENS = 450
+# كانت 450 ثابتة في الكود. مع LLM_REASONING_EFFORT على نموذج تفكيري
+# يُستهلك جزء من الميزانية على توكنات خفية قبل أي نص مرئي، فكان
+# finish_reason=length يتكرر ويكلّف طلبات مضاعفة (450→900→1800).
+# البدء بميزانية واقعية أرخص من ثلاث محاولات، وصار قابلاً للضبط.
+LLM_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "700"))
 # القوائم/الأسئلة المركبة تحتاج جواباً أطول. البدء بالميزانية الصحيحة يمنع
 # إعادة الطلب كاملاً عند finish_reason=length (Q096 احتاج 3 طلبات: 450→900→1800).
 LLM_COVERAGE_MAX_TOKENS = int(os.getenv("LLM_COVERAGE_MAX_TOKENS", "1400"))
@@ -336,12 +549,24 @@ LLM_SEED = int(_LLM_SEED_RAW) if _LLM_SEED_RAW else None
 # Reasoning models (e.g. gpt-oss) spend part of max_tokens on hidden
 # "reasoning" before any visible answer. استخراج حقائق RAG مهمة مقيدة لا
 # تحتاج تفكيراً مفتوحاً؛ minimal يقلل زمن/توكنات التفكير ويحفظ ميزانية النص.
-LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "minimal")
+# «medium» بدل «minimal»: قياسٌ حيٌّ في الجولة الرابعة أظهر أنه شرطُ
+# فرزِ الفهرس بقيدٍ رقمي («متاح لـ77 علمي» مع قسم «غير متاحة») واستنتاجِ
+# الأهلية في الدور التالي. الرجوع: LLM_REASONING_EFFORT=minimal.
+LLM_REASONING_EFFORT = os.getenv("LLM_REASONING_EFFORT", "medium")
 EMBED_BATCH_SIZE = 64
 # ميزانية توكنات التضمين بالدقيقة (حدّ Jina المجاني 100 ألف/دقيقة — نبقى
 # تحته بهامش). 0 = تعطيل الكبح. ثبت حياً: ملف 520 مقطعاً بلا كبح = 429 حتمي.
 EMBED_TPM_BUDGET = int(os.getenv("EMBED_TPM_BUDGET", "80000"))
-HISTORY_TURNS_IN_PROMPT = 6
+# لا يمكن أن يتجاوز نافذة التخزين الفعلية (‎$slice: -MAX_HISTORY‎)؛ كانت
+# القيمة 6 بلا أي أثر لأن الذاكرة لا تحتفظ بأكثر من 5. المقصّ صريح الآن.
+HISTORY_TURNS_IN_PROMPT = min(
+    int(os.getenv("HISTORY_TURNS_IN_PROMPT", "6")), MAX_HISTORY
+)
+# سقف نص جواب المساعد المُعاد حقنه في مدخلات المخطط. 600 كانت تقص قائمة
+# برامج في منتصفها فتنكسر استمرارية المجموعة في الدور التالي.
+HISTORY_ASSISTANT_TEXT_CHARS = int(
+    os.getenv("HISTORY_ASSISTANT_TEXT_CHARS", "1600")
+)
 
 # Collections that must NEVER be indexed as RAG content. Auth/identity/PII
 # collections (password hashes, tokens, user records) would otherwise become

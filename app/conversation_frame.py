@@ -232,9 +232,20 @@ class QueryPlan:
     # Populated only after the structured admission evaluator runs.  It is a
     # runtime transport object, not part of language-planning authority.
     verified_result_set: dict[str, Any] = field(default_factory=dict)
+    # ما كان قابلاً للبحث قبل أن يمسحه قرار الاستيضاح. الاستيضاح يعني «لم
+    # أفهم القصد»، لا «لا يوجد ما أبحث عنه» — ومسح المرتكزات كان يجعل
+    # `skip_general_retrieval` صحيحاً بالبناء فيصل سؤال الاستيضاح للموديل
+    # بلا أي دليل. المرتكزات محفوظة هنا للبوابة وحدها؛ `claims` تبقى فارغة
+    # فلا تُعدّ إثباتاً على حلّ الالتباس.
+    clarification_anchors: dict[str, Any] = field(default_factory=dict)
 
     def as_metadata(self) -> dict[str, Any]:
         value = asdict(self)
+        anchors = value.pop("clarification_anchors", None) or {}
+        value["clarification_anchor_present"] = bool(anchors)
+        value["clarification_anchor_kinds"] = sorted(
+            key for key, item in anchors.items() if item
+        )
         # Members can be large and are reported separately in redacted result-
         # set diagnostics.  They must not inflate or influence QueryPlan.
         value.pop("verified_result_set", None)
@@ -368,6 +379,15 @@ def classify_context_mode(question: str, history: list) -> str:
         not query_rewrite.needs_history_context(question)
         and not academic_constraint_followup
     ):
+        # آخر فحص قبل قطع السجل: هل هذا الدور اعتراضٌ على الجواب السابق؟
+        # الاعتراض لا يحمل ضميراً عائداً ولا اسم كيان، فكان يمرّ من هنا
+        # «مستقلاً» ثم يُجاب تحيةً لأنه بلا موضوع. الفحص بنيوي، ولا يمكنه
+        # إلا أن يحوّل «مستقلاً» إلى «إشارة إلى جواب المساعد» — فلا يمسّ
+        # أيّ متابعة تُصنَّف اليوم تصنيفاً صحيحاً.
+        if has_fresh_anchor and query_rewrite.challenges_previous_answer(
+            question, history
+        ):
+            return CONTEXT_ASSISTANT_REFERENCE
         return CONTEXT_INDEPENDENT
     if not has_fresh_anchor:
         return CONTEXT_AMBIGUOUS

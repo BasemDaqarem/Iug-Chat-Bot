@@ -280,7 +280,9 @@ def test_complete_program_set_enumerates_all_structured_rows_not_top_k():
     assert "عدد البرامج الفريدة: 15" in chunk
     assert "هندسة الذكاء الاصطناعي" in chunk
     assert "الهندسة المعمارية / تصميم داخلي" in chunk
-    assert chunk.count("\n- ") == 15
+    # صيغة العرض صارت مجموعةً بالكلية، فالسطر مُزاح: «\n  - ».
+    # الادعاء نفسه لم يتغيّر: خمسة عشر صفاً كاملة لا عيّنة top-K.
+    assert chunk.count("\n  - ") == 15
     assert plan.verified_result_set["kind"] == "program_catalog"
     assert plan.verified_result_set["state_authority"] == (
         "validated_structured_result_set"
@@ -398,7 +400,15 @@ def test_explicit_degree_wide_program_set_is_persisted_and_reused_for_count():
     assert count_contract["value"] == 3
 
 
-def test_unscoped_program_discovery_does_not_claim_a_complete_catalogue():
+def test_degree_scoped_program_discovery_enumerates_instead_of_top_k():
+    """جولة 2 — T1.
+
+    كان هذا الاختبار يؤكد أن الاكتشاف بلا كليةٍ مسمّاة يعود ``None``، أي
+    يسقط إلى استرجاع top-K. وهذا هو العطل نفسه: «ايش في تخصصات عندكم؟»
+    كانت تُجاب بعيّنةٍ مبتورةٍ (بلا كلية الهندسة ولا تكنولوجيا المعلومات
+    ولا الاقتصاد) تُقدَّم كأنها القائمة الكاملة. المرحلة هنا مُصرَّح بها في
+    نطاق الادعاء، فالتعداد المهيكل هو الجواب الصحيح لا الامتناع.
+    """
     claim = _claim(field="programs", entity=None, answer_type="list")
     claim.scope["degree_level"] = "bachelor"
     plan = SimpleNamespace(
@@ -408,9 +418,41 @@ def test_unscoped_program_discovery_does_not_claim_a_complete_catalogue():
         expected_answer_type="list",
     )
 
-    assert _complete_program_set(
+    chunk = _complete_program_set(
         SimpleNamespace(_uploaded=_DegreeWideStore()), plan, None
-    ) is None
+    )
+
+    assert chunk is not None
+    assert "المرحلة: بكالوريوس" in chunk
+    # المرحلة المطلوبة وحدها: لا تتسرب صفوف الماجستير إلى قائمة البكالوريوس.
+    assert "عدد البرامج الفريدة: 1" in chunk
+    assert "الهندسة الكهربائية — بكالوريوس" in chunk
+    assert "القبالة" not in chunk
+    assert plan.verified_result_set["unique_count"] == 1
+
+
+def test_fully_unscoped_program_discovery_covers_every_degree_level():
+    """جولة 2 — T1: سؤالٌ بلا كلية وبلا مرحلة يغطي المراحل كلها موسومةً."""
+    claim = _claim(field="programs", entity=None, answer_type="list")
+    plan = SimpleNamespace(
+        original_question="ايش في تخصصات عندكم في الجامعة؟",
+        claims=[claim],
+        entities={},
+        expected_answer_type="list",
+    )
+
+    chunk = _complete_program_set(
+        SimpleNamespace(_uploaded=_DegreeWideStore()), plan, None
+    )
+
+    assert chunk is not None
+    assert "المرحلة: جميع المراحل" in chunk
+    assert "عدد البرامج الفريدة: 4" in chunk
+    assert "عدد الكليات: 3" in chunk
+    # كل عنصر موسوم بمرحلته ومجموع تحت كليته.
+    assert "كلية الهندسة (2):" in chunk
+    assert "هندسة الحاسوب — ماجستير" in chunk
+    assert "الهندسة الكهربائية — بكالوريوس" in chunk
 
 
 def test_complete_set_answer_repairs_wrong_count_and_partial_list():

@@ -991,6 +991,21 @@ def archive(file_id: str, actor_id: str) -> Optional[dict]:
     return item
 
 
+def _record_governance_starvation(diagnostics: dict, names: set[str]) -> None:
+    """أثر تشخيصي لتجويع الاسترجاع بسبب الحوكمة — لا يغيّر أي قرار."""
+    try:
+        from app.retrieval import record_trace
+    except Exception:  # pragma: no cover
+        return
+    record_trace({
+        "scope": "governance_starvation",
+        "status": diagnostics.get("status"),
+        "reason": diagnostics.get("reason"),
+        "excluded_collection_count": len(names),
+        "api_env": config.API_ENV,
+    })
+
+
 def allowed_collections(principal: Principal, available: Iterable[str]) -> set[str]:
     """Return the only collections that may become retrieval candidates."""
     names = {str(name) for name in available}
@@ -1010,9 +1025,21 @@ def allowed_collections(principal: Principal, available: Iterable[str]) -> set[s
         if snapshot["diagnostics"]["status"] == "unavailable":
             # Without a trusted snapshot production fails closed for uploaded
             # files, but the main corpus/LLM answer path continues normally.
-            return set() if config.API_ENV == "production" else (
+            result = set() if config.API_ENV == "production" else (
                 names if config.LEGACY_UNCATALOGUED_FILES_PUBLIC else set()
             )
+            # الفشل المغلق سياسة أمنية صحيحة، لكن صمته كان يظهر للطالب
+            # جواباً «المعلومة غير متوفرة» بينما السبب لقطة حوكمة معطّلة.
+            # لا يتغيّر القرار — يتغيّر فقط أنه صار مرئياً.
+            if not result and names:
+                log.error(
+                    "❌ لقطة حوكمة الملفات غير متاحة (%s) — أُقصيت %d مجموعة "
+                    "من الاسترجاع وسيبدو للمستخدم أن المعلومة غير موجودة.",
+                    snapshot["diagnostics"].get("reason") or "unavailable",
+                    len(names),
+                )
+                _record_governance_starvation(snapshot["diagnostics"], names)
+            return result
 
     allowed: set[str] = set()
     for name in names:

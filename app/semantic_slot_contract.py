@@ -70,6 +70,9 @@ _ACADEMIC_ENTITY_ROLES = ("faculty", "program", "department", "person_role")
 _ALLOWED_OVERRIDE_SOURCES = {
     "current_explicit", "corpus_validation", "validated_active_reference",
     "rbac_security", "structured_exact_set",
+    # القراءة الحتمية بلا سلطة على أي بُعد؛ هذا البُعد وحده استثناء:
+    # قرار «استوضح» بثقة دون العتبة كان يُلغي الدور كله بلا مراجعة.
+    "deterministic_clarification_floor",
 }
 _LEGACY_OVERRIDE_SOURCES = {
     "legacy_deterministic_guess", "keyword_parser", "stale_history",
@@ -99,6 +102,14 @@ _CONSTRAINT_CHANGE_REFERENCE_RE = re.compile(
 _RESULT_SET_COUNT_TOKENS = {"كم", "عدد", "عددهم", "عددها"}
 _RESULT_SET_EXHAUSTIVENESS_TOKENS = {
     "غيرهم", "غيرها", "غيره", "غيرهن",
+}
+# «وين باقي التخصصات؟» بعد قائمة مبتورة هو أوضح إحالة ممكنة إلى مجموعة
+# النتائج، ولم يكن يُرصد إطلاقاً — فتحوّل السؤال إلى طلب استيضاح.
+# هذه الألفاظ إحالةٌ بذاتها: «الباقي» لا معنى له بلا مجموعةٍ سابقة.
+_RESULT_SET_CONTINUATION_TOKENS = {
+    "باقي", "الباقي", "الباقيه", "الباقيات", "الباقين",
+    "بقيه", "بقية", "البقيه", "البقية", "المتبقي", "المتبقيه",
+    "كمل", "كملي", "كمّل", "اكمل", "تابع",
 }
 _RESULT_SET_DEMONSTRATIVE_TOKENS = {"هذول", "هدول", "هؤلاء"}
 _RESULT_SET_EXCLUSIVITY_TOKENS = {"بس", "فقط"}
@@ -1307,6 +1318,10 @@ def _is_result_set_reference(question: str) -> bool:
     ):
         return True
     tokens = set(tokenize(text))
+    # ألفاظ المتابعة إحالةٌ قائمة بذاتها ولا تحتاج ضميراً صريحاً: «وين
+    # باقي التخصصات؟» لا يحمل ضميراً لكنه لا يُفهم إلا بمجموعةٍ سابقة.
+    if tokens & _RESULT_SET_CONTINUATION_TOKENS:
+        return True
     return bool(
         tokens & (
             _RESULT_SET_COUNT_TOKENS
@@ -1314,6 +1329,13 @@ def _is_result_set_reference(question: str) -> bool:
             | _RESULT_SET_DEMONSTRATIVE_TOKENS
         )
         and query_rewrite.has_reference_tokens(question)
+    )
+
+
+def _is_coverage_continuation(question: str) -> bool:
+    """«وين الباقي؟» — طلبُ توسيعِ تغطيةِ المجموعة نفسها لا سؤالٌ جديد."""
+    return bool(
+        set(tokenize(_norm(question))) & _RESULT_SET_CONTINUATION_TOKENS
     )
 
 
@@ -1427,6 +1449,15 @@ def _summary_continues_result_set(summary: Any) -> bool:
 
 
 def _latest_active_result_set(recent_dialogue: Any) -> dict[str, Any] | None:
+    """أحدث مجموعة نتائج نشطة في الحوار القريب.
+
+    كان الحاجز `break`: أول دور لا «يتابع» المجموعة يقطع المشي للخلف
+    نهائياً، فسؤال متابعة واحد عام («كم عددهم؟» بحقول فارغة) يبتر السلسلة
+    للأبد ويعود `no_active_result_set`. الحاجز الآن يتخطّى عدداً محدوداً
+    من الأدوار المتخللة بدل قطع المشي، ويوسم النتيجة بأنها محمولة عبر
+    فاصل حواري كي يبقى القرار مرئياً لمن يقرؤه.
+    """
+    interposed = 0
     for item in reversed(recent_dialogue or []):
         if not isinstance(item, dict) or item.get("role") != "user":
             continue
@@ -1434,9 +1465,13 @@ def _latest_active_result_set(recent_dialogue: Any) -> dict[str, Any] | None:
         active = _active_result_set_from_summary(summary)
         if active:
             active.setdefault("source_turn", "previous_user_turn")
+            if interposed:
+                active["carried_across_turns"] = interposed
             return active
         if not _summary_continues_result_set(summary):
-            break
+            interposed += 1
+            if interposed > config.RESULT_SET_MAX_INTERPOSED_TURNS:
+                break
     return None
 
 
@@ -1572,7 +1607,20 @@ def _apply_referenced_result_set(
     lexical_reference = _is_result_set_reference(question)
     validation_ok, validation_reason = _active_result_set_validation(active)
     diagnostics = {
-        "active_result_set_available": isinstance(active, dict),
+        # «متاحة» كانت تعني «قاموس» فقط، فتناقض سببَ الرفض المطبوع بجانبها.
+        # صارت تعني «قابلة للاستعمال كمرجع»: لها هوية (حقل + نوع).
+        "active_result_set_available": bool(
+            isinstance(active, dict)
+            and str(active.get("field") or "").strip()
+            and str(active.get("kind") or "").strip()
+        ),
+        "active_result_set_present": isinstance(active, dict),
+        "active_result_set_state_authority": (
+            str(active.get("state_authority") or "") or None
+            if isinstance(active, dict) else None
+        ),
+        "active_result_set_validation_ok": validation_ok,
+        "active_result_set_validation_reason": validation_reason,
         "active_result_set_kind": (
             str(active.get("kind") or "") or None
             if isinstance(active, dict) else None
@@ -1612,7 +1660,28 @@ def _apply_referenced_result_set(
             semantic["_result_set_binding_diagnostics"] = diagnostics
         return None
     semantic_operation = str(semantic.get("operation") or "")
-    if not validation_ok:
+    # توسيعُ تغطيةِ قائمةٍ لا يحتاج أعضاءها المُحقَّقين: يحتاج هويتَها
+    # وقيودَها كي يُعاد الاسترجاع أوسع. اشتراطُ الأعضاء هنا كان يحوّل
+    # «وين باقي التخصصات؟» — وهو إخبارٌ بأن الاسترجاع كان ناقصاً — إلى
+    # طلبِ استيضاح. العدُّ وحده يبقى مشروطاً بالأعضاء لأن الرقم منها.
+    continuation = _is_coverage_continuation(question)
+    identity_only = bool(
+        isinstance(active, dict)
+        and str(active.get("field") or "").strip()
+        and str(active.get("kind") or "").strip()
+    )
+    coverage_binding = bool(
+        continuation
+        and identity_only
+        and not validation_ok
+        and validation_reason in {
+            "missing_result_set_members",
+            "result_set_count_member_mismatch",
+            "missing_result_set_completeness",
+        }
+        and semantic_operation != "count"
+    )
+    if not validation_ok and not coverage_binding:
         clarify_invalid_reference(
             validation_reason or "invalid_active_result_set"
         )
@@ -1777,10 +1846,19 @@ def _apply_referenced_result_set(
         "confidence": 1.0,
     }]
     semantic["standalone_query"] = query
+    if coverage_binding:
+        # لا أعضاء مُحقَّقين هنا؛ الربط هوية وقيود كي يُعاد الاسترجاع
+        # أوسع على المجموعة نفسها. الوسم يمنع أي طبقة من ادّعاء اكتمالها.
+        active["requires_recompute"] = True
+        active["coverage_continuation"] = True
+        active.pop("completeness_verified", None)
     diagnostics.update({
         "reference_binding_applied": True,
+        "coverage_continuation": bool(coverage_binding),
         "reference_binding_reason": (
-            "high_confidence_semantic_result_set_reference"
+            "coverage_continuation_over_active_result_set"
+            if coverage_binding
+            else "high_confidence_semantic_result_set_reference"
             if semantic_reference
             else "high_precision_lexical_result_set_fallback"
         ),
@@ -1838,14 +1916,35 @@ def _annotate_active_result_set(
         if any(filters.get(key) not in (None, "") for key in ("rate", "branch"))
         else "complete_set" if entity else "open_set"
     )
+    # كان الوصف يخرج بلا `kind` إطلاقاً، بينما التحقق يشترط `field`
+    # **و**`kind` — فينتج التناقض المرصود حياً: `available: true` مع
+    # `missing_result_set_identity`. الهوية تُصرَّح هنا، وتُصرَّح معها
+    # سلطتُها: هذه حالة أعلنها المخطط ولم يتحقق منها عدّاد بنيوي بعد.
     return {
         "field": field,
+        "kind": _result_set_kind(field, entity_kind),
+        "state_authority": "planner_declared",
         "entity": entity,
         "entity_kind": entity_kind,
         "filters": filters,
+        "members": None,
+        "unique_count": None,
+        "completeness_verified": False,
         "collection_semantics": collection_semantics,
         "source": "current_turn",
     }
+
+
+def _result_set_kind(field: str, entity_kind: str | None) -> str:
+    """اسم نوع المجموعة — مفتاح إعادة الحساب في عقد وقت التشغيل."""
+    if field == "faculties":
+        return "faculty_catalog"
+    if field == "programs":
+        return (
+            "eligible_programs"
+            if entity_kind == "rate" else "program_catalog"
+        )
+    return f"{field}_catalog"
 
 
 def _history_dependencies(

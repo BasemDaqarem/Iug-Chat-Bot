@@ -77,7 +77,15 @@ _LINK_IDENTIFIER_RE = re.compile(
     r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", re.IGNORECASE
 )
 _INTERNAL_METADATA_KEY_RE = re.compile(
-    r"\b(?:link_id|action|embedding_text|document_type|intents?|keywords?)\s*:",
+    r"\b(?:link_id|action|embedding_text|document_type|intents?|keywords?)\s*:"
+    # مسارات حقول السجل المهيكل (data.credit_hour_fee،
+    # data.admission_criteria.min_high_school_percentage…) ظهرت حرفياً في
+    # أجوبةٍ حيّة حين طُلب من الموديل إسنادُ كل قيمة إلى سطرها. الإسناد
+    # تحقّقٌ داخلي، ومسارُ الحقل ليس لغةَ الطالب.
+    r"|\bdata\.[a-z_]+(?:\.[a-z_]+)*\s*:"
+    r"|\b(?:min_high_school_percentage|credit_hour_fee|degree_level"
+    r"|allowed_high_school_branches|program_name|faculty_name|canonical_id"
+    r"|record_type|schema_version)\s*:",
     re.IGNORECASE,
 )
 _QUOTED_PHRASE_RE = re.compile(r'[«“"]([^»”"\n]{2,100})[»”"]')
@@ -341,11 +349,111 @@ def contradicted_requested_count(
 
 _ABSENCE_MARKS = (
     "لا يوجد", "لا توجد", "غير موجود", "غير موجوده", "غير متوفر",
-    "غير متوفره", "لا تتوفر", "لم اجد",
+    "غير متوفره", "لا تتوفر", "لا يتوفر", "لم اجد",
     # «غير وارد في الأدلة» — صيغة الإنكار الأكثر وروداً حياً وكانت غائبة
     # عن القائمة فتعطّل حارسا الغياب معاً.
     "غير وارد", "غير وارده",
+    # «الفرق … غير موثق في البيانات المتوفرة» — الصيغة التي أنكرت بها
+    # النسخة الحية وجودَ برنامج تكنولوجيا المعلومات، ولم تكن مرصودة.
+    "غير موثق", "غير موثقه", "غير مذكور", "غير مذكوره",
 )
+
+# أسماء حقول بعينها. «ليس له حد أدنى مسجل» غيابُ *قيمةِ حقل* وقد يكون
+# صحيحاً تماماً (أربعة برامج هندسية بلا حد مسجل فعلاً في المدونة)، بينما
+# «لا توجد معلومات عن هذا البرنامج» إنكارٌ لوجود الكيان نفسه. الخلط بينهما
+# يحوّل الحارس إلى مُنتِج إيجابيات كاذبة يقمع أصحّ الأجوبة.
+# تُطابَق على حدود الكلمات: «رسم» كانت تطابق «رسمية» داخل «وثائق رسمية»
+# فتُسكت الحارسَ على أوضح إنكارٍ كاذب في السجل كله.
+_FIELD_SCOPED_ABSENCE_TERMS = (
+    "حد ادني", "الحد الادني", "حد قبول", "مفتاح", "نسبه", "معدل",
+    "رسوم", "رسم", "سعر", "موعد", "تاريخ", "رابط", "بريد", "ايميل",
+    "هاتف", "جوال", "عنوان", "ساعه معتمده", "ساعات معتمده",
+)
+
+
+def _mentions_field_scoped_absence(normalized_clause: str) -> bool:
+    """هل الغياب المُدّعى عن *حقلٍ مسمّى* لا عن الكيان نفسه؟"""
+    tokens = set(normalized_clause.split())
+    for term in _FIELD_SCOPED_ABSENCE_TERMS:
+        parts = term.split()
+        if len(parts) > 1:
+            if term in normalized_clause:
+                return True
+        elif term in tokens:
+            return True
+    return False
+
+_CLAUSE_SPLIT_RE = re.compile(r"[\n\r]+|(?<=[.!؟?؛;])\s+")
+
+
+def _absence_clauses(answer: str) -> list[str]:
+    """الجُمل التي تحمل إنكاراً، مقسّمة كي لا يختلط سياق جملتين."""
+    clauses = []
+    for clause in _CLAUSE_SPLIT_RE.split(str(answer or "")):
+        normalized = normalize_arabic(clause)
+        if any(mark in normalized for mark in _ABSENCE_MARKS):
+            clauses.append(clause)
+    return clauses
+
+
+def contradicted_entity_documentation(
+    answer: str,
+    *,
+    known_entities: Iterable[str] = (),
+    prior_entities: Iterable[str] = (),
+) -> List[str]:
+    """إنكارُ توثيقِ كيانٍ تعرفه المدونة أو سبق أن أكّده البوت نفسه.
+
+    هذا هو حارس التناقض الذاتي: «لا توجد وثائق رسمية حول برنامج تقنية
+    المعلومات» بينما البرنامج في مدونة الجامعة (65% فرع علمي) وبينما البوت
+    نفسه سرده قبل دورين. لا يستدعي أي نموذج ولا يقرأ الشبكة.
+
+    إنكارُ قيمةِ حقلٍ مسمّى («ليس له حد أدنى مسجل») لا يُعدّ تناقضاً: قد
+    يكون الحقل غائباً فعلاً عن سجلٍ موجود، وهو جوابٌ صحيح يجب ألا يُقمع.
+    """
+    known = {normalize_arabic(str(item)) for item in known_entities if item}
+    prior = {normalize_arabic(str(item)) for item in prior_entities if item}
+    if not known and not prior:
+        return []
+    from app import name_vocabulary
+
+    vocabulary = name_vocabulary.installed()
+    found: List[str] = []
+    for clause in _absence_clauses(answer):
+        normalized_clause = normalize_arabic(clause)
+        if _mentions_field_scoped_absence(normalized_clause):
+            continue
+        for canonical in vocabulary.names_in(clause):
+            key = normalize_arabic(canonical)
+            if (key in known or key in prior) and canonical not in found:
+                found.append(canonical)
+    return found
+
+
+def asserted_entities(answer: str, sources: Iterable[str] = ()) -> List[str]:
+    """الكيانات التي أكّد الجوابُ وجودَها — بذرة سجلّ التناقض الذاتي.
+
+    يُخزَّن مع الدور فيصير بإمكان دورٍ لاحق أن يكتشف أنه ينكر ما أكّده
+    البوت قبل قليل. الكيان الوارد داخل جملة إنكار لا يُعدّ مؤكَّداً.
+    """
+    from app import name_vocabulary
+
+    vocabulary = name_vocabulary.installed()
+    denied = set()
+    for clause in _absence_clauses(answer):
+        denied.update(vocabulary.names_in(clause))
+    evidence = normalize_arabic("\n".join(str(item) for item in sources))
+    result: List[str] = []
+    for canonical in vocabulary.names_in(answer):
+        if canonical in denied:
+            continue
+        # يُشترط سندٌ في أدلة الدور نفسه كي لا يتحوّل اسمٌ مُختلَق إلى
+        # «حقيقة سابقة» تُستشهد بها الأدوار التالية.
+        if evidence and normalize_arabic(canonical) not in evidence:
+            continue
+        if canonical not in result:
+            result.append(canonical)
+    return result
 
 
 def false_absence_claim(
@@ -1736,6 +1844,61 @@ def internal_meta_echo(answer: str) -> bool:
     الداخلية لا مكان لها في جواب مستخدم."""
     norm = normalize_arabic(answer)
     return any(mark in norm for mark in _INTERNAL_META_MARKS)
+
+
+def grounding_findings(
+    answer: str,
+    *,
+    sources: Iterable[str],
+    question: str = "",
+    asked_level: str | None = None,
+    evidence_sufficient: bool | None = None,
+    retrieval_degraded: bool = False,
+    known_entities: Iterable[str] = (),
+    prior_entities: Iterable[str] = (),
+) -> List[str]:
+    """الفحوص عالية الدقة التي كانت محبوسة خلف ``problems()`` بلا مستدعٍ.
+
+    ``problems()`` تحمل نحو ستين فاحصاً ولا يستدعيها أي مسار إنتاج — أي أن
+    الحارس الذي يمسك بالعَرَض الثالث حرفياً (``false_absence_claim``: ادعاء
+    الغياب رغم أن عقد الأدلة عدّ الحقل مسنداً) كان شفرةً ميتة. هذه الدالة
+    تُخرج منها المجموعة عالية الدقة فقط — كلها فحوص تناقُض مع الدليل، لا
+    أحكام أسلوب — كي تدخل المسار الحي بلا ضجيج إيجابيات كاذبة.
+    """
+    evidence = list(sources)
+    findings: List[str] = []
+
+    def add(category: str, values: Iterable[str]) -> None:
+        unique = list(dict.fromkeys(str(value) for value in values if value))
+        if unique:
+            findings.append(f"{category}: " + "، ".join(unique))
+
+    if false_absence_claim(
+        answer,
+        evidence,
+        evidence_sufficient=evidence_sufficient,
+        retrieval_degraded=retrieval_degraded,
+    ):
+        findings.append(
+            "false_absence: ادّعاء غياب المعلومة رغم أن عقد الأدلة عدّها مسندة"
+        )
+    if digest_contradicted_absence(question, answer, evidence):
+        findings.append(
+            "false_absence_digest: ادّعاء غياب المفتاح وسطر الكلية حاضر"
+        )
+    add("contradicted_count", contradicted_requested_count(
+        question, answer, evidence
+    ))
+    add("unsupported_cutoff", unsupported_cutoff_values(answer, evidence))
+    add("guaranteed_admission", guaranteed_final_admission(question, answer))
+    if level_violation(answer, asked_level):
+        findings.append("level_violation: جواب مرحلة غير المرحلة المسؤول عنها")
+    add("self_contradiction", contradicted_entity_documentation(
+        answer,
+        known_entities=known_entities,
+        prior_entities=prior_entities,
+    ))
+    return findings
 
 
 def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],

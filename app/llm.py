@@ -93,6 +93,45 @@ def _headers(api_key: str | None = None) -> dict:
     }
 
 
+def _dump_wire_payload(payload: dict) -> None:
+    """Write the exact serialized request body to disk — development only.
+
+    «وصلت تسع وحدات إلى البرومت» ليست الدعوى نفسها التي تقول «وصلت تسع
+    وحدات إلى الـ API». هذا المسار يجعل الثانية قابلةً للفحص حرفياً:
+    نفس مصفوفة ``messages`` التي ستُرسَل، بلا مفاتيح ولا ترويسات.
+    مغلقٌ افتراضياً (المسار فارغ)، فلا يُكتب نصّ مستخدم في الإنتاج أبداً.
+    """
+    directory = str(getattr(config, "PROMPT_WIRE_DUMP_DIR", "") or "").strip()
+    if not directory:
+        return
+    try:
+        import hashlib
+        import os
+
+        os.makedirs(directory, exist_ok=True)
+        messages = payload.get("messages") or []
+        serialized = json.dumps(messages, ensure_ascii=False)
+        name = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:20]
+        with open(
+            os.path.join(directory, f"wire_{int(time.time() * 1000)}_{name}.json"),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            json.dump(
+                {
+                    "model": payload.get("model"),
+                    "max_tokens": payload.get("max_tokens"),
+                    "reasoning_effort": payload.get("reasoning_effort"),
+                    "messages": messages,
+                },
+                handle,
+                ensure_ascii=False,
+                indent=2,
+            )
+    except Exception:  # pragma: no cover - أداة تشخيص لا تعطّل داءً دوراً
+        return
+
+
 def _base_payload(
     system: str,
     user_message: str,
@@ -113,6 +152,7 @@ def _base_payload(
         "max_tokens":       max_tokens or config.LLM_MAX_TOKENS,
         "reasoning_effort": reasoning_effort or config.LLM_REASONING_EFFORT,
     }
+    _dump_wire_payload(payload)
     if config.LLM_SEED is not None:
         payload["seed"] = config.LLM_SEED
     if config.CHAT_PROVIDER_SORT and "openrouter.ai" in (
@@ -503,7 +543,23 @@ def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = Non
                 payload = {**payload, "max_tokens": payload.get("max_tokens", 450) * 2}
                 continue
             if content:
-                return content.strip()  # مبتورة لكن نفدت المحاولات — الأفضل المتاح
+                # مبتورة لكن نفدت المحاولات. كانت تُسلَّم بلا أي علامة،
+                # فيصل الطالبَ نصٌّ ينقطع في منتصف جملة ويُسجَّل «موثقاً».
+                # العلامة تسري إلى retrieval_metadata و turn_status.
+                log.warning(
+                    "⚠️ %s سلّم إجابة مبتورة (finish_reason=length) بعد %d "
+                    "محاولات — max_tokens=%s.",
+                    provider, max_retries, payload.get("max_tokens"),
+                )
+                _emit_usage(
+                    usage_callback,
+                    {},
+                    provider=provider,
+                    model=str(payload.get("model") or ""),
+                    attempt=attempt,
+                    finish_reason="length_exhausted",
+                )
+                return content.strip()
             raise UpstreamServiceError(
                 f"❌ {provider} لم يُرجع نصاً للإجابة (استُهلكت ميزانية التوليد على التفكير) "
                 "— جرّب صياغة أبسط أو أقصر للسؤال."

@@ -1489,6 +1489,7 @@ class UploadedFilesStore:
             else set(allowed_collections)
         )
         filter_used = False
+        metadata_excluded = 0
         for collection_name, chunks, index, lexical_index, metadata in snapshot:
             if collection_name not in permitted:
                 continue
@@ -1509,6 +1510,9 @@ class UploadedFilesStore:
                     if self._metadata_matches(item, metadata_filter)
                 ]
                 filter_used = True
+                # الاستبعاد قبل الترتيب لا يجوز أن يمرّ صامتاً: هو أكثر
+                # أسباب «المعلومة غير متوفرة» خفاءً حين يُقصي سجلاً مطابقاً.
+                metadata_excluded += len(chunks) - len(selected)
             pool_chunks.extend(chunks[position] for position in selected)
             pool_dense.append(dense_values[selected])
             pool_lexical.append(lexical_values[selected])
@@ -1520,7 +1524,18 @@ class UploadedFilesStore:
                 pool_chunks, dense, lexical, top_k, threshold
             )
             candidates = self._dedupe_by_canonical(candidates)
-            if metadata_filter and not candidates:
+            confident = [
+                candidate for candidate in candidates
+                if not candidate.metadata.get("below_threshold")
+            ]
+            # كان الشرط «صفر مرشحين»: فلترٌ يعيد صفاً واحداً خاطئاً لكنه
+            # واثق لم يكن يُطلق إعادة المحاولة أبداً، فيبقى السجل الصحيح
+            # مستبعَداً قبل الترتيب أصلاً. صار الشرط «ضعيف» لا «فارغ».
+            # كما أن إنقاذ الأرضية (below_threshold) لا يُحتسب ثقةً حتى لا
+            # يبطل شبكة الأمان هذه.
+            if metadata_filter and (
+                len(confident) < config.METADATA_FILTER_MIN_CONFIDENT
+            ):
                 # A conservative filter may leave a non-empty pool whose
                 # remaining rows still miss both confidence thresholds.  This
                 # is semantically the same as zero filtered matches: retry the
@@ -1528,6 +1543,18 @@ class UploadedFilesStore:
                 # the already-computed query vector.  It preserves HEAD's
                 # anti-starvation safety net while retaining metadata speedups
                 # on confident matches.
+                record_trace({
+                    "scope": "metadata_filter_retry",
+                    "metadata_filter": metadata_filter or {},
+                    "excluded_rows": metadata_excluded,
+                    "confident_candidates": len(confident),
+                    "min_confident_required": (
+                        config.METADATA_FILTER_MIN_CONFIDENT
+                    ),
+                    "reason": (
+                        "empty" if not candidates else "weak_filtered_result"
+                    ),
+                })
                 return self.search_all_candidates(
                     question,
                     top_k,
@@ -1567,6 +1594,11 @@ class UploadedFilesStore:
                 "allowed_collection_count": len(permitted),
                 "metadata_filter": metadata_filter or {},
                 "metadata_filter_applied": filter_used,
+                "metadata_filter_excluded_rows": metadata_excluded,
+                "floor_rescued_candidates": sum(
+                    1 for candidate in candidates
+                    if candidate.metadata.get("floor_rescue")
+                ),
                 "degraded_fallback": bool(
                     candidates
                     and candidates[0].metadata.get("degraded_fallback")

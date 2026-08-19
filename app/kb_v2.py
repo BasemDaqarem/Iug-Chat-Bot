@@ -19,6 +19,10 @@ from datetime import date
 import re
 from typing import Any, List, Optional
 
+from app.log import get_logger
+
+log = get_logger("kb_v2")
+
 SCHEMA_VERSION = "iug_kb_v2"
 
 # مفاتيح يجب أن تكون **حاضرة** في كل سجل (ولو كانت قيمتها null —
@@ -604,9 +608,14 @@ def build_projection(
     """
     validate_records(docs)
     projection: List[V2Chunk] = []
+    # سجل موجود في Mongo لكنه غير مفهرَس = غير قابل للوصول بأي استعلام،
+    # وكان يمر بلا أي عدّاد. نُحصي سبب كل استبعاد ونعلنه في السجلّ.
+    excluded_by_reason: dict[str, int] = {}
     for doc_index, raw in enumerate(docs):
         record = _clean(raw)
         if not is_indexable(record, today=today):
+            reason = _exclusion_reason(record, today=today)
+            excluded_by_reason[reason] = excluded_by_reason.get(reason, 0) + 1
             continue
         # Some imported academic-program rows carry a stale degree in
         # ``scope`` while their title, answer and structured ``data`` agree on
@@ -684,4 +693,35 @@ def build_projection(
                 parent_text=parent_text,
                 metadata=chunk_meta,
             ))
+    if excluded_by_reason:
+        log.info(
+            "📕 %s: استُبعد %d سجلاً من الفهرسة (%s) — باقٍ %d سجلاً في %d مقطعاً.",
+            collection_name,
+            sum(excluded_by_reason.values()),
+            "، ".join(
+                f"{reason}={count}"
+                for reason, count in sorted(excluded_by_reason.items())
+            ),
+            len(docs) - sum(excluded_by_reason.values()),
+            len(projection),
+        )
     return projection
+
+
+def _exclusion_reason(record: dict, today: Optional[date] = None) -> str:
+    """لماذا لم يدخل هذا السجل الفهرس — للتشخيص وحده، لا يغيّر أي قرار."""
+    record = _clean(record)
+    validity = record.get("validity") or {}
+    status = str(validity.get("status") or "").strip().lower()
+    if status != "active":
+        return f"status:{status or 'missing'}"
+    if (record.get("governance") or {}).get("is_canonical") is False:
+        return "not_canonical"
+    today_iso = (today or date.today()).isoformat()
+    effective_from = validity.get("effective_from")
+    if effective_from and str(effective_from)[:10] > today_iso:
+        return "not_yet_effective"
+    effective_to = validity.get("effective_to")
+    if effective_to and str(effective_to)[:10] < today_iso:
+        return "expired"
+    return "unknown"
