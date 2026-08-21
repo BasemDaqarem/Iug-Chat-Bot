@@ -121,6 +121,8 @@ def timing_breakdown(
             "statuses": [],
             "models": [],
             "error_types": [],
+            "error_cause_types": [],
+            "upstream_statuses": [],
         })
         item["calls"] += 1
         item["total_ms"] += event_ms(event)
@@ -134,6 +136,20 @@ def timing_breakdown(
             and event.get("error_type") not in item["error_types"]
         ):
             item["error_types"].append(event.get("error_type"))
+        if (
+            event.get("error_cause_type")
+            and event.get("error_cause_type")
+            not in item["error_cause_types"]
+        ):
+            item["error_cause_types"].append(
+                event.get("error_cause_type")
+            )
+        if (
+            isinstance(event.get("upstream_status"), int)
+            and event.get("upstream_status")
+            not in item["upstream_statuses"]
+        ):
+            item["upstream_statuses"].append(event.get("upstream_status"))
     for item in llm_components.values():
         item["status"] = (
             item["statuses"][0] if len(item["statuses"]) == 1 else "mixed"
@@ -145,6 +161,16 @@ def timing_breakdown(
             item["error_types"][0]
             if len(item["error_types"]) == 1
             else "mixed" if item["error_types"] else None
+        )
+        item["error_cause_type"] = (
+            item["error_cause_types"][0]
+            if len(item["error_cause_types"]) == 1
+            else "mixed" if item["error_cause_types"] else None
+        )
+        item["upstream_status"] = (
+            item["upstream_statuses"][0]
+            if len(item["upstream_statuses"]) == 1
+            else "mixed" if item["upstream_statuses"] else None
         )
 
     phase_external = by_phase(external_events)

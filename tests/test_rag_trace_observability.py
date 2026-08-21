@@ -12,7 +12,9 @@ def test_llm_timing_preserves_safe_error_type_for_each_component():
             "status": "error",
             "latency_ms": 7312,
             "model": "planner-model",
-            "error_type": "ReadTimeout",
+            "error_type": "UpstreamServiceError",
+            "error_cause_type": "ReadTimeout",
+            "upstream_status": 504,
         }],
         retrieval_latency_ms=8000,
         total_latency_ms=9000,
@@ -20,8 +22,12 @@ def test_llm_timing_preserves_safe_error_type_for_each_component():
 
     component = result["llm"]["components"]["semantic_planner"]
     assert component["error_count"] == 1
-    assert component["error_type"] == "ReadTimeout"
-    assert component["error_types"] == ["ReadTimeout"]
+    assert component["error_type"] == "UpstreamServiceError"
+    assert component["error_types"] == ["UpstreamServiceError"]
+    assert component["error_cause_type"] == "ReadTimeout"
+    assert component["error_cause_types"] == ["ReadTimeout"]
+    assert component["upstream_status"] == 504
+    assert component["upstream_statuses"] == [504]
 
 
 def test_trace_summary_exposes_planner_error_type_without_prompt_text():

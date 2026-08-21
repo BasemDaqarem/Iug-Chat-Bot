@@ -1,7 +1,7 @@
 # أصغر إصلاح عام — حالة التنفيذ
 
 1. **Observability — منفذ**
-   - أضيف `error_types` و`error_type` إلى تجميع `llm.components.semantic_planner`، و`semantic_planner_error_type` إلى trace النهائي.
+   - أضيفت `error_type` و`error_cause_type` و`upstream_status` وقوائمها الآمنة إلى تجميع `llm.components.semantic_planner`، و`semantic_planner_error_type` إلى trace النهائي.
    - اسم provider/route الفعلي غير متاح في حدث OpenRouter الحالي، لذلك بقي بنداً تشغيلياً لاحقاً بدل اختراع قيمة.
 
 2. **تقوية المالك الحالي قبل الاسترجاع — منفذ**

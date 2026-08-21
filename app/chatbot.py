@@ -563,6 +563,15 @@ class IUGChatbot:
                     break
             answer = self._strip_markdown_tables(raw_answer)
         except Exception as exc:
+            error_details = getattr(exc, "details", None)
+            upstream_status = (
+                error_details.get("status")
+                if isinstance(error_details, dict)
+                else None
+            )
+            if not isinstance(upstream_status, int):
+                upstream_status = None
+            error_cause = exc.__cause__ or exc.__context__
             retrieval.record_trace({
                 "scope": "llm_completion",
                 "component": component,
@@ -571,6 +580,10 @@ class IUGChatbot:
                     (time.perf_counter() - started) * 1000
                 ),
                 "error_type": type(exc).__name__,
+                "error_cause_type": (
+                    type(error_cause).__name__ if error_cause else None
+                ),
+                "upstream_status": upstream_status,
                 "max_tokens": max_tokens or config.LLM_MAX_TOKENS,
                 "model": model or config.CHAT_API_MODEL,
                 "reasoning_effort": (
