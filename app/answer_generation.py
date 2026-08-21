@@ -218,6 +218,11 @@ def generate_validated_answer(
         for item in grounding
         if item.startswith("advantage_evidence_denial:")
     ]
+    unknown_branch_rejections = [
+        item
+        for item in grounding
+        if item.startswith("unknown_branch_rejection:")
+    ]
     contradiction_gating = bool(
         self_contradictions and config.SELF_CONTRADICTION_IS_GATING
     )
@@ -227,6 +232,7 @@ def generate_validated_answer(
         or config.ANSWER_REGENERATION_ENABLED
         or contradiction_gating
         or advantage_denial_gating
+        or bool(unknown_branch_rejections)
     )
     generation_count = 1
     regenerated = False
@@ -304,12 +310,18 @@ def generate_validated_answer(
                     for item in grounding
                     if item.startswith("advantage_evidence_denial:")
                 ]
+                unknown_branch_rejections = [
+                    item
+                    for item in grounding
+                    if item.startswith("unknown_branch_rejection:")
+                ]
     resolved_fields = list(evidence_map.get("resolved_fields", []))
     missing_fields = list(evidence_map.get("missing_fields", []))
     plan_metadata = retrieval_metadata.get("query_plan", {})
     if (
         (self_contradictions and contradiction_gating)
         or advantage_denials
+        or unknown_branch_rejections
     ):
         turn_status = sessions_mod.TurnStatus.VALIDATION_FAILURE
     elif answer_truncated:

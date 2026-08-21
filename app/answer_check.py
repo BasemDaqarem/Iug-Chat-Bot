@@ -1650,6 +1650,33 @@ def inconsistent_eligibility_polarity(question: str, answer: str) -> bool:
     return norm.startswith("نعم") and any(mark in norm for mark in rejection_marks)
 
 
+def invented_missing_branch_rejection(
+    answer: str, sources: Iterable[str],
+) -> bool:
+    """Do not turn an unknown student branch into a failed branch constraint.
+
+    The structured evaluator deliberately renders a missing branch as
+    ``غير مقدم`` + ``غير محسوم``.  Models occasionally read that display
+    value as proof that the student is non-scientific, even when another
+    constraint (usually the rate) already makes the overall result negative.
+    """
+    evidence = normalize_arabic("\n".join(str(value) for value in sources))
+    unknown_branch_evidence = (
+        "فرع الطالب=غير مقدم" in evidence
+        or "فرع الطالب=لم يذكره السايل" in evidence
+    )
+    if not unknown_branch_evidence or "مستوفي=غير محسوم" not in evidence:
+        return False
+    norm = normalize_arabic(answer)
+    categorical = (
+        r"غير مقدم.{0,80}(?:لا يحقق|لا تحقق|لا تستوفي|غير مستوف|يفشل)",
+        r"(?:لا يحقق|لا تحقق|لا تستوفي|غير مستوف|يفشل).{0,80}غير مقدم",
+        r"(?:انت|انك|فرعك).{0,30}(?:لست|ليس|غير).{0,25}(?:علمي|الفرع العلمي)",
+        r"انت غير مقدم.{0,25}فرع",
+    )
+    return any(re.search(pattern, norm) for pattern in categorical)
+
+
 def guaranteed_final_admission(question: str, answer: str) -> List[str]:
     """Meeting an indexed cutoff is preliminary eligibility, not admission."""
     if not query_rewrite.has_admission_intent(question):
@@ -1891,6 +1918,10 @@ def grounding_findings(
     ))
     add("unsupported_cutoff", unsupported_cutoff_values(answer, evidence))
     add("guaranteed_admission", guaranteed_final_admission(question, answer))
+    if invented_missing_branch_rejection(answer, evidence):
+        findings.append(
+            "unknown_branch_rejection: حوّل فرعاً لم يذكره السائل إلى قيد فاشل"
+        )
     if level_violation(answer, asked_level):
         findings.append("level_violation: جواب مرحلة غير المرحلة المسؤول عنها")
     add("self_contradiction", contradicted_entity_documentation(
@@ -2216,6 +2247,13 @@ def problems(answer: str, *, sources: Iterable[str], excluded: Iterable[str],
         found.append(
             "بدأتَ جواب الأهلية بـ«نعم» ثم قررت أن الشرط غير متحقق — "
             "ابدأ بـ«لا» وقدّم قراراً واحداً واضحاً ومتسقاً."
+        )
+    if invented_missing_branch_rejection(answer, source_list):
+        found.append(
+            "اعتبرتَ عدم ذكر السائل لفرعه دليلاً على أن فرعه غير مقبول — "
+            "عدم ذكر الفرع لا يعني أنه فشل فيه. اذكر "
+            "الفرع المقبول بصيغة شرطية، واجعل الرفض مبنياً فقط على القيد "
+            "المحسوم فعلاً مثل المعدل."
         )
     guarantees = guaranteed_final_admission(question, answer)
     if guarantees:

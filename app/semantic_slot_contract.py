@@ -29,6 +29,7 @@ from app.admissions import ELIGIBILITY_EVALUATOR_VERSION
 from app.conversation_frame import (
     CANONICAL_DOMAINS,
     ClaimRequirement,
+    _unique_program_in_user_text,
     _transfer_scope,
     explicit_requested_fields,
 )
@@ -2071,6 +2072,131 @@ def _set_subject_role(
             claim["entity"] = subject
 
 
+def _restore_explicit_deterministic_program(
+    semantic: dict[str, Any], *, question: str,
+    deterministic_plan: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Keep one current-turn corpus programme when Semantic omits its entity.
+
+    The semantic model owns language interpretation, but an ``assist`` result
+    must not erase a programme that the deterministic parser read literally
+    from the same user turn and the corpus vocabulary resolves uniquely.  The
+    guard is deliberately narrow: one programme, one matching requested field,
+    no comparison, and no competing semantic academic subject.
+    """
+    if not isinstance(deterministic_plan, dict):
+        return None
+    if str(semantic.get("operation") or "") == "compare":
+        return None
+    semantic_entities = _semantic_entities(semantic)
+    if any(semantic_entities.get(role) for role in _ACADEMIC_ENTITY_ROLES):
+        return None
+
+    semantic_fields = _requested_fields(semantic, include_general=True)
+    current_norm = _norm(question)
+    deterministic_claims = [
+        item
+        for item in (deterministic_plan.get("claims") or [])
+        if isinstance(item, dict)
+        and str(item.get("canonical_field") or "") in semantic_fields
+        and str(item.get("entity") or "").strip()
+        and _norm(item.get("entity")) in current_norm
+    ]
+    grounded_entities = list(dict.fromkeys(
+        str(item["entity"]).strip() for item in deterministic_claims
+    ))
+    if len(grounded_entities) != 1:
+        return None
+
+    deterministic_entities = dict(deterministic_plan.get("entities") or {})
+    degree = (
+        _explicit_degree(question)
+        or deterministic_entities.get("degree_level")
+        or "bachelor"
+    )
+    program = _unique_program_in_user_text(
+        question, degree_level=str(degree),
+    )
+    if not program:
+        fragment_surfaces = [grounded_entities[0]]
+        grounded_tokens = _norm(grounded_entities[0]).split()
+        if len(grounded_tokens) == 1 and not grounded_tokens[0].startswith("ال"):
+            fragment_surfaces.append("ال" + grounded_tokens[0])
+        program = next((
+            resolved
+            for surface in fragment_surfaces
+            if (
+                resolved := name_vocabulary.installed()
+                .unique_program_fragment_in_scope(
+                    surface,
+                    faculty=deterministic_entities.get("faculty"),
+                    degree=str(degree),
+                )
+            )
+        ), None)
+    if not program:
+        return None
+
+    before_operation = str(semantic.get("operation") or "lookup")
+    semantic_entities["program"] = program
+    semantic["entities"] = semantic_entities
+    for claim in semantic.get("claims") or []:
+        if not isinstance(claim, dict) or claim.get("entity"):
+            continue
+        if str(claim.get("canonical_field") or "") in semantic_fields:
+            claim["entity"] = program
+
+    filters = dict(semantic.get("metadata_filters") or {})
+    filters.pop("faculty", None)
+    filters["program"] = program
+    semantic["metadata_filters"] = filters
+
+    eligibility = bool(
+        deterministic_plan.get("expected_answer_type")
+        == "eligibility_or_list"
+        and "admission_cutoff" in semantic_fields
+        and _explicit_rate(question) is not None
+    )
+    if eligibility:
+        semantic["operation"] = "eligibility"
+        semantic["expected_answer_type"] = "eligibility_or_list"
+
+    decision = semantic.get("effective_semantic_decision")
+    if isinstance(decision, dict):
+        roles = list(decision.get("entity_roles") or [])
+        if "program" not in roles:
+            roles.append("program")
+        decision["entity_roles"] = roles
+        if eligibility:
+            decision["operation"] = "eligibility"
+            decision["expected_answer_type"] = "eligibility_or_list"
+
+    _record_semantic_override(
+        semantic,
+        field="entities.program",
+        before=None,
+        after=program,
+        source="corpus_validation",
+        reason="current_turn_deterministic_program_uniquely_resolved",
+        applied=True,
+    )
+    if eligibility and before_operation != "eligibility":
+        _record_semantic_override(
+            semantic,
+            field="operation",
+            before=before_operation,
+            after="eligibility",
+            source="current_explicit",
+            reason="explicit_rate_and_named_program_eligibility",
+            applied=True,
+        )
+    return {
+        "program": program,
+        "source_entity": grounded_entities[0],
+        "eligibility_operation_restored": eligibility,
+    }
+
+
 def reconcile_semantic_slots(
     semantic: dict[str, Any], *, question: str,
     raw_model: dict[str, Any] | None = None, recent_dialogue: Any = None,
@@ -2107,6 +2233,11 @@ def reconcile_semantic_slots(
                 reason="literal_value_in_current_user_turn",
                 applied=True,
             )
+    deterministic_program_recovery = _restore_explicit_deterministic_program(
+        semantic,
+        question=question,
+        deterministic_plan=deterministic_plan,
+    )
     previous_user_turns = [
         str(item.get("text") or "").strip()
         for item in (recent_dialogue or [])
@@ -2150,7 +2281,20 @@ def reconcile_semantic_slots(
         str(study_plan_link_contract.get("program") or "").strip()
         if isinstance(study_plan_link_contract, dict) else ""
     )
-    if validated_plan_program:
+    recovered_program = (
+        str(deterministic_program_recovery.get("program") or "").strip()
+        if isinstance(deterministic_program_recovery, dict) else ""
+    )
+    if recovered_program:
+        # The recovery above is already constrained to one programme named in
+        # the current turn and uniquely resolved through the installed corpus
+        # vocabulary.  Re-running the looser role/subject heuristics here used
+        # to discard that validated identity (notably «طب» -> «الطب البشري»)
+        # before QueryPlan projection.
+        role = "program"
+        role_source = "corpus_validated_deterministic_program"
+        observed_subject = recovered_program
+    elif validated_plan_program:
         role = "program"
         role_source = "corpus_study_plan_resource"
         observed_subject = validated_plan_program
@@ -2272,6 +2416,7 @@ def reconcile_semantic_slots(
         "self_contained": self_contained,
         "field_authority": field_authority,
         "operation_correction": operation_correction,
+        "deterministic_program_recovery": deterministic_program_recovery,
         "result_set_binding": dict(result_set_binding),
         **dict(result_set_binding),
     })

@@ -12,6 +12,7 @@ from app.advantage_continuity_contract import (
 from app.chatbot import IUGChatbot
 from app.conversation_frame import build_query_plan
 from app.rag_retrieval import search_claims_for_plan
+from app.rag_preparation import _academic_program_comparison_instruction
 
 
 @pytest.fixture(autouse=True)
@@ -232,6 +233,51 @@ def test_semantic_assist_cannot_erase_code_owned_source_preferences():
     assert plan.preferred_collections == ["admissions_and_registration"]
 
 
+def test_general_academic_comparison_allows_bounded_field_explanation():
+    plan = SimpleNamespace(
+        expected_answer_type="comparison",
+        claims=[
+            SimpleNamespace(
+                canonical_field="programs",
+                entity="علوم البحار",
+                answer_type="compare",
+            ),
+            SimpleNamespace(
+                canonical_field="programs",
+                entity="علوم الأرض والبيئة",
+                answer_type="compare",
+            ),
+        ],
+    )
+
+    instruction = _academic_program_comparison_instruction(plan)
+
+    assert instruction is not None
+    assert "معرفتك العامة المستقرة" in instruction
+    assert "لا تنسب مقررات" in instruction
+    assert "اختزال المقارنة إلى الاسمين" in instruction
+
+
+def test_fee_only_comparison_stays_evidence_only():
+    plan = SimpleNamespace(
+        expected_answer_type="comparison",
+        claims=[
+            SimpleNamespace(
+                canonical_field="fee",
+                entity="علوم البحار",
+                answer_type="compare",
+            ),
+            SimpleNamespace(
+                canonical_field="fee",
+                entity="علوم الأرض والبيئة",
+                answer_type="compare",
+            ),
+        ],
+    )
+
+    assert _academic_program_comparison_instruction(plan) is None
+
+
 def _prepared_advantage_batch(count: int = 8) -> dict:
     return {
         "retrieval_metadata": {
@@ -393,5 +439,71 @@ def test_advantage_evidence_denial_triggers_one_llm_retry():
     assert answer.startswith("- الجامعة معترف")
     assert len(calls) == 2
     assert "تصحيح إلزامي" in calls[1]
+    assert metadata["answer_check_retry"] is True
+    assert metadata["llm_generation_count"] == 2
+
+
+def test_missing_student_branch_rejection_triggers_one_llm_retry():
+    bot = IUGChatbot.__new__(IUGChatbot)
+    question = "معدلي 81 وبد اتخصص طب في طريقة ممكنة بتخليني اتخصص طب؟"
+    answers = iter([
+        (
+            "معدلك 81% ووضعك «غير مقدم» لا يحقق أيًا من الشرطين، "
+            "لذلك لا يمكنك التقدم للطب."
+        ),
+        (
+            "معدلك 81% أقل من حد التقدم 90%، لذلك لا يظهر مسار موثق "
+            "للتقدم بهذا المعدل. يلزم رفعه إلى 90% على الأقل، وإذا كنت "
+            "من الفرع العلمي يمكنك تقديم الطلب؛ والقبول النهائي غير مضمون."
+        ),
+    ])
+    calls = []
+    bot._build_user_message = lambda *_args, **_kwargs: (question, None, [])
+    bot._anchor_active_constraints = lambda message, _prepared: message
+
+    def complete(_system, user_message, **_kwargs):
+        calls.append(user_message)
+        return next(answers)
+
+    bot._complete_llm = complete
+    evidence = (
+        "[تقييم أهلية مهيكل|admission_eligibility]\n"
+        "النتيجة التجميعية: غير مؤهل لأن قيداً واحداً على الأقل فشل\n"
+        "قيد المعدل: قيمة الطالب=81.0%؛ المطلوب=90.0%؛ مستوفى=لا\n"
+        "قيد الفرع: فرع الطالب=لم يذكره السائل (لا يُعد فشلاً)؛ "
+        "الفروع المقبولة=علمي؛ مستوفى=غير محسوم لأن السائل لم يذكر فرعه"
+    )
+    prepared = {
+        "system": "أجب من التقييم المهيكل فقط:\n" + evidence,
+        "chunks": [evidence],
+        "validation_chunks": [evidence],
+        "excluded": [],
+        "retrieval_metadata": {
+            "conversation_question": question,
+            "active_academic_constraints": {"rate": 81, "branch": None},
+            "query_plan": {
+                "context_mode": "independent",
+                "requires_clarification": False,
+            },
+            "evidence_map": {
+                "coverage_complete": True,
+                "sufficient": True,
+                "resolved_fields": ["admission_cutoff"],
+                "missing_fields": [],
+                "entity_terms": ["الطب البشري"],
+                "unresolved_clauses": [],
+            },
+            "semantic_planner_call_count": 0,
+            "live_policy": "indexed",
+        },
+    }
+
+    answer, _vector, metadata = bot._generate_validated_answer_base(
+        prepared, question, "guest-medicine-unknown-branch-test"
+    )
+
+    assert answer.startswith("معدلك 81% أقل")
+    assert len(calls) == 2
+    assert "عدم ذكر السائل لفرعه" in calls[1]
     assert metadata["answer_check_retry"] is True
     assert metadata["llm_generation_count"] == 2

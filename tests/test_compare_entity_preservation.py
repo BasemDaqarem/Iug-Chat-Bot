@@ -45,6 +45,36 @@ def _comparison_vocabulary():
                 "program_name": "الفيزياء",
             },
         },
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "هندسة الذكاء الاصطناعي",
+            },
+            "data": {
+                "faculty_name": "كلية الهندسة",
+                "program_name": "هندسة الذكاء الاصطناعي",
+            },
+        },
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "هندسة الحاسوب",
+            },
+            "data": {
+                "faculty_name": "كلية الهندسة",
+                "program_name": "هندسة الحاسوب",
+            },
+        },
+        {
+            "scope": {
+                "faculty": "كلية الهندسة",
+                "program": "الهندسة المعمارية",
+            },
+            "data": {
+                "faculty_name": "كلية الهندسة",
+                "program_name": "الهندسة المعمارية",
+            },
+        },
     ]))
     try:
         yield
@@ -143,6 +173,182 @@ def test_compare_recovery_filters_parent_faculty_from_program_sides():
     assert semantic["comparison_entities"] == ["علوم البحار", "علوم الأرض"]
     assert "كلية العلوم" not in semantic["comparison_entities"]
     assert diagnostics["compatible_recovery_entity_count"] == 2
+
+
+def test_plural_compare_followup_appends_one_current_corpus_program():
+    question = "طيب والفرق بينهم وبين اللغة العربية؟"
+    plan = SimpleNamespace(original_question=question, claims=[_claim()])
+    semantic = {
+        **_semantic_with_missing_side(),
+        "context_mode": "followup",
+        "comparison_entities": ["علوم البحار", "علوم الأرض"],
+    }
+
+    diagnostics = _prepare_comparison_semantic(plan, semantic)
+
+    assert diagnostics is not None
+    assert semantic["comparison_entities"] == [
+        "علوم البحار", "علوم الأرض", "اللغة العربية",
+    ]
+    assert [item["entity"] for item in semantic["claims"]] == [
+        "علوم البحار", "علوم الأرض", "اللغة العربية",
+    ]
+    assert diagnostics["final_comparison_entity_count"] == 3
+    assert diagnostics["recovery_applied"] is True
+    assert diagnostics["recovery_source"] == (
+        "current_explicit_comparison_extension"
+    )
+
+
+def test_plural_compare_followup_drops_parent_faculty_promoted_from_history():
+    question = "طيب والفرق بينهم وبين الهندسة المعمارية؟"
+    plan = SimpleNamespace(original_question=question, claims=[_claim()])
+    semantic = {
+        **_semantic_with_missing_side(),
+        "context_mode": "followup",
+        "comparison_entities": [
+            "هندسة الحاسوب",
+            "هندسة الذكاء الاصطناعي",
+            "كلية الهندسة",
+            "الهندسة المعمارية",
+        ],
+        "requested_fields": ["general"],
+        "claims": [{
+            "canonical_field": "general",
+            "entity": "هندسة الحاسوب",
+            "answer_type": "text",
+        }],
+    }
+
+    diagnostics = _prepare_comparison_semantic(plan, semantic)
+
+    assert diagnostics is not None
+    assert semantic["comparison_entities"] == [
+        "هندسة الحاسوب",
+        "هندسة الذكاء الاصطناعي",
+        "الهندسة المعمارية",
+    ]
+    assert semantic["requested_fields"] == ["programs"]
+    assert [item["entity"] for item in semantic["claims"]] == [
+        "هندسة الحاسوب",
+        "هندسة الذكاء الاصطناعي",
+        "الهندسة المعمارية",
+    ]
+    assert {
+        item["canonical_field"] for item in semantic["claims"]
+    } == {"programs"}
+
+
+def test_compare_entities_use_official_corpus_spelling_for_phrase_variant():
+    question = "ما الفرق بين علوم البحار وهندسة الذكاء الصناعي؟"
+    plan = SimpleNamespace(original_question=question, claims=[_claim()])
+    semantic = {
+        **_semantic_with_missing_side(),
+        "comparison_entities": ["علوم البحار", "هندسة الذكاء الصناعي"],
+        "claims": [
+            {
+                "canonical_field": "programs",
+                "entity": "علوم البحار",
+                "answer_type": "text",
+            },
+            {
+                "canonical_field": "programs",
+                "entity": "هندسة الذكاء الصناعي",
+                "answer_type": "text",
+            },
+        ],
+    }
+
+    diagnostics = _prepare_comparison_semantic(plan, semantic)
+
+    assert diagnostics is not None
+    assert semantic["comparison_entities"] == [
+        "علوم البحار", "هندسة الذكاء الاصطناعي",
+    ]
+    assert [item["entity"] for item in semantic["claims"]] == [
+        "علوم البحار", "هندسة الذكاء الاصطناعي",
+    ]
+
+
+def test_phrase_fold_wins_when_first_corpus_spelling_is_colloquial():
+    previous = name_vocabulary.installed()
+    name_vocabulary.install(name_vocabulary.build([
+        {
+            "scope": {"program": "هندسة الذكاء الصناعي"},
+            "data": {"program_name": "هندسة الذكاء الصناعي"},
+        },
+        {
+            "scope": {"program": "هندسة الذكاء الاصطناعي"},
+            "data": {"program_name": "هندسة الذكاء الاصطناعي"},
+        },
+    ]))
+    try:
+        plan = SimpleNamespace(
+            original_question=(
+                "ما الفرق بين هندسة الذكاء الصناعي وهندسة الذكاء الصناعي؟"
+            ),
+            claims=[_claim(entity="هندسة الذكاء الصناعي")],
+        )
+        semantic = {
+            **_semantic_with_missing_side(),
+            "comparison_entities": ["هندسة الذكاء الصناعي"],
+            "claims": [{
+                "canonical_field": "programs",
+                "entity": "هندسة الذكاء الصناعي",
+                "answer_type": "text",
+            }],
+        }
+
+        diagnostics = _prepare_comparison_semantic(plan, semantic)
+
+        assert diagnostics is not None
+        assert semantic["comparison_entities"] == ["هندسة الذكاء الاصطناعي"]
+        assert semantic["claims"][0]["entity"] == "هندسة الذكاء الاصطناعي"
+    finally:
+        name_vocabulary.install(previous)
+
+
+def test_explicit_three_way_compare_restores_side_omitted_by_semantic_model():
+    question = (
+        "ما الفرق بين علوم البحار وهندسة الذكاء الصناعي وعلوم الأرض؟"
+    )
+    plan = SimpleNamespace(original_question=question, claims=[_claim()])
+    semantic = {
+        **_semantic_with_missing_side(),
+        "comparison_entities": ["علوم البحار", "علوم الأرض"],
+        "claims": [
+            {
+                "canonical_field": "programs",
+                "entity": "علوم البحار",
+                "answer_type": "text",
+            },
+            {
+                "canonical_field": "programs",
+                "entity": "علوم الأرض",
+                "answer_type": "text",
+            },
+        ],
+    }
+
+    diagnostics = _prepare_comparison_semantic(plan, semantic)
+
+    assert diagnostics is not None
+    assert semantic["comparison_entities"] == [
+        "علوم البحار", "هندسة الذكاء الاصطناعي", "علوم الأرض",
+    ]
+    assert [item["entity"] for item in semantic["claims"]] == [
+        "علوم البحار", "هندسة الذكاء الاصطناعي", "علوم الأرض",
+    ]
+    assert diagnostics["semantic_entity_count_before_projection"] == 2
+    assert diagnostics["final_comparison_entity_count"] == 3
+    assert diagnostics["recovery_applied"] is True
+    queries = [item["refined_query"] for item in semantic["claims"]]
+    assert len(set(queries)) == 3
+    assert all("طرف المقارنة:" in query for query in queries)
+    assert all(
+        entity in query
+        for entity, query in zip(semantic["comparison_entities"], queries)
+    )
 
 
 def test_bridge_repairs_semantic_matrix_before_original_apply_runs():

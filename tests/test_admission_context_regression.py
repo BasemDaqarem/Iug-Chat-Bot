@@ -14,8 +14,10 @@ from app.admissions import (
     ELIGIBILITY_EVALUATOR_VERSION,
     AdmissionFact,
     AdmissionResolution,
+    EligibilityEvaluation,
     evaluate_eligible_programs,
     evaluate_eligibility,
+    evaluate_program_constraints,
     extract_admission_facts,
 )
 from app.chunking import ChunkRecord
@@ -395,6 +397,42 @@ def test_competitive_preliminary_threshold_requires_full_current_caveat():
     )
     assert any("الحد الأدنى للتقدم" in issue for issue in issues)
     assert all("91%" not in issue and "2025/2026" not in issue for issue in issues)
+
+
+def test_eligibility_instruction_does_not_turn_missing_branch_into_rejection():
+    fact = AdmissionFact(
+        faculty="كلية الطب",
+        program="الطب البشري",
+        degree="بكالوريوس",
+        branches=("علمي",),
+        min_percentage=90,
+        source="academic_programs",
+        path="data.admission_criteria",
+        effective_year="2026/2027",
+    )
+    program = evaluate_program_constraints(
+        [fact], rate=81, branch=None, degree="bachelor",
+        provenance=None, requested_years=[],
+    )
+    assert program is not None
+    evaluation = EligibilityEvaluation(
+        target="الطب البشري",
+        target_kind="program",
+        aggregate_status="ineligible",
+        final_eligible=False,
+        evaluations=(program,),
+        facts=(fact,),
+        completeness_verified=True,
+        missing_program_rule_count=0,
+        known_program_count=1,
+    )
+
+    instruction = evaluation.generation_instruction()
+
+    assert "لا تعامل «غير مقدم» كفشل" in instruction
+    assert "إذا كنت من العلمي" in instruction
+    assert "بلوغ 90% على الأقل شرط لازم" in instruction
+    assert "لا أنه ضمان للقبول النهائي" in instruction
 
 
 def test_dialect_cutoff_question_keeps_only_the_program_as_entity():

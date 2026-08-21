@@ -216,7 +216,7 @@ class EligibilityEvaluation:
             branch_ok = (
                 "نعم" if branch["satisfied"] is True
                 else "لا" if branch["satisfied"] is False
-                else "غير منطبق/غير محسوم"
+                else "غير محسوم لأن السائل لم يذكر فرعه"
             )
             accepted = "، ".join(branch["accepted_values"]) or "غير محدد في السجل"
             student_rate = (
@@ -234,7 +234,7 @@ class EligibilityEvaluation:
                 f"المطلوب={required_rate}؛ مستوفى={rate_ok}؛ "
                 f"المصدر={rate['source']}",
                 "  قيد الفرع: "
-                f"فرع الطالب={branch['student_value'] or 'غير مقدم'}؛ "
+                f"فرع الطالب={branch['student_value'] or 'لم يذكره السائل (لا يُعد فشلاً)'}؛ "
                 f"الفروع المقبولة={accepted}؛ مستوفى={branch_ok}؛ "
                 f"المصدر={branch['source']}",
                 "  قيد المرحلة: "
@@ -255,11 +255,39 @@ class EligibilityEvaluation:
         """High-priority wording contract for the normal Answer LLM."""
         known = self.known_program_count or len(self.evaluations)
         coverage = f"{len(self.evaluations)} من {known}"
+        wording_rules: list[str] = []
+        unknown_branch = any(
+            item.constraints["branch"].get("applicable")
+            and item.constraints["branch"].get("student_value") in (None, "")
+            for item in self.evaluations
+        )
+        if unknown_branch:
+            wording_rules.append(
+                "السائل لم يذكر فرعه في هذا الدور أو في حالة موثقة: لا تقل "
+                "إنه من فرع غير مقبول ولا تعامل «غير مقدم» كفشل؛ اذكر الفرع "
+                "المطلوب بصيغة شرطية فقط (مثلاً: إذا كنت من العلمي)."
+            )
+        failed_rates = [
+            item.constraints["rate"].get("required_value")
+            for item in self.evaluations
+            if item.constraints["rate"].get("satisfied") is False
+            and item.constraints["rate"].get("required_value") is not None
+        ]
+        if failed_rates:
+            required = max(float(value) for value in failed_rates)
+            wording_rules.append(
+                "فشل المعدل وحده يكفي لرفض الأهلية بالشروط الحالية. إذا سأل "
+                "عن طريقة ممكنة، فقل إنه لا يظهر مسار موثق يقبله بمعدله الحالي، "
+                f"وأن بلوغ {required:g}% على الأقل شرط لازم للتقدم وفق القاعدة "
+                "المختارة، لا أنه ضمان للقبول النهائي."
+            )
+        suffix = (" " + " ".join(wording_rules)) if wording_rules else ""
         if self.completeness_verified:
             return (
                 "التقييم المهيكل للأهلية هو المرجع النهائي لهذا السؤال، "
                 f"وقد غطى {coverage} برنامجاً. انقل نتيجته التجميعية كما هي "
                 "ولا تعِد حساب الأهلية من المقاطع النصية المجاورة."
+                + suffix
             )
         unresolved = len(self.unevaluated_programs) + len(
             self.indeterminate_programs
@@ -271,6 +299,7 @@ class EligibilityEvaluation:
             f"وبقي {unresolved} غير محسوم. لا تبدأ الجواب بنعم أو لا، ولا تقل "
             "إن كل برامج الكلية تقبل أو ترفض السائل. ميّز صراحةً بين نتائج "
             "البرامج المقيّمة والبرامج التي لم تكتمل لها قاعدة تسمح بالحكم."
+            + suffix
         )
 
 

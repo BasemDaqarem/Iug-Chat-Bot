@@ -4,6 +4,8 @@ import pytest
 
 from app import name_vocabulary
 from app.admissions import ELIGIBILITY_EVALUATOR_VERSION
+from app.chatbot import IUGChatbot
+from app.conversation_frame import build_query_plan
 from app.semantic_slot_contract import (
     _active_result_set_from_summary,
     _clear_stale_plan_slots,
@@ -74,6 +76,20 @@ def _install_architecture_variant_vocabulary():
     name_vocabulary.install(name_vocabulary.build(records))
 
 
+def _install_medicine_vocabulary():
+    name_vocabulary.install(name_vocabulary.build([{
+        "scope": {
+            "faculty": "كلية الطب",
+            "program": "الطب البشري",
+            "degree_level": "bachelor",
+        },
+        "data": {
+            "faculty_name": "كلية الطب",
+            "program_name": "الطب البشري",
+        },
+    }]))
+
+
 def test_articleless_program_name_resolves_only_in_unique_faculty_degree_scope():
     _install_architecture_variant_vocabulary()
     vocabulary = name_vocabulary.installed()
@@ -98,6 +114,72 @@ def test_articleless_program_name_resolves_only_in_unique_faculty_degree_scope()
         faculty="كلية الهندسة",
         degree="bachelor",
     ) is None
+
+
+def test_semantic_assist_keeps_current_named_program_for_eligibility():
+    _install_medicine_vocabulary()
+    question = (
+        "معدلي 81 وبد اتخصص طب في طريقة ممكنة بتخليني اتخصص طب؟"
+    )
+    frame, plan = build_query_plan(question, [])
+    semantic = {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "confidence": 0.98,
+        "confidence_by_dimension": {
+            "context": 0.98,
+            "domain": 0.98,
+            "entity": 0.95,
+            "request": 0.98,
+            "scope": 0.99,
+        },
+        "context_mode": "independent",
+        "operation": "lookup",
+        "domains": ["admissions"],
+        "requested_fields": ["admission_cutoff"],
+        "entities": {},
+        "standalone_query": "مفتاح قبول الطب لمعدل 81",
+        "claims": [{
+            "surface_text": question,
+            "canonical_field": "admission_cutoff",
+            "entity": None,
+            "answer_type": "lookup",
+            "confidence": 1.0,
+            "refined_query": "مفتاح قبول الطب لمعدل 81",
+        }],
+        "needs_clarification": False,
+        "unresolved_clauses": [],
+    }
+    raw_model = {
+        **semantic,
+        "entities": {},
+        "claims": [dict(semantic["claims"][0])],
+    }
+
+    result = reconcile_semantic_slots(
+        semantic,
+        question=question,
+        raw_model=raw_model,
+        deterministic_plan=plan.as_metadata(),
+    )
+    assert IUGChatbot._apply_semantic_plan(plan, frame, result) is True
+
+    assert result["operation"] == "eligibility"
+    assert result["entities"]["program"] == "الطب البشري"
+    assert result["claims"][0]["entity"] == "الطب البشري"
+    assert result["semantic_slot_contract"]["subject"] == "الطب البشري"
+    assert result["semantic_slot_contract"]["role_hint"] == "program"
+    assert result["semantic_slot_contract"]["role_source"] == (
+        "corpus_validated_deterministic_program"
+    )
+    assert plan.entities["program"] == "الطب البشري"
+    assert plan.claims[0].entity == "الطب البشري"
+    recovery = result["semantic_slot_contract"][
+        "deterministic_program_recovery"
+    ]
+    assert recovery["eligibility_operation_restored"] is True
 
 
 def test_semantic_model_articleless_program_keeps_program_claim_binding():

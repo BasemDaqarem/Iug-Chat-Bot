@@ -1,0 +1,10 @@
+phase,question_id,environment,trace_id,total_ms,retrieval_ms,generation_ms,notes
+before,marine_vs_earth,render,5baac2dd871c4d3fb6401654a1035a01,10321,,,Both sides supported; generation-policy failure
+before,medicine_81,render,044a90f35cd448a1bc7fc2d03dfa4105,7076,,,Programme erased before retrieval
+before,explicit_three_way_comparison,local,57ad6fd9a6d74895b7f1581780ca418a,,,,Middle side INCOMPLETE_EVIDENCE
+before,comparison_plural_followup,local,f8e9b039f434406cb47ad4dd0b039999,,,,Current architecture side omitted
+after,marine_vs_earth,local,e1806de836d6447a8e3cd4d93417c2d3,11300,,,HTTP wall approximation; grounded useful comparison
+after,medicine_81,local,bcbf6f6d8b1143e3b91c2b4cd12183c9,15800,,,HTTP wall approximation; structured eligibility answer
+after,computer_vs_ai,local,394a3a7b82e64be69d0b7e669e2d32ef,,,,Grounded two-programme comparison
+after,comparison_plural_followup,local,ef281cf2a3c74fe99d120fc34c5841e6,18700,,,HTTP wall approximation; exactly three programmes
+after,explicit_three_way_comparison,local,5c95d7b164c14d8b8a780cac2d370f03,14200,,,HTTP wall approximation; all three sides supported

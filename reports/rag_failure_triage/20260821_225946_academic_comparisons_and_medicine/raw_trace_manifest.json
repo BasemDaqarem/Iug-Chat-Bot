@@ -1,0 +1,20 @@
+{
+  "version": "rag-failure-triage-manifest-v1",
+  "repository_revision": "a95ad14e9db82634840ff05b1062ab714003a66c",
+  "branch": "bot-enhancement",
+  "before": [
+    {"question_id":"marine_vs_earth","environment":"render","trace_id":"5baac2dd871c4d3fb6401654a1035a01"},
+    {"question_id":"medicine_81","environment":"render","trace_id":"044a90f35cd448a1bc7fc2d03dfa4105"},
+    {"question_id":"explicit_three_way_comparison","environment":"local","trace_id":"57ad6fd9a6d74895b7f1581780ca418a"},
+    {"question_id":"comparison_plural_followup","environment":"local","trace_id":"f8e9b039f434406cb47ad4dd0b039999"}
+  ],
+  "after": [
+    {"question_id":"marine_vs_earth","environment":"local","trace_id":"e1806de836d6447a8e3cd4d93417c2d3"},
+    {"question_id":"medicine_81","environment":"local","trace_id":"bcbf6f6d8b1143e3b91c2b4cd12183c9"},
+    {"question_id":"computer_vs_ai","environment":"local","trace_id":"394a3a7b82e64be69d0b7e669e2d32ef"},
+    {"question_id":"comparison_plural_followup","environment":"local","trace_id":"ef281cf2a3c74fe99d120fc34c5841e6"},
+    {"question_id":"explicit_three_way_comparison","environment":"local","trace_id":"5c95d7b164c14d8b8a780cac2d370f03"}
+  ],
+  "tests": {"full_suite":"478 passed, 1 skipped","command":"pytest -q"},
+  "notes": "Public guest responses expose trace_id but not detailed timing; after-fix HTTP wall times are labelled approximations in timing.csv."
+}

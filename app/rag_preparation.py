@@ -138,6 +138,47 @@ def _multi_entity_answer(plan) -> bool:
     return len(entities) >= 2
 
 
+def _academic_program_comparison_instruction(plan) -> str | None:
+    """Bounded permission for useful field-level academic comparisons.
+
+    University-specific facts remain evidence-only.  Stable descriptions of
+    what two academic disciplines generally study are not claims about IUG's
+    exact curriculum, and suppressing them reduces a comparison to two names.
+    """
+    claims = list(getattr(plan, "claims", None) or [])
+    fields = {
+        str(getattr(claim, "canonical_field", "") or "")
+        for claim in claims
+    }
+    comparison = bool(
+        _multi_entity_answer(plan)
+        and (
+            str(getattr(plan, "expected_answer_type", "") or "")
+            == "comparison"
+            or any(
+                str(getattr(claim, "answer_type", "") or "")
+                == "compare"
+                for claim in claims
+            )
+        )
+    )
+    if (
+        not comparison
+        or not fields
+        or not fields.issubset({"programs", "general"})
+    ):
+        return None
+    return (
+        "هذه مقارنة أكاديمية عامة بين برنامجين أو مجالين سمّاهما السائل. "
+        "استخدم الأدلة أولاً لإثبات وجود البرنامجين وأي حقائق تخص الجامعة، "
+        "ثم اشرح من معرفتك العامة المستقرة الفرق في طبيعة كل مجال وما يركز "
+        "عليه عادةً ومساره المهني العام. صِغ هذا بوضوح بوصفه فرقاً عاماً، "
+        "ولا تنسب مقررات أو مختبرات أو فرص عمل محددة إلى الجامعة بلا دليل. "
+        "غياب وصف المناهج من الأدلة لا يبرر اختزال المقارنة إلى الاسمين أو "
+        "إحالة السائل إلى جهة أخرى من دون شرح الفرق العام المطلوب."
+    )
+
+
 def _turn_seeds_state(turn: dict) -> bool:
     """هل يجوز لهذا الدور أن يزرع كياناتٍ في تخطيط الدور التالي؟"""
     if not config.FAILED_TURN_STATE_EXCLUSION:
@@ -2239,6 +2280,11 @@ def prepare_all_files(
                 "ومفتاح القبول. لا تجعل غياب قائمة المختبرات محور الجواب ما "
                 "لم يطلبها."
             )
+        academic_comparison_instruction = (
+            _academic_program_comparison_instruction(plan)
+        )
+        if academic_comparison_instruction:
+            dynamic_instructions.append(academic_comparison_instruction)
         max_hours_table_evidence = bool(
             any(
                 marker in normalize_arabic(question)

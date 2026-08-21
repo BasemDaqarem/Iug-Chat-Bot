@@ -19,7 +19,7 @@ import re
 
 from app import config, name_vocabulary
 from app.entity_mentions import explicit_corpus_entities
-from app.text_norm import normalize_arabic
+from app.text_norm import fold_phrase_variants, normalize_arabic
 
 
 _TEXTUAL_ENTITY_KEYS = ("faculty", "program", "department", "person_role")
@@ -55,6 +55,27 @@ def _append_subject(query: Any, subject: str, *, limit: int = 1200) -> str:
     return f"{text} — {subject}"[:limit]
 
 
+def _comparison_retrieval_query(
+    query: Any, entity: str, *, limit: int = 600
+) -> str:
+    """Keep the full comparison while making each claim's search distinct.
+
+    Every side already occurs in the user's comparison question, so the
+    ordinary de-duplication in ``_append_subject`` produced the *same* dense
+    query for all claims.  With three programs, top-k retrieval could then
+    cover the first and third while never fetching evidence for the second.
+    The explicit side marker makes the matrix fan out into one retrieval query
+    per entity without losing the original comparative intent.
+    """
+    text = str(query or "").strip()
+    marker = f"طرف المقارنة: {entity}"
+    if normalize_arabic(marker) in normalize_arabic(text):
+        return text[:limit]
+    if not text:
+        return marker[:limit]
+    return f"{text} — {marker}"[:limit]
+
+
 def _same_entity(left: Any, right: Any) -> bool:
     vocabulary = name_vocabulary.installed()
     left_text = str(left or "").strip()
@@ -70,8 +91,33 @@ def _same_entity(left: Any, right: Any) -> bool:
 
 def _entity_kind(value: Any) -> str | None:
     vocabulary = name_vocabulary.installed()
+    typed_matches = [
+        kind for kind in ("program", "faculty")
+        if vocabulary.resolve_as(value, kind)
+    ]
+    if len(typed_matches) == 1:
+        return typed_matches[0]
     canonical = vocabulary.resolve(value)
     return vocabulary.kind_of(canonical) if canonical else None
+
+
+def _comparison_display_name(value: Any) -> str:
+    """Return the institutional spelling used to bind comparison evidence.
+
+    ``official_name`` normally supplies the corpus spelling.  A corpus can,
+    however, contain a common colloquial variant before the institutional
+    spelling (for example ``الذكاء الصناعي``).  Phrase folding is the stronger
+    signal in that case and must not be changed back to the first-seen variant,
+    otherwise the comparison claim is queried with a surface that its evidence
+    metadata does not use.
+    """
+    surface = str(value or "").strip()
+    if not surface:
+        return ""
+    institutional_surface = fold_phrase_variants(surface)
+    if institutional_surface != surface:
+        return institutional_surface
+    return name_vocabulary.installed().official_name(surface) or surface
 
 
 def _explicit_comparison_entities(question: str) -> list[str]:
@@ -113,6 +159,39 @@ def _recovery_candidates(
             return [str(item["value"]) for item in mentions], len(mentions)
 
     return [], len(mentions)
+
+
+def _comparison_extension_candidate(
+    question: str, existing_entities: list[str], semantic: dict[str, Any],
+) -> tuple[str | None, int]:
+    """Resolve one new current side in a plural comparison follow-up.
+
+    In turns such as «والفرق بينهم وبين الهندسة المعمارية», the semantic
+    planner can correctly carry the two antecedent programmes yet omit the one
+    programme stated literally now.  A single corpus-resolved current mention
+    may extend (never replace) that validated pair when the turn is explicitly
+    comparative and referential.
+    """
+    mentions = explicit_corpus_entities(question, limit=6)
+    if not (
+        len(existing_entities) >= 2
+        and len(mentions) == 1
+        and str(semantic.get("context_mode") or "") in _REFERENCE_CONTEXTS
+        and _looks_like_explicit_comparison(question)
+    ):
+        return None, len(mentions)
+
+    candidate = str(mentions[0].get("value") or "").strip()
+    if not candidate or any(_same_entity(candidate, old) for old in existing_entities):
+        return None, len(mentions)
+    existing_kinds = {
+        kind for kind in (_entity_kind(value) for value in existing_entities)
+        if kind
+    }
+    candidate_kind = str(mentions[0].get("kind") or "").strip() or None
+    if existing_kinds and candidate_kind not in existing_kinds:
+        return None, len(mentions)
+    return candidate, len(mentions)
 
 
 def _comparison_fields(semantic: dict[str, Any]) -> list[str]:
@@ -193,7 +272,7 @@ def _complete_comparison_claim_matrix(
             except (TypeError, ValueError):
                 confidence = 0.0
             item["confidence"] = max(confidence, 0.9)
-            item["refined_query"] = _append_subject(
+            item["refined_query"] = _comparison_retrieval_query(
                 item.get("refined_query")
                 or semantic.get("standalone_query")
                 or question,
@@ -253,21 +332,133 @@ def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[st
             if str(semantic.get("decision") or "") == "clarify":
                 semantic["decision"] = "planned"
 
-    existing_entities = [
+    raw_existing_entities = [
         str(value).strip()
         for value in (semantic.get("comparison_entities") or [])[:6]
         if str(value or "").strip()
     ]
+    vocabulary = name_vocabulary.installed()
+    current_mentions = explicit_corpus_entities(question, limit=6)
+    existing_entities: list[str] = []
+    for value in raw_existing_entities:
+        canonical = _comparison_display_name(value)
+        if not any(_same_entity(canonical, old) for old in existing_entities):
+            existing_entities.append(canonical)
+    # The semantic planner sees assistant prose as context.  In a plural
+    # follow-up it can accidentally promote a parent faculty mentioned in that
+    # prose (``كلية الهندسة``) into a fourth comparison side.  When at least
+    # two validated sides and the entities explicitly typed now agree on one
+    # kind, remove only resolved entities of another kind.  Unknown surfaces
+    # stay intact, as do intentional one-program/one-faculty comparisons.
+    kind_counts: dict[str, int] = {}
+    for value in existing_entities:
+        kind = _entity_kind(value)
+        if kind:
+            kind_counts[kind] = kind_counts.get(kind, 0) + 1
+    dominant_kind = None
+    if kind_counts:
+        ranked_kinds = sorted(kind_counts.items(), key=lambda item: item[1], reverse=True)
+        if (
+            ranked_kinds[0][1] >= 2
+            and (
+                len(ranked_kinds) == 1
+                or ranked_kinds[0][1] > ranked_kinds[1][1]
+            )
+            and any(item.get("kind") == ranked_kinds[0][0] for item in current_mentions)
+        ):
+            dominant_kind = ranked_kinds[0][0]
+    if dominant_kind:
+        existing_entities = [
+            value for value in existing_entities
+            if _entity_kind(value) in {None, dominant_kind}
+        ]
+    resolved_kinds = [
+        kind for kind in (_entity_kind(value) for value in existing_entities)
+        if kind
+    ]
+    if (
+        len(existing_entities) >= 2
+        and resolved_kinds
+        and all(kind == "program" for kind in resolved_kinds)
+        and _comparison_fields(semantic) == ["general"]
+    ):
+        # «والفرق بينهم وبين ...» is often labelled ``general`` by the
+        # planner, but its sides are validated university programmes.  A
+        # general claim is intentionally not entity-bound in the evidence
+        # contract, so all sides receive the same evidence and the model can
+        # falsely deny fees/branches already documented.  Route the matrix
+        # through programme evidence; generation may still add stable general
+        # field/career differences under the comparison instruction.
+        semantic["requested_fields"] = ["programs"]
+        domains = [str(value) for value in (semantic.get("domains") or [])]
+        if "programs" not in domains:
+            semantic["domains"] = [*domains, "programs"]
+    if existing_entities != raw_existing_entities:
+        semantic["comparison_entities"] = list(existing_entities)
+        for claim in semantic.get("claims") or []:
+            if not isinstance(claim, dict) or not claim.get("entity"):
+                continue
+            matched = next((
+                entity for entity in existing_entities
+                if _same_entity(claim.get("entity"), entity)
+            ), None)
+            if matched:
+                claim["entity"] = matched
     before_count = len(existing_entities)
+    existing_kinds = {
+        kind for kind in (_entity_kind(value) for value in existing_entities)
+        if kind
+    }
+    compatible_current = [
+        str(item.get("value") or "").strip()
+        for item in current_mentions
+        if str(item.get("value") or "").strip()
+        and (
+            not existing_kinds
+            or str(item.get("kind") or "") in existing_kinds
+        )
+    ]
+    compatible_current = list(dict.fromkeys(compatible_current))
+    recovered = False
+    if (
+        _looks_like_explicit_comparison(question)
+        and len(compatible_current) >= 2
+    ):
+        ordered_current = [
+            _comparison_display_name(value)
+            for value in compatible_current
+        ]
+        merged = list(ordered_current)
+        for value in existing_entities:
+            if not any(_same_entity(value, old) for old in merged):
+                merged.append(value)
+        recovered = any(
+            not any(_same_entity(value, old) for old in existing_entities)
+            for value in ordered_current
+        )
+        if recovered:
+            existing_entities = merged[:6]
+            semantic["comparison_entities"] = list(existing_entities)
     candidates, explicit_count = _recovery_candidates(
         question, existing_entities, allow_mixed_kinds=forced,
     )
-    recovered = False
+    explicit_count = max(explicit_count, len(current_mentions))
+    extended = False
 
     if before_count < 2 and len(candidates) == 2:
         existing_entities = list(candidates)
         semantic["comparison_entities"] = list(existing_entities)
         recovered = True
+    elif before_count >= 2:
+        extension, extension_explicit_count = _comparison_extension_candidate(
+            question, existing_entities, semantic,
+        )
+        explicit_count = max(explicit_count, extension_explicit_count)
+        if extension:
+            existing_entities.append(extension)
+            semantic["comparison_entities"] = list(existing_entities)
+            recovered = True
+            extended = True
 
     semantic_claim_count_before = len(semantic.get("claims") or [])
     if len(existing_entities) >= 2:
@@ -295,7 +486,8 @@ def _prepare_comparison_semantic(plan: Any, semantic: dict[str, Any]) -> dict[st
         "semantic_claim_count_after": len(semantic.get("claims") or []),
         "recovery_applied": bool(diagnostics.get("recovery_applied") or recovered),
         "recovery_source": (
-            "current_explicit_corpus_validation" if recovered
+            "current_explicit_comparison_extension" if extended
+            else "current_explicit_corpus_validation" if recovered
             else diagnostics.get("recovery_source") or "semantic"
         ),
         "prepared_after_semantic_slot_contract": True,
@@ -383,7 +575,7 @@ def _finalize_comparison_projection(
         claim = plan_claims[index]
         claim.entity = entity
         if hasattr(claim, "retrieval_query"):
-            claim.retrieval_query = _append_subject(
+            claim.retrieval_query = _comparison_retrieval_query(
                 semantic_claim.get("refined_query")
                 or getattr(claim, "retrieval_query", "")
                 or semantic.get("standalone_query")
