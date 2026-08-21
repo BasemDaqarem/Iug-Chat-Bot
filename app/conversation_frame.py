@@ -1891,7 +1891,8 @@ def build_query_plan(
             # not select an arbitrary programme URL.
             claims = []
             unresolved_clauses = [question.strip()]
-    if _is_incomplete_link_fragment(planning_question):
+    incomplete_link_fragment = _is_incomplete_link_fragment(planning_question)
+    if incomplete_link_fragment:
         # Current-turn text has priority over history.  A one/two-character
         # unfinished subject is not enough to replace or confirm the previous
         # resource, so preserve it as genuine ambiguity.
@@ -2047,7 +2048,9 @@ def build_query_plan(
         if len(claims) == 1
         else _EXPECTED_BY_DOMAIN.get(frame.domains[0], "text")
     )
-    needs_semantic_planner = False if unanchored_bare_reference else bool(
+    needs_semantic_planner = False if (
+        unanchored_bare_reference or incomplete_link_fragment
+    ) else bool(
         unresolved_clauses
         or frame.ambiguous
         or any(item.source == "semantic" for item in concept_resolutions)

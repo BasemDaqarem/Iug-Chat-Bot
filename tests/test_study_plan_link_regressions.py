@@ -432,6 +432,7 @@ def test_incomplete_link_subject_requires_clarification_instead_of_retrieval(
     assert plan.claims == []
     assert plan.unresolved_clauses == [question]
     assert "program" not in plan.entities
+    assert plan.needs_semantic_planner is False
 
 
 def test_short_but_canonical_link_subject_is_not_treated_as_incomplete(
