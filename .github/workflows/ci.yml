@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      API_ENV: testing
+      SESSION_BACKEND: memory
+      INDEX_BACKEND: disk
+      CACHE_ENABLED: "false"
+      JWT_SECRET: ci-only-secret-ci-only-secret-ci-only-secret
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Compile application
+        run: python -m compileall -q app
+      - name: Unit and regression tests
+        run: pytest -q
+      - name: Golden RAG contracts
+        run: >-
+          pytest -q
+          tests/test_golden_conversation_contracts.py
+          tests/test_rag_architecture_contract.py
+          tests/test_production_hardening.py
+
+  production-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      API_ENV: production
+      JWT_SECRET: ci-production-secret-ci-production-secret-123
+      ALLOW_PUBLIC_REGISTRATION: "false"
+      LEGACY_UNCATALOGUED_FILES_PUBLIC: "false"
+      API_CORS_ORIGINS: ""
+      TRACE_INCLUDE_QUERY_TEXT: "false"
+      RAG_MAX_INFLIGHT: "4"
+      RAG_STREAM_QUEUE_MAXSIZE: "64"
+      WHATSAPP_MAX_BODY_BYTES: "262144"
+      OUTBOUND_ALLOWED_HOSTS: openrouter.ai,api.jina.ai,graph.facebook.com
+      CHAT_API_URL: https://openrouter.ai/api/v1/chat/completions
+      EMBED_API_URL: https://api.jina.ai/v1/embeddings
+      RERANK_ENABLED: "true"
+      RERANK_URL: https://api.jina.ai/v1/rerank
+      SESSION_BACKEND: memory
+      INDEX_BACKEND: disk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Validate production startup policy
+        run: >-
+          python -c
+          "from app import config;
+          from app.api import create_app;
+          config.assert_secure_for_production();
+          create_app(bot=object())"

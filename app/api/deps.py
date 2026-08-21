@@ -7,8 +7,6 @@ handed to routes through this dependency — routes never construct services
 themselves, which keeps them thin and lets tests inject a fake bot.
 """
 
-import hmac
-
 from fastapi import Request
 
 from app import auth, config, tokens
@@ -21,10 +19,16 @@ from app.api.errors import (
 from app.chatbot import IUGChatbot
 from app.ratelimit import RateLimiter
 from app.tokens import InvalidTokenError
-from app.rbac import Principal, Role
+from app.rbac import Principal, Role, normalize_access_groups
 
-_chat_limiter = RateLimiter(config.RATE_LIMIT_CHAT_PER_MIN)
-_login_limiter = RateLimiter(config.RATE_LIMIT_LOGIN_PER_MIN)
+_chat_limiter = RateLimiter(
+    config.RATE_LIMIT_CHAT_PER_MIN,
+    max_identities=config.RATE_LIMIT_MAX_IDENTITIES,
+)
+_login_limiter = RateLimiter(
+    config.RATE_LIMIT_LOGIN_PER_MIN,
+    max_identities=config.RATE_LIMIT_MAX_IDENTITIES,
+)
 
 
 def reset_rate_limits() -> None:
@@ -63,11 +67,20 @@ def get_current_principal(request: Request) -> Principal:
         try:
             account_role = Role(str(account.get("role") or Role.STUDENT.value))
             account_version = int(account.get("token_version", 1))
+            account_groups = normalize_access_groups(
+                account.get("access_groups") or []
+            )
         except (TypeError, ValueError) as exc:
             raise UnauthorizedError("بيانات الجلسة غير صالحة — سجّل الدخول من جديد.") from exc
         if account_role != principal.role or account_version != principal.token_version:
             raise UnauthorizedError("تم إنهاء هذه الجلسة — سجّل الدخول من جديد.")
         request.state.auth_account = account
+        principal = Principal(
+            principal.subject,
+            principal.role,
+            principal.token_version,
+            account_groups,
+        )
 
     return principal
 
@@ -139,16 +152,14 @@ def login_rate_limit(request: Request) -> None:
 
 
 def require_admin(request: Request) -> None:
-    """Compatibility gate for the legacy file endpoints."""
-    principal = get_current_principal(request)
-    if principal.role == Role.ADMIN:
-        account = getattr(request.state, "auth_account", None)
-        if account is not None and account.get("must_change_password", False):
-            raise ForbiddenError(
-                "يجب تغيير كلمة المرور المؤقتة قبل استخدام لوحة الإدارة.",
-                code="PASSWORD_CHANGE_REQUIRED",
-            )
-        return
-    provided = request.headers.get("X-Admin-Key", "")
-    if not config.ADMIN_API_KEY or not hmac.compare_digest(provided, config.ADMIN_API_KEY):
-        raise ForbiddenError("عملية إدارية — تتطلب مفتاح إدارة صحيحاً (X-Admin-Key).")
+    """Compatibility name; privilege always comes from the fresh account role."""
+    require_admin_role(request)
+
+
+def require_legacy_file_mutation(request: Request) -> None:
+    """Keep old routes available for local migration, never in production."""
+    require_admin_role(request)
+    if config.API_ENV == "production":
+        raise ForbiddenError(
+            "مسارات الملفات القديمة معطلة في الإنتاج؛ استخدم واجهة النسخ والنشر المدارة."
+        )

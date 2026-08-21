@@ -338,6 +338,7 @@ def _stream_completion_once(
             json=payload,
             stream=True,
             timeout=config.LLM_REQUEST_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
     except requests.exceptions.ConnectionError:
         raise UpstreamServiceError(
@@ -498,6 +499,7 @@ def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = Non
                 headers=headers,
                 json=payload,
                 timeout=config.LLM_REQUEST_TIMEOUT_SECONDS,
+                allow_redirects=False,
             )
 
             if resp.status_code == 429:

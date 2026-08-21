@@ -169,6 +169,7 @@ def embed_texts(
                 headers=headers,
                 json=data,
                 timeout=selected_timeout,
+                allow_redirects=False,
             )
         except requests.exceptions.ConnectionError:
             raise UpstreamServiceError(

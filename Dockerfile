@@ -15,7 +15,8 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PYTHONIOENCODING=utf-8 \
-    TZ=Asia/Gaza
+    TZ=Asia/Gaza \
+    API_ENV=production
 
 WORKDIR /app
 
@@ -36,14 +37,13 @@ USER iugbot
 
 EXPOSE 8000
 
-# فحص الصحة عبر /health — بلا curl (غير موجود في slim) وبلا حزم إضافية.
+# فحص الجاهزية عبر /ready — /live مخصص لحياة العملية فقط.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
-    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=8).status == 200 else 1)"
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=8).status == 200 else 1)"
 
-# ‏--proxy-headers مع الثقة بالوكيل: بدونها يصبح IP الوكيل هو عنوان كل
-# الزوار، فتنهار حدود المعدل (الدخول وشات الزائر) إلى دلو عالمي مشترك.
+# الصورة المستقلة لا تفترض وجود reverse proxy موثوق.  منصة التشغيل التي
+# تحتاج forwarded headers يجب أن تمرر قائمة CIDR محددة؛ wildcard يسمح لأي
+# عميل بتزوير هويته وتجاوز حدود المعدل.
 CMD ["uvicorn", "server:app", \
      "--host", "0.0.0.0", \
-     "--port", "8000", \
-     "--proxy-headers", \
-     "--forwarded-allow-ips", "*"]
+     "--port", "8000"]

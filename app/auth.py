@@ -16,6 +16,7 @@ from typing import Optional
 import bcrypt
 
 from app import db
+from app.rbac import normalize_access_groups
 from app.log import get_logger
 
 log = get_logger("auth")
@@ -198,7 +199,7 @@ def create_employee(
         "token_version": 1,
         "must_change_password": True,
         "password_hash": hash_password(temporary_password),
-        "access_groups": list(access_groups or []),
+        "access_groups": list(normalize_access_groups(access_groups)),
         "profile": {
             "name": name,
             "department": department,
@@ -226,7 +227,11 @@ def update_employee(employee_id: str, changes: dict) -> Optional[dict]:
     allowed: dict = {}
     for key in ("active", "access_groups", "must_change_password"):
         if key in changes:
-            allowed[key] = changes[key]
+            allowed[key] = (
+                list(normalize_access_groups(changes[key]))
+                if key == "access_groups"
+                else changes[key]
+            )
     for key in ("name", "department", "job_title", "salary"):
         if key in changes:
             allowed[f"profile.{key}"] = changes[key]

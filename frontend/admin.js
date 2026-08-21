@@ -22,6 +22,7 @@
     admin_only: ["admin"],
   };
   const ownerRequired = ["student_records", "employee_private"];
+  const groupScoped = ["student_records", "employee_internal"];
 
   function syncPolicyControls(form) {
     const cls = form.elements.classification.value;
@@ -39,6 +40,13 @@
       const need = ownerRequired.includes(cls);
       ownerWrap.hidden = !need;
       ownerWrap.querySelector("input").required = need;
+    }
+    const groupsWrap = $("[data-groups-wrap]", form);
+    if (groupsWrap) {
+      const employee = $('input[name=roles][value="employee"]', form);
+      const need = groupScoped.includes(cls) && Boolean(employee?.checked);
+      groupsWrap.hidden = !need;
+      groupsWrap.querySelector("input").required = need;
     }
   }
 
@@ -226,6 +234,7 @@
     const roles = file.allowed_roles || [];
     $$("input[name=roles]", form).forEach(box => { box.checked = roles.includes(box.value); });
     form.elements.owner_id.value = file.owner_id || "";
+    form.elements.access_groups.value = (file.access_groups || []).join(", ");
     $("[data-msg]", form).textContent = "";
     syncPolicyControls(form);
     openModal("accessModal");
@@ -275,6 +284,7 @@
           classification: form.elements.classification.value,
           allowed_roles: roles,
           owner_id: form.elements.owner_id.value.trim() || null,
+          access_groups: form.elements.access_groups.value.split(",").map(x=>x.trim()).filter(Boolean),
         }),
       });
       closeModal($("#accessModal"));
@@ -344,6 +354,7 @@
         classification: f.classification.value,
         allowed_roles: roles,
         owner_id: f.owner_id.value.trim() || null,
+        access_groups: f.access_groups.value.split(",").map(x=>x.trim()).filter(Boolean),
       }) });
       if (publishNow) {
         // معالجة + نشر متتاليان: تُبنى المقاطع والفهرس وتسري الصلاحيات فوراً.
@@ -363,6 +374,8 @@
     finally { button.disabled = false; button.textContent = "حفظ"; }
   });
   $("#fileForm").elements.classification.addEventListener("change", e => syncPolicyControls(e.target.form));
+  $$("input[name=roles]", $("#fileForm")).forEach(box => box.addEventListener("change", e => syncPolicyControls(e.target.form)));
+  $$("input[name=roles]", $("#accessForm")).forEach(box => box.addEventListener("change", e => syncPolicyControls(e.target.form)));
   syncPolicyControls($("#fileForm"));
   $("#employeeForm").addEventListener("submit", async e => { e.preventDefault(); const form = e.currentTarget; const f = form.elements; const msg = $("[data-msg]", form); const button = $("button[type=submit]", form); msg.textContent = ""; const body = { employee_id:f.employee_id.value.trim(), temporary_password:f.temporary_password.value, name:f.name.value.trim(), department:f.department.value.trim(), job_title:f.job_title.value.trim(), salary:f.salary.value ? Number(f.salary.value) : null, access_groups:f.access_groups.value.split(",").map(x=>x.trim()).filter(Boolean) }; button.disabled = true; try { await api("/api/admin/employees", { method:"POST", body:JSON.stringify(body) }); form.reset(); closeModal($("#employeeModal")); toast("تم إنشاء حساب الموظف بكلمة مرور مؤقتة."); await loadEmployees(); await loadAudit(); showView("employees"); } catch (err) { msg.textContent = err.message; } finally { button.disabled = false; } });
 

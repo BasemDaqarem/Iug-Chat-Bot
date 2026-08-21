@@ -40,9 +40,16 @@ router = APIRouter(tags=["WhatsApp"], include_in_schema=False)
 # Two windows on purpose — a burst limit for a stuck client or a script, and a
 # daily ceiling, because 10/minute alone still permits thousands of paid calls
 # a day from a single number.
-_message_limiter = RateLimiter(config.WHATSAPP_RATE_LIMIT_PER_MIN)
+_message_limiter = RateLimiter(
+    config.WHATSAPP_RATE_LIMIT_PER_MIN,
+    max_identities=config.RATE_LIMIT_MAX_IDENTITIES,
+)
 _daily_limiter = (
-    RateLimiter(config.WHATSAPP_RATE_LIMIT_PER_DAY, window_seconds=86400)
+    RateLimiter(
+        config.WHATSAPP_RATE_LIMIT_PER_DAY,
+        window_seconds=86400,
+        max_identities=config.RATE_LIMIT_MAX_IDENTITIES,
+    )
     if config.WHATSAPP_RATE_LIMIT_PER_DAY > 0
     else None
 )
@@ -100,21 +107,20 @@ async def receive_webhook(
     background: BackgroundTasks,
     bot: IUGChatbot = Depends(get_bot),
 ) -> JSONResponse:
+    # Refuse partial/unsigned integrations before buffering attacker bytes.
+    if not whatsapp.is_enabled():
+        log.warning("⛔ رُفض ويبهوك: إعداد واتساب غير مكتمل أو بلا app secret.")
+        return JSONResponse({"status": "integration disabled"}, status_code=503)
+
     raw = await request.body()
 
-    # Signature first: an unverified body must not even be parsed as JSON when
-    # a secret exists.  With no secret configured the integration still works
-    # (Meta's own sandbox setup), but says so loudly on every request.
-    if config.WHATSAPP_APP_SECRET:
-        if not whatsapp.verify_signature(
-            raw, request.headers.get("X-Hub-Signature-256")
-        ):
-            log.warning("⛔ رُفض ويبهوك: توقيع X-Hub-Signature-256 غير صالح.")
-            return JSONResponse({"status": "invalid signature"}, status_code=403)
-    else:
-        log.warning(
-            "⚠️ ويبهوك بلا تحقق توقيع — اضبط WHATSAPP_APP_SECRET في الإنتاج."
-        )
+    # Signature first: an unverified body must never be parsed as JSON.  The
+    # integration is disabled entirely unless an app secret is configured.
+    if not whatsapp.verify_signature(
+        raw, request.headers.get("X-Hub-Signature-256")
+    ):
+        log.warning("⛔ رُفض ويبهوك: توقيع X-Hub-Signature-256 غير صالح.")
+        return JSONResponse({"status": "invalid signature"}, status_code=403)
 
     try:
         payload = json.loads(raw.decode("utf-8") or "{}")

@@ -5,6 +5,8 @@ loaded exactly once and there is no hidden import-order coupling.
 """
 
 import os
+import re
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -31,6 +33,16 @@ LLM_MAX_RETRY_WAIT_SECONDS = float(
 CHAT_FALLBACK_URL = os.getenv("CHAT_FALLBACK_URL", "")
 CHAT_FALLBACK_KEY = os.getenv("CHAT_FALLBACK_KEY", "")
 CHAT_FALLBACK_MODEL = os.getenv("CHAT_FALLBACK_MODEL", "")
+
+# Exact outbound hosts accepted by production.  The application never derives
+# destinations from request data, but an allowlist still prevents a mistyped or
+# compromised environment variable from sending prompts, private context, or
+# corpus text to an arbitrary host.  Wildcards are deliberately unsupported.
+OUTBOUND_ALLOWED_HOSTS = frozenset(
+    value.strip().lower().rstrip(".")
+    for value in os.getenv("OUTBOUND_ALLOWED_HOSTS", "").split(",")
+    if value.strip()
+)
 
 # ── Embeddings (Jina) ─────────────────────────────────────────────────────
 # v5 is task-aware: questions and passages must be embedded with different
@@ -113,6 +125,20 @@ CACHE_EMBED_MAXSIZE = int(os.getenv("CACHE_EMBED_MAXSIZE", "2048"))
 # (per-process) for now; move to Redis when running multiple instances.
 RATE_LIMIT_CHAT_PER_MIN = int(os.getenv("RATE_LIMIT_CHAT_PER_MIN", "30"))
 RATE_LIMIT_LOGIN_PER_MIN = int(os.getenv("RATE_LIMIT_LOGIN_PER_MIN", "10"))
+RATE_LIMIT_MAX_IDENTITIES = max(
+    100, int(os.getenv("RATE_LIMIT_MAX_IDENTITIES", "10000"))
+)
+# Process-wide limits complement per-identity throttling.  A client can rotate
+# IPs/accounts; it must still be unable to create unbounded RAG/provider work.
+RAG_MAX_INFLIGHT = max(1, int(os.getenv("RAG_MAX_INFLIGHT", "8")))
+RAG_STREAM_QUEUE_MAXSIZE = max(
+    8, int(os.getenv("RAG_STREAM_QUEUE_MAXSIZE", "256"))
+)
+# WhatsApp authenticity is checked after the raw bytes are available, so cap
+# those bytes before Request.body() can allocate them.
+WHATSAPP_MAX_BODY_BYTES = max(
+    1024, int(os.getenv("WHATSAPP_MAX_BODY_BYTES", "262144"))
+)
 
 # ── Logging ───────────────────────────────────────────────────────────────
 # DEBUG | INFO | WARNING | ERROR — consumed by app.log (one console handler).
@@ -129,10 +155,6 @@ JWT_SECRET = os.getenv("JWT_SECRET", "dev-insecure-change-me")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = int(os.getenv("JWT_EXPIRE_HOURS", "12"))
 
-# Admin key for corpus-mutating ops (file upload/delete/reload, cache clear).
-# Empty by default → those endpoints are DENIED until an admin key is set.
-ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
-
 # Public self-registration. True (demo default) lets a student create an
 # account with a self-reported profile. Set FALSE in a real deployment so
 # accounts are provisioned only from the enrollment system — closing anonymous
@@ -140,10 +162,8 @@ ADMIN_API_KEY = os.getenv("ADMIN_API_KEY", "")
 ALLOW_PUBLIC_REGISTRATION = os.getenv("ALLOW_PUBLIC_REGISTRATION", "true").lower() == "true"
 
 # ── WhatsApp Cloud API (اختياري) ──────────────────────────────────────────
-# التكامل خامل تماماً ما لم تُضبط المفاتيح الثلاثة الأولى: بلا ضبطها لا يُسجَّل
-# أي سلوك جديد ويبقى الموقع كما هو. التوقيع (APP_SECRET) اختياري تقنياً
-# وإلزامي عملياً في الإنتاج: رابط الويبهوك عام، ومن يعرفه بلا تحقق توقيع
-# يستطيع حقن رسائل وحرق رصيد الـ LLM.
+# التكامل خامل تماماً ما لم تُضبط الحقول الأربعة. APP_SECRET إلزامي دائماً:
+# رابط الويبهوك عام، ومن يعرفه بلا تحقق توقيع يستطيع حقن رسائل وحرق رصيد LLM.
 WHATSAPP_VERIFY_TOKEN = os.getenv("WHATSAPP_VERIFY_TOKEN", "")
 WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN", "")
 WHATSAPP_PHONE_NUMBER_ID = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "")
@@ -183,10 +203,107 @@ def assert_secure_for_production() -> None:
         problems.append("API_CORS_ORIGINS لا يجوز أن تحتوي *")
     if TRACE_INCLUDE_QUERY_TEXT:
         problems.append("TRACE_INCLUDE_QUERY_TEXT يجب أن تكون false")
+    if WHATSAPP_MAX_BODY_BYTES > 1024 * 1024:
+        problems.append("WHATSAPP_MAX_BODY_BYTES يجب ألا يتجاوز 1048576")
+    if VECTOR_BACKEND != "legacy":
+        qdrant_problem = qdrant_url_problem(QDRANT_URL)
+        if qdrant_problem:
+            problems.append(qdrant_problem)
+        if len(QDRANT_API_KEY) < 32:
+            problems.append(
+                "QDRANT_API_KEY يجب أن يكون سراً عشوائياً لا يقل عن 32 حرفاً"
+            )
+
+    whatsapp_values = {
+        "WHATSAPP_VERIFY_TOKEN": WHATSAPP_VERIFY_TOKEN,
+        "WHATSAPP_ACCESS_TOKEN": WHATSAPP_ACCESS_TOKEN,
+        "WHATSAPP_PHONE_NUMBER_ID": WHATSAPP_PHONE_NUMBER_ID,
+        "WHATSAPP_APP_SECRET": WHATSAPP_APP_SECRET,
+    }
+    if any(whatsapp_values.values()) and not all(whatsapp_values.values()):
+        missing = ", ".join(
+            key for key, value in whatsapp_values.items() if not value
+        )
+        problems.append(
+            "إعداد واتساب جزئي؛ الحقول الناقصة: " + missing
+        )
+
+    outbound_urls = {
+        "CHAT_API_URL": CHAT_API_URL,
+        "CHAT_FALLBACK_URL": CHAT_FALLBACK_URL,
+        "EMBED_API_URL": EMBED_API_URL,
+        "SEMANTIC_PLANNER_API_URL": SEMANTIC_PLANNER_API_URL,
+        "WHATSAPP_GRAPH_URL": (
+            WHATSAPP_GRAPH_URL if any(whatsapp_values.values()) else ""
+        ),
+        "RERANK_URL": RERANK_URL if RERANK_ENABLED else "",
+    }
+    for label, url in outbound_urls.items():
+        problem = outbound_url_problem(url, label)
+        if problem:
+            problems.append(problem)
 
     if problems:
         details = "\n- ".join(problems)
         raise RuntimeError(f"❌ إعدادات إنتاج غير آمنة:\n- {details}")
+
+
+def outbound_url_problem(url: str, label: str = "outbound URL") -> str | None:
+    """Return a production-policy error for one configured upstream URL.
+
+    Kept side-effect free so startup smoke tests can exercise the exact policy
+    without making network requests.
+    """
+    value = str(url or "").strip()
+    if not value:
+        return None
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return f"{label} ليس رابطاً صالحاً"
+    host = str(parsed.hostname or "").lower().rstrip(".")
+    if parsed.scheme.lower() != "https":
+        return f"{label} يجب أن يستخدم HTTPS"
+    if not host or parsed.username or parsed.password:
+        return f"{label} يجب أن يحتوي host صالحاً بلا بيانات دخول داخل الرابط"
+    if port not in (None, 443):
+        return f"{label} يجب أن يستخدم منفذ HTTPS القياسي 443"
+    if not OUTBOUND_ALLOWED_HOSTS:
+        return "OUTBOUND_ALLOWED_HOSTS يجب أن يحدد المضيفين الخارجيين المسموحين"
+    if host not in OUTBOUND_ALLOWED_HOSTS:
+        return f"{label} يستخدم مضيفاً غير مسموح: {host}"
+    return None
+
+
+def qdrant_url_problem(url: str) -> str | None:
+    """Validate the operator-controlled internal vector-store endpoint.
+
+    Unlike model-provider URLs, an on-prem Qdrant endpoint may legitimately
+    use HTTP inside an isolated Docker/private network.  That exception must
+    be explicit; public or otherwise unclassified production links use TLS.
+    """
+    value = str(url or "").strip()
+    if not value:
+        return "QDRANT_URL مطلوب عند تفعيل VECTOR_BACKEND"
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port
+    except ValueError:
+        return "QDRANT_URL ليس رابطاً صالحاً"
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        return "QDRANT_URL يجب أن يستخدم http أو https"
+    if not parsed.hostname or parsed.username or parsed.password:
+        return "QDRANT_URL يجب أن يحتوي host صالحاً بلا بيانات دخول"
+    if scheme == "http" and not QDRANT_PRIVATE_NETWORK:
+        return (
+            "QDRANT_URL غير مشفّر؛ اضبط QDRANT_PRIVATE_NETWORK=true فقط "
+            "عندما يكون الاتصال داخل شبكة خاصة معزولة"
+        )
+    if scheme == "https" and not QDRANT_TLS_VERIFY:
+        return "QDRANT_TLS_VERIFY يجب أن تكون true في الإنتاج"
+    return None
 
 # ── API layer (FastAPI) ───────────────────────────────────────────────────
 # ENV switches docs/CORS defaults: "development" | "testing" | "production".
@@ -526,6 +643,60 @@ BM25_B = 0.75       # document-length normalization
 INDEX_BACKEND = os.getenv("INDEX_BACKEND", "disk")
 INDEX_CACHE_DIR = os.getenv("INDEX_CACHE_DIR", ".index_cache")
 
+# ── Vector search service (behaviour-preserving Qdrant migration) ─────────
+# ``INDEX_BACKEND`` remains the rollback/cache backend during migration.  The
+# vector backend controls only dense retrieval:
+#   legacy → NumPy scores only (the pre-migration behaviour)
+#   shadow → query Qdrant and compare, but always return the NumPy scores
+#   qdrant → return Qdrant scores; optionally fail open to the NumPy scores
+VECTOR_BACKEND = os.getenv("VECTOR_BACKEND", "legacy").strip().lower()
+if VECTOR_BACKEND not in {"legacy", "shadow", "qdrant"}:
+    raise ValueError("VECTOR_BACKEND must be legacy, shadow, or qdrant")
+
+QDRANT_URL = os.getenv("QDRANT_URL", "").strip().rstrip("/")
+QDRANT_API_KEY = os.getenv("QDRANT_API_KEY", "")
+QDRANT_COLLECTION = os.getenv(
+    "QDRANT_COLLECTION", "iug_kb_dense_d1024_v1"
+).strip()
+QDRANT_COLLECTION_ALIAS = os.getenv(
+    "QDRANT_COLLECTION_ALIAS", "iug_kb_active"
+).strip()
+QDRANT_TIMEOUT_SECONDS = max(
+    0.5, float(os.getenv("QDRANT_TIMEOUT_SECONDS", "8"))
+)
+QDRANT_BATCH_SIZE = max(1, int(os.getenv("QDRANT_BATCH_SIZE", "128")))
+# Exact search plus a complete score vector preserves the existing NumPy/RRF
+# ranking.  A later, separately evaluated release can enable bounded ANN
+# candidates for a very large corpus.
+QDRANT_EXACT_SEARCH = os.getenv(
+    "QDRANT_EXACT_SEARCH", "true"
+).lower() == "true"
+QDRANT_PARITY_MAX_POINTS = max(
+    1, int(os.getenv("QDRANT_PARITY_MAX_POINTS", "10000"))
+)
+QDRANT_FAIL_OPEN = os.getenv(
+    "QDRANT_FAIL_OPEN", "true"
+).lower() == "true"
+QDRANT_PRIVATE_NETWORK = os.getenv(
+    "QDRANT_PRIVATE_NETWORK", "false"
+).lower() == "true"
+QDRANT_TLS_VERIFY = os.getenv(
+    "QDRANT_TLS_VERIFY", "true"
+).lower() == "true"
+QDRANT_STORE_TEXT = os.getenv(
+    "QDRANT_STORE_TEXT", "false"
+).lower() == "true"
+QDRANT_SHADOW_SCORE_TOLERANCE = max(
+    0.0, float(os.getenv("QDRANT_SHADOW_SCORE_TOLERANCE", "0.0001"))
+)
+
+for _qdrant_name, _qdrant_value in {
+    "QDRANT_COLLECTION": QDRANT_COLLECTION,
+    "QDRANT_COLLECTION_ALIAS": QDRANT_COLLECTION_ALIAS,
+}.items():
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}", _qdrant_value):
+        raise ValueError(f"{_qdrant_name} contains unsupported characters")
+
 # ── Session (chat-history) persistence ────────────────────────────────────
 #   SESSION_BACKEND = "mongo"  → chat_sessions collection (survives restarts)
 #                   = "memory" → in-process (lost on restart; used by tests)
@@ -575,6 +746,7 @@ HISTORY_ASSISTANT_TEXT_CHARS = int(
 _ALWAYS_EXCLUDE_FROM_RAG = {
     "students_auth", "refresh_tokens", "users",  # auth/identity/PII
     "chat_sessions", "embedding_index",           # our own persistence collections
+    "rag_vector_publications",
     "file_catalog", "managed_file_versions", "audit_log",
 }
 RAG_EXCLUDE_COLLECTIONS = _ALWAYS_EXCLUDE_FROM_RAG | {

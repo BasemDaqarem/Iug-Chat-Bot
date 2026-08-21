@@ -11,12 +11,13 @@ from typing import List, Optional
 import numpy as np
 from pymongo.errors import PyMongoError
 
-from app import config, db, index_store
+from app import config, db, index_store, vector_publication
 from app.chunking import build_chunks
 from app.embeddings import build_index, embed_query
 from app.lexical import BM25
 from app.log import get_logger
-from app.retrieval import hybrid_rank, rank_chunks
+from app.retrieval import hybrid_rank, rank_scored_chunks
+from app.vector_store import VectorGeneration, get_vector_store
 
 log = get_logger("knowledge_base")
 
@@ -30,6 +31,8 @@ class KnowledgeBase:
         self._index: Optional[np.ndarray] = None
         self._bm25: Optional[BM25] = None             # lazy lexical index
         self._bm25_for: Optional[List[str]] = None    # chunks the BM25 was built for
+        self._vector_store = get_vector_store()
+        self._vector_generation: VectorGeneration | None = None
 
     # ── public accessors ──────────────────────────────────────────────────
 
@@ -100,6 +103,38 @@ class KnowledgeBase:
             if len(semantic_probe) != len(chunks):
                 raise RuntimeError("❌ فشل اختبار warm-up للفهرس الدلالي.")
 
+        vector_generation = None
+        if self._vector_store.enabled:
+            try:
+                vector_generation = self._vector_store.stage_generation(
+                    namespace="main",
+                    generation=index_store.fingerprint(chunks),
+                    vectors=index,
+                    retrieval_texts=chunks,
+                    evidence_texts=chunks,
+                    metadata=chunk_meta,
+                )
+                if vector_generation is not None:
+                    vector_publication.staged(
+                        "main",
+                        vector_generation.generation,
+                        count=vector_generation.count,
+                        physical_collection=(
+                            vector_generation.physical_collection
+                        ),
+                    )
+            except Exception as exc:
+                self._vector_store.note_failure(exc)
+                if self._vector_store.primary and not self._vector_store.fail_open:
+                    raise RuntimeError(
+                        "❌ فشلت تهيئة Qdrant لقاعدة المعرفة."
+                    ) from exc
+                log.warning(
+                    "⚠️ تعذّر staging قاعدة المعرفة في Qdrant؛ "
+                    "يبقى فهرس NumPy فعالاً (%s).",
+                    type(exc).__name__,
+                )
+
         # Publish one complete immutable generation only after embeddings and
         # lexical indexing both succeeded.  Startup/search can never observe a
         # new chunk list paired with an old matrix.
@@ -109,6 +144,34 @@ class KnowledgeBase:
         self._index = index
         self._bm25 = bm25
         self._bm25_for = chunks
+        self._vector_generation = vector_generation
+        if vector_generation is not None and self._vector_store.primary:
+            try:
+                publication = vector_publication.activate(
+                    "main",
+                    vector_generation.generation,
+                    count=vector_generation.count,
+                    physical_collection=vector_generation.physical_collection,
+                )
+                self._vector_store.delete_generations_except(
+                    "main",
+                    {
+                        vector_generation.generation,
+                        str((publication or {}).get("previous_generation") or ""),
+                    },
+                )
+            except Exception as exc:
+                self._vector_store.note_failure(exc)
+                self._vector_generation = None
+                if not self._vector_store.fail_open:
+                    raise RuntimeError(
+                        "❌ تعذر نشر مؤشر Qdrant الذري لقاعدة المعرفة."
+                    ) from exc
+                log.warning(
+                    "⚠️ تعذر تحديث Qdrant generation pointer لقاعدة المعرفة "
+                    "(%s).",
+                    type(exc).__name__,
+                )
         log.info("✅ Semantic + BM25 indexes ready — shape: %s", self._index.shape)
 
     @staticmethod
@@ -157,7 +220,17 @@ class KnowledgeBase:
         """Pure dense search over the whole corpus (no access filtering) —
         kept for backward compatibility. Chat uses search_for()."""
         q_vec = embed_query(question)
-        return rank_chunks(q_vec, self._chunks, self._index, top_k, threshold)
+        legacy_dense = (self._index @ q_vec).flatten()
+        dense = self._vector_store.select_scores(
+            namespace="main",
+            generation=(
+                self._vector_generation.generation
+                if self._vector_generation is not None else None
+            ),
+            query_vector=q_vec,
+            legacy_scores=legacy_dense,
+        )
+        return rank_scored_chunks(dense, self._chunks, top_k, threshold)
 
     def _ensure_bm25(self) -> BM25:
         # Rebuild only when the chunk list itself changed (identity check),
@@ -198,7 +271,17 @@ class KnowledgeBase:
             return []
 
         q_vec = embed_query(question)
-        dense = (self._index @ q_vec).flatten()[allowed]
+        legacy_dense = (self._index @ q_vec).flatten()
+        dense_all = self._vector_store.select_scores(
+            namespace="main",
+            generation=(
+                self._vector_generation.generation
+                if self._vector_generation is not None else None
+            ),
+            query_vector=q_vec,
+            legacy_scores=legacy_dense,
+        )
+        dense = dense_all[allowed]
 
         if config.HYBRID_ENABLED:
             lexical = self._ensure_bm25().scores(question)[allowed]

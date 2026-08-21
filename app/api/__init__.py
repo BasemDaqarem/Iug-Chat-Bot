@@ -40,7 +40,7 @@ _DESCRIPTION = """
 - **Uploaded Files**: رفع ملفات JSON وإدارة فهارسها.
 - **Admin**: إدارة الموظفين ودورة مسودة/معالجة/نشر الملفات وسجل التدقيق.
 - **Sessions**: قراءة/مسح سجل المحادثة.
-- **Health**: جاهزية الخدمة وإحصاءاتها.
+- **Health**: `/live` لحياة العملية و`/ready` لجاهزية RAG وإحصاءاتها.
 
 الهوية والدور يؤخذان من JWT الموقّع ولا يقبلان من جسم الطلب.
 """
@@ -69,7 +69,8 @@ def create_app(bot: Optional[IUGChatbot] = None) -> FastAPI:
             async def initialize_rag() -> None:
                 try:
                     # Building/loading embeddings can take minutes.  Run it in
-                    # a worker so /health is immediately available as
+                    # a worker so /live is immediately available and /ready
+                    # reports 503 with a diagnostic body while RAG is starting.
                     # {status: starting}; chat returns a retryable 503 until
                     # the complete dense+BM25 generation is published.
                     await asyncio.to_thread(instance.initialize)
@@ -82,7 +83,7 @@ def create_app(bot: Optional[IUGChatbot] = None) -> FastAPI:
             app.state.rag_initialization_task = asyncio.create_task(
                 initialize_rag()
             )
-        log.info("🚀 IUG Chatbot HTTP API جاهزة؛ حالة RAG متاحة في /health.")
+        log.info("🚀 IUG Chatbot HTTP API حية؛ حالة RAG متاحة في /ready.")
         yield
         task = getattr(app.state, "rag_initialization_task", None)
         if task is not None and not task.done():
@@ -117,7 +118,7 @@ def create_app(bot: Optional[IUGChatbot] = None) -> FastAPI:
     app.include_router(whatsapp.router)
 
     # Static UI and human-friendly aliases are registered after every API
-    # router so no frontend path can shadow /api or /health.
+    # router so no frontend path can shadow API or health probes.
     if os.path.isdir(_FRONTEND_DIR):
         register_frontend(app, _FRONTEND_DIR)
 

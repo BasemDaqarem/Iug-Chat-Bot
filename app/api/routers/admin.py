@@ -83,6 +83,7 @@ def create_file(
             body.allowed_roles,
             principal.subject,
             owner_id=body.owner_id,
+            access_groups=body.access_groups,
         )
     except ValueError as exc:
         raise BadRequestError(str(exc))
@@ -152,6 +153,7 @@ def patch_file_access(
         item = file_catalog.update_access(
             entry["file_id"], body.classification, body.allowed_roles,
             body.owner_id, principal.subject,
+            access_groups=body.access_groups,
         )
     except ValueError as exc:
         raise BadRequestError(str(exc))

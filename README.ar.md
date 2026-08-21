@@ -46,6 +46,13 @@ python server.py          # ← http://127.0.0.1:8000/app (الواجهة) و /d
 PYTHONIOENCODING=utf-8 python eval/run_eval.py        # تقييم ذهبي حيّ (يحتاج .env)
 ```
 
+### Qdrant على سيرفر الجامعة
+
+يمكن نقل البحث الكثيف تدريجياً إلى Qdrant بدون تغيير JSON أو chunking أو
+إجابات المسار القديم: `VECTOR_BACKEND=shadow` يقارن الدرجات بصمت، ثم
+`VECTOR_BACKEND=qdrant` يفعّلها مع fallback فوري إلى NumPy. دليل التشغيل
+والترحيل والنسخ الاحتياطي: [docs/QDRANT_UNIVERSITY_SERVER_AR.md](docs/QDRANT_UNIVERSITY_SERVER_AR.md).
+
 > `PYTHONIOENCODING` مطلوب على Windows بسبب الإيموجي في المخرجات.
 
 ---
@@ -59,7 +66,6 @@ PYTHONIOENCODING=utf-8 python eval/run_eval.py        # تقييم ذهبي حي
 | `CHAT_API_URL` / `CHAT_API_KEY` / `CHAT_API_MODEL` | مزوّد المحادثة (متوافق OpenAI) | OpenRouter + `openai/gpt-oss-20b` |
 | `EMBED_API_URL` / `EMBED_API_KEY` / `EMBED_MODEL` | مزوّد التضمين | Jina `jina-embeddings-v3` |
 | `JWT_SECRET` | توقيع التوكنات | **سرّي، ≥32 حرفاً** — الإنتاج يرفض الإقلاع بسرّ ضعيف |
-| `ADMIN_API_KEY` | مفتاح مسارات الإدارة القديمة | **سرّي** |
 | `ADMIN_BOOTSTRAP_ID` / `_PASSWORD` / `_NAME` | أول حساب أدمن (يُنشأ عند الإقلاع إن لم يوجد) | احذفهما بعد أول دخول |
 | `API_ENV` | `development` / `production` | production تخفي `/docs` وتشدّد الأمان |
 | `INDEX_BACKEND` | `disk` / `mongo` | mongo للنشر (قرص Render مؤقت) |
@@ -67,6 +73,8 @@ PYTHONIOENCODING=utf-8 python eval/run_eval.py        # تقييم ذهبي حي
 | `ALLOW_PUBLIC_REGISTRATION` | `true` تجريبياً | `false` عند الربط بنظام القبول |
 | `LEGACY_UNCATALOGUED_FILES_PUBLIC` | إظهار الملفات السابقة لنظام السجل | `true` للتجربة؛ `false` بعد تصنيفها من اللوحة |
 | `RATE_LIMIT_CHAT_PER_MIN` / `RATE_LIMIT_LOGIN_PER_MIN` | حدود المعدل | 30 / 10 |
+| `RAG_MAX_INFLIGHT` / `RAG_STREAM_QUEUE_MAXSIZE` | سقف RAG العام / مخزن البث المحدود | 8 / 256 |
+| `WHATSAPP_MAX_BODY_BYTES` | حد جسم الويبهوك قبل HMAC وJSON | 262144 |
 | `MEMORY_MIN_SIM` | عتبة صلة ذاكرة المحادثة | 0.45 |
 | `API_CORS_ORIGINS` | أصول CORS | فارغة عند تقديم الواجهة من نفس الخادم |
 
@@ -83,9 +91,11 @@ PYTHONIOENCODING=utf-8 python eval/run_eval.py        # تقييم ذهبي حي
    سيقرأ `render.yaml` وينشئ خدمة `iug-chatbot`.
 4. **Environment**: عبّئ الأسرار المعلَّمة `sync: false`
    (`MONGO_URI`، مفاتيح المحادثة والتضمين، `ADMIN_BOOTSTRAP_ID/PASSWORD`).
-   `JWT_SECRET` و`ADMIN_API_KEY` يولّدهما Render تلقائياً.
+   يولّد Render قيمة `JWT_SECRET` تلقائياً. الصلاحية الإدارية تأتي دائماً من
+   دور الحساب المحدث في Mongo؛ لم يعد مفتاح الإدارة المشترك مستخدماً.
 5. **Deploy** وانتظر البناء (~2-4 دقائق). أول إقلاع يبني/يحمّل فهرس المتجهات من Mongo.
-6. تحقق: `https://<الخدمة>.onrender.com/health` ← ‏`status: ok`، ثم جرّب `/app`.
+6. تحقق من حياة العملية عبر `https://<الخدمة>.onrender.com/live`، ثم من جاهزية
+   RAG عبر `/ready` (`index_ready: true`)، ثم جرّب `/app`.
 7. ادخل بحساب الأدمن (قيم البوتستراب) ➜ **احذف `ADMIN_BOOTSTRAP_PASSWORD` من اللوحة**.
 
 **ملاحظات الخطة المجانية**: تنام الخدمة بعد ~15 دقيقة خمول (أول طلب بعد النوم

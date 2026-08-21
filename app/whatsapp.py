@@ -71,11 +71,12 @@ DEFAULT_UNSUPPORTED_REPLY = (
 # admin hot-reload can monkeypatch app.config without reimporting this module.
 
 def is_enabled() -> bool:
-    """Whether the integration has the minimum credentials to run at all."""
+    """Whether the integration has a complete, authenticated configuration."""
     return bool(
         config.WHATSAPP_ACCESS_TOKEN
         and config.WHATSAPP_PHONE_NUMBER_ID
         and config.WHATSAPP_VERIFY_TOKEN
+        and config.WHATSAPP_APP_SECRET
     )
 
 
@@ -354,6 +355,7 @@ class WhatsAppClient:
                 },
                 data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                 timeout=self.timeout,
+                allow_redirects=False,
             )
         except requests.RequestException as exc:
             provider = provider_label(self.messages_url, "graph.facebook.com")

@@ -6,9 +6,14 @@ so the OpenAPI docs (/docs) are always accurate and the frontend can generate
 typed clients directly from them.
 """
 
-from typing import Any, List, Literal, Optional, Union
+from typing import Annotated, Any, List, Literal, Optional, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+AccessGroup = Annotated[
+    str,
+    Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$"),
+]
 
 # ═════════════════════════════════════════════════════════════════════════
 #  Authentication
@@ -159,13 +164,11 @@ class ChatRequest(BaseModel):
 
 
 class ChatResponse(BaseModel):
-    """The assistant's answer plus the retrieval context that produced it."""
+    """The assistant answer and safe diagnostics, never raw retrieved text."""
+
+    model_config = ConfigDict(extra="ignore")
 
     answer: str = Field(description="إجابة المساعد بالعربية.")
-    top_chunks: List[str] = Field(
-        default_factory=list,
-        description="مقاطع السياق المسترجعة التي بُنيت عليها الإجابة (للشفافية/التصحيح).",
-    )
     source: str = Field(
         default="knowledge_base",
         description=(
@@ -233,7 +236,7 @@ class EmployeeCreateRequest(BaseModel):
     department: str = Field(..., min_length=2, max_length=120)
     job_title: str = Field(..., min_length=2, max_length=120)
     salary: Optional[float] = Field(default=None, ge=0)
-    access_groups: List[str] = Field(default_factory=list, max_length=50)
+    access_groups: List[AccessGroup] = Field(default_factory=list, max_length=50)
 
 
 class EmployeeUpdateRequest(BaseModel):
@@ -242,7 +245,7 @@ class EmployeeUpdateRequest(BaseModel):
     department: Optional[str] = Field(default=None, min_length=2, max_length=120)
     job_title: Optional[str] = Field(default=None, min_length=2, max_length=120)
     salary: Optional[float] = Field(default=None, ge=0)
-    access_groups: Optional[List[str]] = None
+    access_groups: Optional[List[AccessGroup]] = Field(default=None, max_length=50)
     temporary_password: Optional[str] = Field(default=None, min_length=8, max_length=128)
     end_sessions: bool = False
 
@@ -258,6 +261,7 @@ class ManagedFileCreateRequest(BaseModel):
         default_factory=lambda: ["guest", "student", "employee", "admin"]
     )
     owner_id: Optional[str] = Field(default=None, max_length=40)
+    access_groups: List[AccessGroup] = Field(default_factory=list, max_length=50)
 
 
 class FilePreflightRequest(BaseModel):
@@ -277,6 +281,7 @@ class FileAccessUpdateRequest(BaseModel):
     ]
     allowed_roles: List[Literal["guest", "student", "employee", "admin"]]
     owner_id: Optional[str] = Field(default=None, max_length=40)
+    access_groups: List[AccessGroup] = Field(default_factory=list, max_length=50)
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -357,8 +362,21 @@ class HealthResponse(BaseModel):
         ),
     )
     index_backend: Optional[str] = Field(
-        default=None, description="disk | mongo — أين تُحفظ مصفوفات الفهرس."
+        default=None, description="disk | mongo — مخزن rollback لمصفوفات الفهرس."
     )
+    vector_backend: Optional[Literal["legacy", "shadow", "qdrant"]] = Field(
+        default=None,
+        description="محرك البحث الكثيف الفعلي أو وضع المقارنة الصامتة.",
+    )
+    qdrant_configured: Optional[bool] = None
+    qdrant_collection_ready: Optional[bool] = None
+    qdrant_alias_active: Optional[bool] = None
+    qdrant_exact_search: Optional[bool] = None
+    qdrant_queries: int = 0
+    qdrant_fallbacks: int = 0
+    qdrant_shadow_comparisons: int = 0
+    qdrant_shadow_mismatches: int = 0
+    qdrant_last_error_category: Optional[str] = None
     dense_index_collections: Optional[int] = Field(
         default=None, description="عدد المجموعات المحمّلة."
     )

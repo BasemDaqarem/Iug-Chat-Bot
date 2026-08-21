@@ -149,6 +149,19 @@ def rank_chunks(
         return []
 
     scores = (index @ q_vec).flatten()
+    return rank_scored_chunks(scores, chunks, top_k, threshold)
+
+
+def rank_scored_chunks(
+    scores: np.ndarray,
+    chunks: List[str],
+    top_k: int,
+    threshold: float,
+) -> List[str]:
+    """Rank a precomputed dense score vector with the legacy tie contract."""
+    if scores is None or len(chunks) == 0 or len(scores) != len(chunks):
+        return []
+    scores = np.asarray(scores, dtype=np.float32)
     ranked = _score_order(scores, _candidate_tie_keys(chunks))
 
     results = []

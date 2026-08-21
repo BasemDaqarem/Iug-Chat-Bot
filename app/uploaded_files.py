@@ -13,7 +13,13 @@ from typing import List, Optional
 
 import numpy as np
 
-from app import config, index_store, kb_v2, name_vocabulary
+from app import (
+    config,
+    index_store,
+    kb_v2,
+    name_vocabulary,
+    vector_publication,
+)
 from app.admissions import (
     AdmissionCatalog,
     AdmissionResolution,
@@ -38,6 +44,7 @@ from app.log import get_logger
 from app.retrieval import RetrievalCandidate, hybrid_candidates, hybrid_rank, record_trace
 from app.source_catalog import enrich_source_catalog
 from app.text_norm import normalize_arabic
+from app.vector_store import VectorGeneration, get_vector_store
 
 log = get_logger("uploaded_files")
 
@@ -164,6 +171,8 @@ class UploadedFilesStore:
         self._state_lock = RLock()
         self._load_errors: dict[str, str] = {}
         self._refresh_errors: dict[str, str] = {}
+        self._vector_store = get_vector_store()
+        self._vector_generations: dict[str, VectorGeneration] = {}
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -247,7 +256,10 @@ class UploadedFilesStore:
         # collection is actually live, so a failed build never teaches the
         # resolver a name the retriever cannot reach.
         try:
-            name_vocabulary.observe(collection_name, docs)
+            name_vocabulary.observe(
+                collection_name,
+                generation.get("derived_docs") or docs,
+            )
         except Exception:  # pragma: no cover - name indexing is advisory
             logger.warning(
                 "تعذّر تحديث قاموس الأسماء من %s؛ يبقى القاموس السابق فعّالاً",
@@ -291,6 +303,9 @@ class UploadedFilesStore:
                 for item in projection
             ]
             v2_meta = [item.metadata for item in projection]
+            derived_docs = [
+                docs[index] for index in sorted(set(doc_indexes))
+            ]
             index_key = _index_name(collection_name, version="kb3")
         else:
             if config.HIERARCHICAL_CHUNKING_ENABLED:
@@ -303,6 +318,7 @@ class UploadedFilesStore:
             search_texts = chunks
             lexical_texts = chunks
             v2_meta = []
+            derived_docs = docs
             index_key = _index_name(collection_name)
         if not chunks:
             raise ValueError("no searchable chunks")
@@ -318,6 +334,56 @@ class UploadedFilesStore:
             (new_index @ new_index[0].reshape(-1, 1)).flatten()
         ) != len(chunks):
             raise RuntimeError("semantic warm-up length mismatch")
+        vector_generation = None
+        if self._vector_store.enabled:
+            vector_metadata: list[dict] = []
+            for position in range(len(chunks)):
+                item: dict = {
+                    "source": collection_name,
+                    "document_id": str(doc_indexes[position]),
+                }
+                if records:
+                    record = records[position]
+                    item.update({
+                        "chunk_id": record.chunk_id,
+                        "parent_id": record.parent_id,
+                        "kind": record.kind,
+                        "document_id": str(record.doc_index),
+                        **(record.metadata or {}),
+                    })
+                if v2_meta:
+                    item.update(v2_meta[position] or {})
+                vector_metadata.append(item)
+            try:
+                vector_generation = self._vector_store.stage_generation(
+                    namespace=f"uploaded::{collection_name}",
+                    generation=index_store.fingerprint(search_texts),
+                    vectors=new_index,
+                    retrieval_texts=search_texts,
+                    evidence_texts=chunks,
+                    metadata=vector_metadata,
+                )
+                if vector_generation is not None:
+                    vector_publication.staged(
+                        vector_generation.namespace,
+                        vector_generation.generation,
+                        count=vector_generation.count,
+                        physical_collection=(
+                            vector_generation.physical_collection
+                        ),
+                    )
+            except Exception as exc:
+                self._vector_store.note_failure(exc)
+                if self._vector_store.primary and not self._vector_store.fail_open:
+                    raise RuntimeError(
+                        f"Qdrant staging failed for '{collection_name}'"
+                    ) from exc
+                log.warning(
+                    "⚠️ تعذر staging المصدر '%s' في Qdrant؛ "
+                    "يبقى NumPy فعالاً (%s).",
+                    collection_name,
+                    type(exc).__name__,
+                )
         return {
             "chunks": chunks,
             "index": new_index,
@@ -327,7 +393,12 @@ class UploadedFilesStore:
             "search_texts": search_texts,
             "lexical_texts": lexical_texts,
             "v2_meta": v2_meta,
-            "program_roster": _program_roster_from_records(docs),
+            # Every derived structure must see the same active projection as
+            # dense/BM25.  Otherwise draft/superseded admission rows could
+            # influence deterministic eligibility without being searchable.
+            "derived_docs": derived_docs,
+            "program_roster": _program_roster_from_records(derived_docs),
+            "vector_generation": vector_generation,
         }
 
     def _record_generation_failure(
@@ -367,6 +438,7 @@ class UploadedFilesStore:
             self._v2_level_by_chunk.pop(collection_name, None)
             self._v2_canonical_by_chunk.pop(collection_name, None)
             self._program_rosters.pop(collection_name, None)
+            self._vector_generations.pop(collection_name, None)
             self._planning_catalog_cache = None
             self._load_errors.pop(collection_name, None)
             self._refresh_errors.pop(collection_name, None)
@@ -375,6 +447,17 @@ class UploadedFilesStore:
             )
         if rebuild_admissions:
             self._rebuild_admissions()
+        if self._vector_store.enabled:
+            namespace = f"uploaded::{collection_name}"
+            try:
+                vector_publication.retire(namespace)
+                self._vector_store.delete_namespace(namespace)
+            except Exception as exc:
+                log.warning(
+                    "⚠️ تعذر تنظيف Qdrant للمصدر '%s' (%s).",
+                    collection_name,
+                    type(exc).__name__,
+                )
 
     def _publish_generation(
         self,
@@ -391,7 +474,9 @@ class UploadedFilesStore:
             # do it before publishing chunk/index dictionaries so malformed
             # structured data cannot leave a half-published generation.
             self._admissions.replace_collection(
-                collection_name, docs, rebuild=False
+                collection_name,
+                generation.get("derived_docs") or docs,
+                rebuild=False,
             )
             chunks = generation["chunks"]
             self._chunks[collection_name] = chunks
@@ -435,9 +520,47 @@ class UploadedFilesStore:
                 self._program_rosters[collection_name] = program_roster
             else:
                 self._program_rosters.pop(collection_name, None)
+            vector_generation = generation.get("vector_generation")
+            if vector_generation is not None:
+                self._vector_generations[collection_name] = vector_generation
+            else:
+                self._vector_generations.pop(collection_name, None)
             self._planning_catalog_cache = None
             self._load_errors.pop(collection_name, None)
             self._refresh_errors.pop(collection_name, None)
+        vector_generation = generation.get("vector_generation")
+        if vector_generation is not None and self._vector_store.primary:
+            try:
+                publication = vector_publication.activate(
+                    vector_generation.namespace,
+                    vector_generation.generation,
+                    count=vector_generation.count,
+                    physical_collection=vector_generation.physical_collection,
+                )
+                self._vector_store.delete_generations_except(
+                    vector_generation.namespace,
+                    {
+                        vector_generation.generation,
+                        str((publication or {}).get("previous_generation") or ""),
+                    },
+                )
+            except Exception as exc:
+                self._vector_store.note_failure(exc)
+                with self._state_lock:
+                    if (
+                        self._vector_generations.get(collection_name)
+                        == vector_generation
+                    ):
+                        self._vector_generations.pop(collection_name, None)
+                # The local generation and its exact legacy matrix are already
+                # complete. Do not roll back user-visible content merely
+                # because the migration pointer is temporarily unavailable.
+                log.warning(
+                    "⚠️ تعذر تحديث Qdrant generation pointer للمصدر '%s' "
+                    "(%s).",
+                    collection_name,
+                    type(exc).__name__,
+                )
         log.info("✅ Indexed uploaded file '%s' (%d chunks).", collection_name, len(chunks))
         if rebuild_admissions:
             self._rebuild_admissions()
@@ -513,6 +636,7 @@ class UploadedFilesStore:
             self._v2_level_by_chunk.pop(collection_name, None)
             self._v2_canonical_by_chunk.pop(collection_name, None)
             self._program_rosters.pop(collection_name, None)
+            self._vector_generations.pop(collection_name, None)
             self._planning_catalog_cache = None
             self._load_errors.pop(collection_name, None)
             self._refresh_errors.pop(collection_name, None)
@@ -524,6 +648,17 @@ class UploadedFilesStore:
         index_store.delete(_index_name(collection_name, version="v2"))
         index_store.delete(_index_name(collection_name, version="kb2"))
         index_store.delete(_index_name(collection_name, version="kb3"))
+        if self._vector_store.enabled:
+            namespace = f"uploaded::{collection_name}"
+            try:
+                vector_publication.retire(namespace)
+                self._vector_store.delete_namespace(namespace)
+            except Exception as exc:
+                log.warning(
+                    "⚠️ تعذر حذف Qdrant للمصدر '%s' (%s).",
+                    collection_name,
+                    type(exc).__name__,
+                )
         return True
 
     def reload(self, collection_name: str) -> bool:
@@ -1336,6 +1471,24 @@ class UploadedFilesStore:
 
     # ── search ────────────────────────────────────────────────────────────
 
+    def _dense_values(
+        self,
+        collection_name: str,
+        chunks: list[str],
+        index: Optional[np.ndarray],
+        query_vector: np.ndarray,
+        generation: VectorGeneration | None,
+    ) -> np.ndarray:
+        if index is None or len(index) != len(chunks):
+            return np.zeros(len(chunks), dtype=np.float32)
+        legacy = (index @ query_vector).flatten()
+        return self._vector_store.select_scores(
+            namespace=f"uploaded::{collection_name}",
+            generation=(generation.generation if generation is not None else None),
+            query_vector=query_vector,
+            legacy_scores=legacy,
+        )
+
     def search_one_candidates(
         self,
         question: str,
@@ -1360,9 +1513,16 @@ class UploadedFilesStore:
                 )
                 self._bm25[collection_name] = cached_bm25
             lexical_index = cached_bm25[0]
+            vector_generation = self._vector_generations.get(collection_name)
         q_vec = embed_query(question) if index is not None else None
         dense = (
-            (index @ q_vec).flatten()
+            self._dense_values(
+                collection_name,
+                all_chunks,
+                index,
+                q_vec,
+                vector_generation,
+            )
             if index is not None
             else np.zeros(len(all_chunks), dtype=np.float32)
         )
@@ -1481,20 +1641,34 @@ class UploadedFilesStore:
                         self._indexes.get(name),
                         cached_bm25[0],
                         list(self._v2_meta.get(name, [])),
+                        self._vector_generations.get(name),
                     )
                 )
         permitted = (
-            {name for name, _, _, _, _ in snapshot}
+            {name for name, _, _, _, _, _ in snapshot}
             if allowed_collections is None
             else set(allowed_collections)
         )
         filter_used = False
         metadata_excluded = 0
-        for collection_name, chunks, index, lexical_index, metadata in snapshot:
+        for (
+            collection_name,
+            chunks,
+            index,
+            lexical_index,
+            metadata,
+            vector_generation,
+        ) in snapshot:
             if collection_name not in permitted:
                 continue
             dense_values = (
-                (index @ q_vec).flatten()
+                self._dense_values(
+                    collection_name,
+                    chunks,
+                    index,
+                    q_vec,
+                    vector_generation,
+                )
                 if index is not None and len(index) == len(chunks)
                 else np.zeros(len(chunks), dtype=np.float32)
             )
@@ -1567,7 +1741,7 @@ class UploadedFilesStore:
                 name in permitted
                 and index is not None
                 and len(index) == len(chunks)
-                for name, chunks, index, _, _ in snapshot
+                for name, chunks, index, _, _, _ in snapshot
             )
             if not candidates and not has_usable_index:
                 # Compatibility/degraded mode for injected or pre-readiness
@@ -1584,7 +1758,7 @@ class UploadedFilesStore:
                         source=name,
                         metadata={"degraded_fallback": True},
                     )
-                    for name, chunks, _, _, _ in snapshot
+                    for name, chunks, _, _, _, _ in snapshot
                     if name in permitted
                     for index, chunk in enumerate(chunks)
                 ][:top_k]
@@ -1619,7 +1793,7 @@ class UploadedFilesStore:
 
         visible = [
             (name, chunks)
-            for name, chunks, _, _, _ in snapshot
+            for name, chunks, _, _, _, _ in snapshot
             if name in permitted
         ]
         per_file_quota = max(1, top_k // max(1, len(visible)))

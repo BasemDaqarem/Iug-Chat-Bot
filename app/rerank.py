@@ -97,6 +97,7 @@ def rerank_with_status(
             json={"model": config.RERANK_MODEL, "query": query,
                   "documents": chunks, "top_n": min(top_n, len(chunks))},
             timeout=config.RERANK_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
         resp.raise_for_status()
         results = resp.json().get("results", [])

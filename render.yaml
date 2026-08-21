@@ -8,7 +8,8 @@
 #  الروابط بعد النشر:
 #    https://<اسم-الخدمة>.onrender.com/app              ← واجهة الطلاب
 #    https://<اسم-الخدمة>.onrender.com/app/admin.html   ← لوحة الإدارة
-#    https://<اسم-الخدمة>.onrender.com/health           ← فحص الجاهزية
+#    https://<اسم-الخدمة>.onrender.com/live             ← حياة العملية
+#    https://<اسم-الخدمة>.onrender.com/ready            ← جاهزية RAG
 #
 #  ⚠️ لا تكتب أي سرّ (مفتاح/كلمة مرور/رابط Mongo) داخل هذا الملف أبداً —
 #     كل الأسرار تُعبّأ في لوحة Render فقط.
@@ -21,12 +22,11 @@ services:
     plan: free                      # كافٍ للتجربة (ينام بعد 15 دقيقة خمول)
     branch: main
     buildCommand: pip install -r requirements.txt
-    # ‏--proxy-headers مع الثقة بوكيل Render: بدونها كان request.client.host
-    # هو IP الوكيل نفسه لكل الزوار، فتنهار حدود المعدل (دخول + شات الزائر)
-    # إلى دلو عالمي واحد يتشاركه الجميع.
-    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'
-    healthCheckPath: /health
-    autoDeployTrigger: commit       # كل push إلى main = نشر تلقائي
+    # لا نثق بـX-Forwarded-For من كل عنوان.  إن وفّرت المنصة لاحقاً CIDR ثابتاً
+    # للـingress يمكن إضافته صراحة؛ السقف العام لـRAG يبقى الحماية الأساسية.
+    startCommand: uvicorn server:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /ready
+    autoDeployTrigger: checksPass   # لا نشر قبل نجاح CI على الـ commit
 
     envVars:
       # ── بيئة التشغيل ────────────────────────────────────────────────
@@ -44,6 +44,32 @@ services:
       - key: INDEX_BACKEND
         value: mongo                # فهرس المتجهات يبقى بعد إعادة النشر
 
+      # Qdrant Cloud يعمل أولاً كـshadow: يقارن الدرجات بصمت بينما تبقى
+      # الإجابات من المسار القديم. لا تحول إلى qdrant قبل نجاح /ready/evals.
+      - key: VECTOR_BACKEND
+        value: shadow
+
+      - key: QDRANT_URL
+        sync: false
+      - key: QDRANT_API_KEY
+        sync: false
+      - key: QDRANT_COLLECTION
+        value: iug_kb_dense_d1024_v1
+      - key: QDRANT_COLLECTION_ALIAS
+        value: iug_kb_active
+      - key: QDRANT_EXACT_SEARCH
+        value: "true"
+      - key: QDRANT_PARITY_MAX_POINTS
+        value: "10000"
+      - key: QDRANT_FAIL_OPEN
+        value: "true"
+      - key: QDRANT_PRIVATE_NETWORK
+        value: "false"
+      - key: QDRANT_TLS_VERIFY
+        value: "true"
+      - key: QDRANT_STORE_TEXT
+        value: "false"
+
       - key: SESSION_BACKEND
         value: mongo                # سجل المحادثات يبقى بعد إعادة النشر
 
@@ -58,17 +84,20 @@ services:
       - key: RERANK_ENABLED
         value: "true"
 
-      # ── سياسات مرحلة التجربة (بدّلها عند الإطلاق الحقيقي) ──────────
-      # true = الطالب يسجّل نفسه ببيانات تجريبية (وضع العرض الحالي).
-      # عند الربط بنظام القبول الحقيقي: اجعلها false.
+      # ── سياسات الإنتاج: fail-closed ────────────────────────────────
       - key: ALLOW_PUBLIC_REGISTRATION
-        value: "true"
+        value: "false"
 
       # true = الملفات المرفوعة قبل نظام السجل (الـ22 الحالية) تبقى ظاهرة
       # للجميع كما هي اليوم. بعد تصنيفها من لوحة الأدمن اجعلها false
       # ليصبح كل ملف محكوماً بتصنيفه فقط.
       - key: LEGACY_UNCATALOGUED_FILES_PUBLIC
-        value: "true"
+        value: "false"
+
+      # كل prompt/query/corpus يغادر الخادم يجب أن يذهب إلى host معروف.
+      # أضف مزوداً آخر هنا فقط بعد مراجعته؛ لا تستخدم wildcard.
+      - key: OUTBOUND_ALLOWED_HOSTS
+        value: openrouter.ai,api.jina.ai,graph.facebook.com
 
       # ── الجلسات والحدود ─────────────────────────────────────────────
       - key: JWT_EXPIRE_HOURS
@@ -80,15 +109,21 @@ services:
       - key: RATE_LIMIT_LOGIN_PER_MIN
         value: "10"
 
+      - key: RAG_MAX_INFLIGHT
+        value: "8"
+
+      - key: RAG_STREAM_QUEUE_MAXSIZE
+        value: "256"
+
+      - key: WHATSAPP_MAX_BODY_BYTES
+        value: "262144"
+
       - key: LOG_LEVEL
         value: INFO
 
       # ── أسرار يولّدها Render تلقائياً (قوية وعشوائية) ────────────────
       - key: JWT_SECRET
         generateValue: true         # توقيع توكنات الدخول
-
-      - key: ADMIN_API_KEY
-        generateValue: true         # مفتاح مسارات الإدارة القديمة (X-Admin-Key)
 
       # ── أسرار تُعبّأ يدوياً في لوحة Render (Environment) ─────────────
       # قاعدة البيانات — انسخ Connection String من MongoDB Atlas
@@ -116,7 +151,7 @@ services:
         sync: false                 # jina-embeddings-v3
 
       # ── واتساب (اختياري) — الدليل: docs/دليل_ربط_البوت_برقم_واتساب.md ─
-      # التكامل خامل ما لم تُضبط الثلاثة الأولى؛ Callback URL في Meta هو:
+      # التكامل خامل ما لم تُضبط الحقول الأربعة؛ Callback URL في Meta هو:
       #   https://<اسم-الخدمة>.onrender.com/webhook
       - key: WHATSAPP_VERIFY_TOKEN
         sync: false

@@ -56,6 +56,7 @@ from app import sessions as sessions_mod
 from app.sessions import SessionStore, make_session_store
 from app.text_norm import normalize_arabic
 from app.uploaded_files import UploadedFilesStore
+from app.vector_store import get_vector_store
 from app.context_builder import build_private_context
 from app.rbac import Principal, Role, prompt_for
 from app.rag_architecture import (
@@ -83,6 +84,12 @@ _ANSWER_TRUNCATED: ContextVar[bool] = ContextVar(
 
 def last_generation_truncated() -> bool:
     return bool(_ANSWER_TRUNCATED.get())
+
+
+# A streaming HTTP response can be disconnected while its blocking provider
+# thread is still finishing.  Keep a second worker-owned gate so disconnects
+# cannot release HTTP admission and accumulate unbounded orphan LLM workers.
+_STREAM_WORK_SLOTS = threading.BoundedSemaphore(config.RAG_MAX_INFLIGHT)
 
 
 def run_semantic_planner(*args, **kwargs):
@@ -188,6 +195,23 @@ class IUGChatbot:
                 raise RuntimeError(
                     "index readiness verification failed; sources=" + failed
                 )
+            vector_store = get_vector_store()
+            if vector_store.primary:
+                try:
+                    # A model/dimension schema is published only after every
+                    # namespace has been staged and verified successfully.
+                    vector_store.activate_alias()
+                except Exception as exc:
+                    vector_store.note_failure(exc)
+                    if not vector_store.fail_open:
+                        raise RuntimeError(
+                            "Qdrant schema alias publication failed"
+                        ) from exc
+                    log.warning(
+                        "⚠️ تعذر نشر Qdrant alias؛ يبقى legacy fallback "
+                        "فعالاً (%s).",
+                        type(exc).__name__,
+                    )
         except Exception as exc:
             self._readiness_state = "failed"
             self._initialization_error = type(exc).__name__
@@ -234,6 +258,7 @@ class IUGChatbot:
         mongo_governance = file_catalog.runtime_governance_snapshot(
             schedule_refresh=False
         )["diagnostics"]
+        vector_store = get_vector_store()
         return {
             "status": "ready" if index_ready else (
                 "failed" if self._readiness_state == "failed" else "starting"
@@ -250,6 +275,8 @@ class IUGChatbot:
             "embedding_task_mode": embeddings.task_parameter_mode(),
             "embedding_vector_space_degraded": embedding_degraded,
             "index_backend": config.INDEX_BACKEND,
+            "vector_backend": config.VECTOR_BACKEND,
+            "qdrant": vector_store.diagnostics(),
             "dense_index": self._uploaded.dense_index_report,
             "failed_sources": self._uploaded.failed_sources,
             "failed_refresh_sources": self._uploaded.failed_refresh_sources,
@@ -1800,6 +1827,32 @@ class IUGChatbot:
         raise_errors: bool = False,
         include_final_answer: bool = False,
     ):
+        """Reserve provider capacity before StreamingResponse sends HTTP 200."""
+        if not _STREAM_WORK_SLOTS.acquire(blocking=False):
+            raise ServiceNotReadyError(
+                "الخدمة مشغولة الآن — حاول بعد لحظات."
+            )
+        return self._stream_answer_iter(
+            question,
+            principal,
+            allowed_collections=allowed_collections,
+            trace_id=trace_id,
+            client_history=client_history,
+            raise_errors=raise_errors,
+            include_final_answer=include_final_answer,
+        )
+
+    def _stream_answer_iter(
+        self,
+        question: str,
+        principal: Principal,
+        *,
+        allowed_collections,
+        trace_id: str | None = None,
+        client_history: list | None = None,
+        raise_errors: bool = False,
+        include_final_answer: bool = False,
+    ):
         """Streaming twin of ``chat_as_principal`` using real provider deltas.
 
         Retrieval and prompt construction still run through the exact blocking
@@ -1835,7 +1888,19 @@ class IUGChatbot:
                 major = ((account or {}).get("profile") or {}).get("major")
                 retrieval_question = query_rewrite.personalize_query(question, major)
 
-        messages: queue.Queue[tuple[str, object]] = queue.Queue()
+        messages: queue.Queue[tuple[str, object]] = queue.Queue(
+            maxsize=config.RAG_STREAM_QUEUE_MAXSIZE
+        )
+        stopped = threading.Event()
+
+        def emit(kind: str, payload: object) -> bool:
+            while not stopped.is_set():
+                try:
+                    messages.put((kind, payload), timeout=0.25)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def generate() -> None:
             try:
@@ -1850,56 +1915,68 @@ class IUGChatbot:
                     safety_directive=safety_directive,
                     authoritative_evidence=authoritative_evidence,
                     trace_id=trace_id,
-                    delta_callback=lambda delta: messages.put(("delta", delta)),
-                    reset_callback=lambda: messages.put(("reset", None)),
+                    delta_callback=lambda delta: emit("delta", delta),
+                    reset_callback=lambda: emit("reset", None),
                 )
             except Exception as exc:
-                messages.put(("error", exc))
+                emit("error", exc)
                 return
-            messages.put(("completed", result))
+            finally:
+                _STREAM_WORK_SLOTS.release()
+            emit("completed", result)
 
         worker = threading.Thread(
             target=generate,
             name="rag-answer-stream",
             daemon=True,
         )
-        worker.start()
+        try:
+            worker.start()
+        except Exception:
+            _STREAM_WORK_SLOTS.release()
+            raise
         emitted = False
-        while True:
-            kind, payload = messages.get()
-            if kind == "delta":
-                emitted = True
-                yield str(payload)
-                continue
-            if kind == "reset":
-                emitted = False
-                if include_final_answer:
-                    yield {"type": "response.output_text.reset"}
-                continue
-            if kind == "error":
-                if raise_errors:
-                    raise payload
-                if isinstance(payload, ChatbotError):
-                    yield "⚠️ " + payload.message
-                else:
-                    log.exception(
-                        "Unexpected streaming answer failure",
-                        exc_info=(type(payload), payload, payload.__traceback__),
-                    )
-                    yield "⚠️ تعذّر إكمال الإجابة. حاول مرة أخرى."
-                return
+        try:
+            while True:
+                kind, payload = messages.get()
+                if kind == "delta":
+                    emitted = True
+                    yield str(payload)
+                    continue
+                if kind == "reset":
+                    emitted = False
+                    if include_final_answer:
+                        yield {"type": "response.output_text.reset"}
+                    continue
+                if kind == "error":
+                    if raise_errors:
+                        raise payload
+                    if isinstance(payload, ChatbotError):
+                        yield "⚠️ " + payload.message
+                    else:
+                        log.exception(
+                            "Unexpected streaming answer failure",
+                            exc_info=(type(payload), payload, payload.__traceback__),
+                        )
+                        yield "⚠️ تعذّر إكمال الإجابة. حاول مرة أخرى."
+                    return
 
-            result = payload if isinstance(payload, dict) else {}
-            answer = str(result.get("answer") or "")
-            if include_final_answer:
-                yield {"type": "response.completed", "output_text": answer}
+                result = payload if isinstance(payload, dict) else {}
+                answer = str(result.get("answer") or "")
+                if include_final_answer:
+                    yield {"type": "response.completed", "output_text": answer}
+                    return
+                # Semantic-direct answers have no Answer-LLM delta stream. Emit the
+                # already generated answer once; ordinary RAG answers have already
+                # arrived token by token through delta_callback.
+                if answer and not emitted:
+                    yield answer
                 return
-            # Semantic-direct answers have no Answer-LLM delta stream. Emit the
-            # already generated answer once; ordinary RAG answers have already
-            # arrived token by token through delta_callback.
-            if answer and not emitted:
-                yield answer
-            return
+        finally:
+            # The provider thread may still be in a blocking HTTP call.  It
+            # keeps its worker slot until generate() really exits, but no more
+            # deltas are buffered after the client disconnects.
+            stopped.set()
 
     def chat_as_principal(
         self,

@@ -4,7 +4,7 @@
 
   ✅ PASS   استوفت must_any ولم تقع في must_not ولا الفحوص العامة
   ⚠️ FAIL   وقعت في must_not أو فحص عام (جامعة غزة / جداول |)
-  👁️ WATCH  لم تُظهر أياً من must_any (تحتاج عيناً بشرية)
+  👁️ WATCH  بلا oracle أو لم تُظهر أياً من must_any (تحتاج عيناً بشرية)
 
 التشغيل:  PYTHONIOENCODING=utf-8 python eval/run_bank.py [--base URL]
 يكتب:    eval/bank_results.json + eval/تقرير_بنك_الأسئلة.md
@@ -52,6 +52,8 @@ def grade(answer: str, checks: dict, global_must_not: list) -> tuple[str, str]:
                 continue
             return "FAIL", f"ظهر الممنوع: «{bad}»"
     must_any = checks.get("must_any") or []
+    if not must_any:
+        return "WATCH", "لا توجد مؤشرات متوقعة؛ لا يمكن إثبات صحة الإجابة آلياً"
     if must_any and not any(k in answer for k in must_any):
         return "WATCH", "لم يظهر أي مؤشر متوقع"
     return "PASS", ""
@@ -61,6 +63,11 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:8000")
     ap.add_argument("--category", default=None, help="تشغيل فئة واحدة فقط")
+    ap.add_argument(
+        "--strict",
+        action="store_true",
+        help="رمز خروج غير صفري عند WATCH أيضاً (مناسب لـ CI)",
+    )
     args = ap.parse_args()
 
     bank = json.loads(BANK.read_text(encoding="utf-8"))
@@ -110,6 +117,8 @@ def main() -> None:
         lines.append("")
     REPORT.write_text("\n".join(lines), encoding="utf-8")
     print(f"\nالمجموع: {counts} → {RESULTS.name} + {REPORT.name}")
+    failed = bool(counts["FAIL"] or (args.strict and counts["WATCH"]))
+    raise SystemExit(1 if failed else 0)
 
 
 if __name__ == "__main__":

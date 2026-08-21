@@ -286,6 +286,10 @@
           مالك الملف (رقم الطالب/الموظف)
           <input name="owner_id" placeholder="مطلوب للسجلات الخاصة بشخص واحد" />
         </label>
+        <label data-groups-wrap hidden>
+          مجموعات الموظفين المخوّلة
+          <input name="access_groups" placeholder="مثال: admissions, student_records" />
+        </label>
         <label>
           المحتوى JSON
           <textarea
@@ -344,6 +348,10 @@
         <label data-owner-wrap hidden>
           مالك الملف (رقم الطالب/الموظف)
           <input name="owner_id" placeholder="مطلوب للسجلات الخاصة بشخص واحد" />
+        </label>
+        <label data-groups-wrap hidden>
+          مجموعات الموظفين المخوّلة
+          <input name="access_groups" placeholder="مثال: admissions, student_records" />
         </label>
         <p class="form-note" data-msg role="status" aria-live="polite"></p>
         <button class="primary" type="submit">حفظ الصلاحيات</button>

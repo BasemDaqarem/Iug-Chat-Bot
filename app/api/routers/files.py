@@ -3,7 +3,11 @@
 from fastapi import APIRouter, Depends
 
 from app import file_catalog
-from app.api.deps import get_bot, get_current_principal, require_admin
+from app.api.deps import (
+    get_bot,
+    get_current_principal,
+    require_legacy_file_mutation,
+)
 from app.api.errors import BadRequestError, ConflictError, NotFoundError, UpstreamError
 from app.api.schemas import (
     ErrorResponse,
@@ -62,7 +66,7 @@ def list_files(
         "نفس الاسم + نفس المحتوى = نفس النتيجة."
     ),
     responses={400: {"model": ErrorResponse, "description": "محتوى غير صالح"}},
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(require_legacy_file_mutation)],
 )
 def upload_file(
     collection_name: str,
@@ -99,7 +103,7 @@ def upload_file(
     summary="إعادة فهرسة ملف",
     description="يعيد بناء مقاطع الملف وفهرسه من محتواه المخزّن في Mongo.",
     responses={404: {"model": ErrorResponse, "description": "الملف غير موجود"}},
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(require_legacy_file_mutation)],
 )
 def reload_file(collection_name: str, bot: IUGChatbot = Depends(get_bot)) -> MessageResponse:
     if collection_name not in _file_names(bot):
@@ -116,7 +120,7 @@ def reload_file(collection_name: str, bot: IUGChatbot = Depends(get_bot)) -> Mes
     summary="حذف ملف مرفوع",
     description="يحذف الملف من Mongo ومن فهارس البحث في الذاكرة.",
     responses={404: {"model": ErrorResponse, "description": "الملف غير موجود"}},
-    dependencies=[Depends(require_admin)],
+    dependencies=[Depends(require_legacy_file_mutation)],
 )
 def delete_file(collection_name: str, bot: IUGChatbot = Depends(get_bot)) -> MessageResponse:
     if collection_name not in _file_names(bot):

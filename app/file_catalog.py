@@ -17,7 +17,7 @@ from uuid import uuid4
 from app import config, data_quality, db
 from app.chunking import build_uploaded_chunks
 from app.log import get_logger
-from app.rbac import Principal, Role
+from app.rbac import Principal, Role, normalize_access_groups
 
 
 CATALOG = "file_catalog"
@@ -26,6 +26,12 @@ log = get_logger("file_catalog")
 
 _RUNTIME_CACHE_LOCK = threading.RLock()
 _RUNTIME_REFRESHING = False
+# A policy/content mutation first installs a per-collection deny fence.  The
+# fence is deliberately separate from the cached Mongo snapshot: if Mongo was
+# updated but rebuilding the runtime snapshot fails, retrieval must not keep
+# serving the previous (possibly public) grant.  Tokens make overlapping
+# mutations safe — an older request cannot clear a newer request's fence.
+_RUNTIME_DENIAL_FENCES: dict[str, str] = {}
 _RUNTIME_CACHE = {
     "entries": None,
     "recency": {},
@@ -37,6 +43,32 @@ _RUNTIME_CACHE = {
     "last_refresh_ms": 0,
     "last_error": None,
 }
+
+
+def _fence_runtime_collection(collection: str) -> str:
+    token = uuid4().hex
+    with _RUNTIME_CACHE_LOCK:
+        _RUNTIME_DENIAL_FENCES[str(collection)] = token
+    return token
+
+
+def _clear_runtime_fence(collection: str, token: str) -> None:
+    with _RUNTIME_CACHE_LOCK:
+        if _RUNTIME_DENIAL_FENCES.get(str(collection)) == token:
+            _RUNTIME_DENIAL_FENCES.pop(str(collection), None)
+
+
+def _runtime_collection_is_fenced(collection: str) -> bool:
+    with _RUNTIME_CACHE_LOCK:
+        return str(collection) in _RUNTIME_DENIAL_FENCES
+
+
+def _refresh_succeeded(snapshot: dict) -> bool:
+    diagnostics = snapshot.get("diagnostics") or {}
+    return (
+        diagnostics.get("status") in {"ready", "testing"}
+        and not diagnostics.get("last_error")
+    )
 
 
 class UnresolvedDataConflictError(ValueError):
@@ -144,6 +176,11 @@ _OWNER_BYPASS = {
     "employee_private": {Role.ADMIN},
 }
 
+# These classifications can contain cross-owner institutional data.  An
+# employee role alone is insufficient: the employee's fresh Mongo groups must
+# intersect the file policy before the collection is even offered to RAG.
+_GROUP_SCOPED_CLASSIFICATIONS = {"student_records", "employee_internal"}
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -169,6 +206,23 @@ def _sanitize_policy(classification: str, allowed_roles: Iterable[str], owner_id
     if classification in _OWNER_REQUIRED and not _owner_present(owner_id):
         raise ValueError("هذا التصنيف خاص بطالب/موظف محدد ويتطلب تحديد صاحبه (owner_id).")
     return roles
+
+
+def _sanitize_access_groups(
+    classification: str,
+    roles: Iterable[str],
+    access_groups: Iterable[str] | None,
+) -> list[str]:
+    groups = list(normalize_access_groups(access_groups))
+    if (
+        classification in _GROUP_SCOPED_CLASSIFICATIONS
+        and "employee" in {str(role) for role in roles}
+        and not groups
+    ):
+        raise ValueError(
+            "هذا التصنيف يسمح للموظفين ويتطلب مجموعة وصول واحدة على الأقل."
+        )
+    return groups
 
 
 def _catalog():
@@ -527,6 +581,7 @@ def _reset_runtime_governance_cache_for_tests() -> None:
     global _RUNTIME_REFRESHING
     with _RUNTIME_CACHE_LOCK:
         _RUNTIME_REFRESHING = False
+        _RUNTIME_DENIAL_FENCES.clear()
         _RUNTIME_CACHE.update({
             "entries": None,
             "recency": {},
@@ -548,25 +603,26 @@ def create_draft(
     actor_id: str,
     *,
     owner_id: Optional[str] = None,
+    access_groups: Iterable[str] = (),
 ) -> dict:
     docs = documents if isinstance(documents, list) else [documents]
     if not docs or not all(isinstance(item, dict) for item in docs):
         raise ValueError("المحتوى يجب أن يكون JSON object أو قائمة objects غير فارغة.")
     roles = _sanitize_policy(classification, allowed_roles, owner_id)
+    groups = _sanitize_access_groups(classification, roles, access_groups)
 
     existing = _catalog().find_one({"collection": collection})
     now = _now()
     if existing:
         file_id = existing["file_id"]
         version = int(existing.get("latest_version", 0)) + 1
+        # A draft is an immutable candidate generation.  Do not replace the
+        # currently published generation's status or policy before publish;
+        # the version document below carries the candidate policy instead.
         _catalog().update_one(
             {"file_id": file_id},
             {"$set": {
                 "latest_version": version,
-                "status": "draft",
-                "classification": classification,
-                "allowed_roles": roles,
-                "owner_id": owner_id,
                 "updated_at": now,
                 "updated_by": actor_id,
             }},
@@ -580,6 +636,7 @@ def create_draft(
             "name": collection,
             "classification": classification,
             "allowed_roles": roles,
+            "access_groups": groups,
             "owner_id": owner_id,
             "status": "draft",
             "latest_version": version,
@@ -598,6 +655,7 @@ def create_draft(
         # (possibly broader) policy happens to be (security report finding 3).
         "classification": classification,
         "allowed_roles": roles,
+        "access_groups": groups,
         "owner_id": owner_id,
         "status": "draft",
         "created_at": now,
@@ -631,8 +689,10 @@ def adopt_legacy(collection: str, actor_id: str) -> dict:
         "name": collection,
         "classification": "university_public",
         "allowed_roles": sorted(_CLASSIFICATION_MAX_ROLES["university_public"]),
+        "access_groups": [],
         "owner_id": None,
         "status": "published",
+        "publication_state": "stable",
         "latest_version": 1,
         "published_version": 1,
         "adopted_legacy": True,
@@ -687,6 +747,7 @@ def list_files(runtime_files: Optional[list[dict]] = None) -> list[dict]:
                 "name": collection,
                 "classification": "university_public",
                 "allowed_roles": [role.value for role in Role],
+                "access_groups": [],
                 "owner_id": None,
                 "status": "published",
                 "latest_version": 1,
@@ -704,21 +765,40 @@ def update_access(
     allowed_roles: Iterable[str],
     owner_id: Optional[str],
     actor_id: str,
+    *,
+    access_groups: Iterable[str] = (),
 ) -> Optional[dict]:
     roles = _sanitize_policy(classification, allowed_roles, owner_id)
-    result = _catalog().update_one(
-        {"file_id": str(file_id)},
-        {"$set": {
-            "classification": classification,
-            "allowed_roles": roles,
-            "owner_id": owner_id,
-            "updated_at": _now(),
-            "updated_by": actor_id,
-        }},
-    )
+    groups = _sanitize_access_groups(classification, roles, access_groups)
+    current = get_file(file_id)
+    if current is None:
+        return None
+    collection = str(current["collection"])
+    fence = _fence_runtime_collection(collection)
+    try:
+        result = _catalog().update_one(
+            {"file_id": str(file_id)},
+            {"$set": {
+                "classification": classification,
+                "allowed_roles": roles,
+                "access_groups": groups,
+                "owner_id": owner_id,
+                "updated_at": _now(),
+                "updated_by": actor_id,
+            }},
+        )
+    except Exception:
+        # The authoritative mutation did not complete, so the previous
+        # runtime generation remains valid.
+        _clear_runtime_fence(collection, fence)
+        raise
     item = get_file(file_id) if getattr(result, "matched_count", 0) else None
     if item is not None:
-        refresh_runtime_governance()
+        snapshot = refresh_runtime_governance()
+        if _refresh_succeeded(snapshot):
+            _clear_runtime_fence(collection, fence)
+    else:
+        _clear_runtime_fence(collection, fence)
     return item
 
 
@@ -747,7 +827,12 @@ def process(file_id: str, actor_id: str) -> Optional[dict]:
     _catalog().update_one(
         {"file_id": file_id},
         {"$set": {
-            "status": "ready",
+            # Processing a candidate must not withdraw the current immutable
+            # published generation.  A brand-new file has no such generation
+            # and can advance to ready in the catalog.
+            "status": (
+                "published" if entry.get("published_version") else "ready"
+            ),
             "preflight": quality_report,
             "updated_at": now,
             "updated_by": actor_id,
@@ -914,17 +999,67 @@ def publish(file_id: str, bot, actor_id: str, version: Optional[int] = None) -> 
         quality_report,
         resolutions,
     )
-    bot.upload_json_file(entry["collection"], runtime_documents)
+    # Validate and freeze the candidate policy before publishing any bytes.
+    # Every version carries its immutable access snapshot, including the
+    # latest one; bytes and policy therefore move as one governed generation.
+    policy_set = {}
+    if "classification" in target_doc:
+        target_roles = _sanitize_policy(
+            target_doc["classification"],
+            target_doc.get("allowed_roles") or [],
+            target_doc.get("owner_id"),
+        )
+        policy_set = {
+            "classification": target_doc["classification"],
+            "allowed_roles": target_roles,
+            "access_groups": _sanitize_access_groups(
+                target_doc["classification"],
+                target_roles,
+                target_doc.get("access_groups") or [],
+            ),
+            "owner_id": target_doc.get("owner_id"),
+        }
+
+    collection = str(entry["collection"])
+    fence = _fence_runtime_collection(collection)
+    transition_token = uuid4().hex
+    # Persist the deny state before touching runtime bytes.  If the process
+    # crashes anywhere below, a restarted process reads `transitioning` from
+    # Mongo and continues to fail closed instead of forgetting an in-memory
+    # fence and serving bytes under the previous policy.
+    transition_result = _catalog().update_one(
+        {"file_id": file_id},
+        {"$set": {
+            "publication_state": "transitioning",
+            "publication_token": transition_token,
+            "updated_at": _now(),
+            "updated_by": actor_id,
+        }},
+    )
+    if not getattr(transition_result, "matched_count", 0):
+        _clear_runtime_fence(collection, fence)
+        raise RuntimeError(
+            "تعذر بدء معاملة النشر؛ لم تتغير النسخة المنشورة."
+        )
+    bot.upload_json_file(collection, runtime_documents)
     indexed = any(
-        item.get("collection") == entry["collection"] and item.get("indexed")
+        item.get("collection") == collection and item.get("indexed")
         for item in bot.get_uploaded_files_list()
     )
     if not indexed:
         # Preserve the last published version if the new index cannot be built.
         if previous:
-            bot.upload_json_file(entry["collection"], _version_documents(file_id, int(previous)))
+            bot.upload_json_file(collection, _version_documents(file_id, int(previous)))
         else:
-            bot.delete_uploaded_file(entry["collection"])
+            bot.delete_uploaded_file(collection)
+        _catalog().update_one(
+            {"file_id": file_id, "publication_token": transition_token},
+            {
+                "$set": {"publication_state": "stable"},
+                "$unset": {"publication_token": ""},
+            },
+        )
+        _clear_runtime_fence(collection, fence)
         raise RuntimeError("فشلت فهرسة النسخة الجديدة؛ بقيت النسخة المنشورة السابقة فعّالة.")
 
     now = _now()
@@ -936,34 +1071,25 @@ def publish(file_id: str, bot, actor_id: str, version: Optional[int] = None) -> 
         {"file_id": file_id, "version": target},
         {"$set": {"status": "published", "published_at": now, "published_by": actor_id}},
     )
-    # Restore the TARGET version's own access policy alongside its content, so
-    # rolling back to an old version cannot serve its bytes under a newer,
-    # broader policy (finding 3). Versions predating policy snapshots fall back
-    # to the current catalog policy (unchanged behavior, still consistent).
-    policy_set = {}
-    if "classification" in target_doc:
-        policy_set = {
-            "classification": target_doc["classification"],
-            "allowed_roles": _sanitize_policy(
-                target_doc["classification"],
-                target_doc.get("allowed_roles") or [],
-                target_doc.get("owner_id"),
-            ),
-            "owner_id": target_doc.get("owner_id"),
-        }
     _catalog().update_one(
-        {"file_id": file_id},
-        {"$set": {
-            "status": "published",
-            "published_version": target,
-            "updated_at": now,
-            "updated_by": actor_id,
-            "preflight": quality_report,
-            **policy_set,
-        }},
+        {"file_id": file_id, "publication_token": transition_token},
+        {
+            "$set": {
+                "status": "published",
+                "publication_state": "stable",
+                "published_version": target,
+                "updated_at": now,
+                "updated_by": actor_id,
+                "preflight": quality_report,
+                **policy_set,
+            },
+            "$unset": {"publication_token": ""},
+        },
     )
     result = get_file(file_id)
-    refresh_runtime_governance()
+    snapshot = refresh_runtime_governance()
+    if _refresh_succeeded(snapshot):
+        _clear_runtime_fence(collection, fence)
     return result
 
 
@@ -981,13 +1107,26 @@ def purge_versions(file_id: str) -> int:
 
 
 def archive(file_id: str, actor_id: str) -> Optional[dict]:
-    result = _catalog().update_one(
-        {"file_id": str(file_id)},
-        {"$set": {"status": "archived", "updated_at": _now(), "updated_by": actor_id}},
-    )
+    current = get_file(file_id)
+    if current is None:
+        return None
+    collection = str(current["collection"])
+    fence = _fence_runtime_collection(collection)
+    try:
+        result = _catalog().update_one(
+            {"file_id": str(file_id)},
+            {"$set": {"status": "archived", "updated_at": _now(), "updated_by": actor_id}},
+        )
+    except Exception:
+        _clear_runtime_fence(collection, fence)
+        raise
     item = get_file(file_id) if getattr(result, "matched_count", 0) else None
     if item is not None:
-        refresh_runtime_governance()
+        snapshot = refresh_runtime_governance()
+        if _refresh_succeeded(snapshot):
+            _clear_runtime_fence(collection, fence)
+    else:
+        _clear_runtime_fence(collection, fence)
     return item
 
 
@@ -1009,6 +1148,7 @@ def _record_governance_starvation(diagnostics: dict, names: set[str]) -> None:
 def allowed_collections(principal: Principal, available: Iterable[str]) -> set[str]:
     """Return the only collections that may become retrieval candidates."""
     names = {str(name) for name in available}
+    governance_status = "ready"
     if config.API_ENV == "testing":
         try:
             entries = {
@@ -1022,7 +1162,8 @@ def allowed_collections(principal: Principal, available: Iterable[str]) -> set[s
     else:
         snapshot = runtime_governance_snapshot()
         entries = snapshot["entries"]
-        if snapshot["diagnostics"]["status"] == "unavailable":
+        governance_status = snapshot["diagnostics"]["status"]
+        if governance_status == "unavailable":
             # Without a trusted snapshot production fails closed for uploaded
             # files, but the main corpus/LLM answer path continues normally.
             result = set() if config.API_ENV == "production" else (
@@ -1043,6 +1184,10 @@ def allowed_collections(principal: Principal, available: Iterable[str]) -> set[s
 
     allowed: set[str] = set()
     for name in names:
+        # Admin retains repair visibility, while every other role fails closed
+        # during a policy/content transition or after a refresh failure.
+        if _runtime_collection_is_fenced(name) and principal.role != Role.ADMIN:
+            continue
         entry = entries.get(name)
         if entry is None:
             # Development preserves old projects. Production fails closed:
@@ -1052,7 +1197,21 @@ def allowed_collections(principal: Principal, available: Iterable[str]) -> set[s
             continue
         if entry.get("status") != "published":
             continue
+        if (
+            entry.get("publication_state", "stable") != "stable"
+            and principal.role != Role.ADMIN
+        ):
+            # Persistent crash/restart fence for a content+policy transition.
+            continue
         classification = entry.get("classification", "university_public")
+        if (
+            governance_status == "stale"
+            and classification != "university_public"
+            and principal.role != Role.ADMIN
+        ):
+            # Availability may use a stale public catalog, but revocable or
+            # owner-scoped grants must never survive a policy-refresh failure.
+            continue
         # Re-derive effective roles from the classification at READ time too:
         # a stored policy that was over-broad (created before this rule, or by a
         # future bug) can never leak beyond what the classification allows.
@@ -1060,6 +1219,20 @@ def allowed_collections(principal: Principal, available: Iterable[str]) -> set[s
         effective_roles = set(entry.get("allowed_roles") or []) & max_roles
         if principal.role.value not in effective_roles:
             continue
+        if (
+            principal.role == Role.EMPLOYEE
+            and classification in _GROUP_SCOPED_CLASSIFICATIONS
+        ):
+            try:
+                required_groups = normalize_access_groups(
+                    entry.get("access_groups") or []
+                )
+            except ValueError:
+                continue
+            if not required_groups or not principal.shares_access_group(
+                required_groups
+            ):
+                continue
         owner_id = entry.get("owner_id")
         bypass = _OWNER_BYPASS.get(classification, {Role.ADMIN})
         if classification in _OWNER_REQUIRED and not _owner_present(owner_id):

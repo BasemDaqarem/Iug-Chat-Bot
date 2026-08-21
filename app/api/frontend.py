@@ -61,7 +61,7 @@ class FrontendStaticFiles(StaticFiles):
 def _is_api_path(path: str) -> bool:
     return (
         path == "/api"
-        or path == "/health"
+        or path in {"/health", "/live", "/ready"}
         or path == "/openapi.json"
         or path.startswith("/api/")
         or path.startswith("/docs")

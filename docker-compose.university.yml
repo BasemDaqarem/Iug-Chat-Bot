@@ -1,0 +1,45 @@
+name: iug-chatbot
+
+services:
+  qdrant:
+    image: qdrant/qdrant:v1.18.2
+    restart: unless-stopped
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY is required}
+    expose:
+      - "6333"
+      - "6334"
+    volumes:
+      - type: bind
+        source: ${QDRANT_DATA_DIR:-./var/qdrant}
+        target: /qdrant/storage
+      - type: bind
+        source: ${QDRANT_SNAPSHOTS_DIR:-./var/qdrant-snapshots}
+        target: /qdrant/snapshots
+    security_opt:
+      - no-new-privileges:true
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ${APP_ENV_FILE:-.env.server}
+    environment:
+      # The first deployment must remain shadow until the evaluation report is
+      # clean. Operators can then set VECTOR_BACKEND=qdrant in .env.server.
+      VECTOR_BACKEND: ${VECTOR_BACKEND:-shadow}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY is required}
+      QDRANT_PRIVATE_NETWORK: "true"
+      QDRANT_TLS_VERIFY: "true"
+    depends_on:
+      - qdrant
+    ports:
+      # Reverse proxy on the university server is the only public ingress.
+      - "127.0.0.1:${API_PORT:-8000}:8000"
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp

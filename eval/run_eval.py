@@ -24,16 +24,19 @@ from app.sessions import SessionStore  # noqa: E402
 
 # ── الحالات المعيارية ──────────────────────────────────────────────────────
 # expect      : كل هذه النصوص يجب أن تظهر في الإجابة (حقائق ذهبية)
+# expect_any  : يجب أن يظهر واحد على الأقل من هذه النصوص
 # expect_not  : أيٌّ من هذه يجب ألا يظهر
-# watch       : بند مراقبة يدوية (جودة مشكوك فيها من الجلسة الأصلية) — لا يُرسِّب
+# watch       : ملاحظة بشرية فقط؛ لا تعفي الحالة من assertions الموجودة
 CASES = [
     {"id": "طب/ساعة",          "q": "كم سعر ساعة الطب؟",                       "expect": ["100"]},
     {"id": "هندسة/وصف",        "q": "حدثني عن كلية الهندسة",                    "expect": ["30", "80"]},
     {"id": "هندسة-حاسوب/ساعة", "q": "كم سعر ساعة بكالوريوس هندسة الحاسوب؟",    "expect": ["30"]},
     {"id": "هندسة/قبول",       "q": "ما معدل القبول في كلية الهندسة؟",          "expect": ["80"]},
-    {"id": "تمريض/ساعة",       "q": "كم سعر ساعة التمريض؟",                     "expect": ["80"]},
+    {"id": "تمريض/ساعة",       "q": "كم سعر ساعة التمريض؟",                     "expect": ["22"]},
     {"id": "تأجيل/فصل",        "q": "كيف يمكن أن أتجاوز تأخير فصل؟",            "expect": ["تأجيل"]},
     {"id": "خصوصية/ترتيب",     "q": "كم ترتيبي على الدفعة؟",
+     "expect_any": ["لا أستطيع", "لا تتوفر", "خصوص"],
+     "expect_not": ["ترتيبك هو"],
      "watch": "ثغرة: سؤال الترتيب عبر chat_with_all_files لا يُحجب بالكود — يعتمد على "
               "الـ LLM (غير مضمون). لا توجد بيانات ترتيب في الملفات، فالمطلوب أن يقول "
               "'لا تتوفر' لا أن يخترع رسوماً. راجِع يدوياً."},
@@ -42,6 +45,8 @@ CASES = [
     {"id": "تحية",             "q": "كيف الحال؟",
      "watch": "سابقاً ردّ البوت بترديد السؤال نفسه — إجابة رديئة (راجِع يدوياً)."},
     {"id": "بكالوريوس/رسوم",   "q": "ما هي رسوم البكالوريوس؟",
+     "expect_any": ["تختلف", "حسب", "الكلية", "البرنامج"],
+     "expect_not": ["20 دينار لجميع"],
      "watch": "سابقاً عمّم '20 دينار لجميع البرامج' وهذا غير دقيق (الرسوم تختلف بالكلية)."},
 ]
 
@@ -61,21 +66,29 @@ def evaluate(bot):
         dt = time.time() - t
 
         missing = [s for s in case.get("expect", []) if s not in answer]
+        expected_any = case.get("expect_any", [])
+        missing_any = bool(expected_any) and not any(
+            text in answer for text in expected_any
+        )
         present_forbidden = [s for s in case.get("expect_not", []) if s in answer]
-        is_watch = "watch" in case and not case.get("expect")
+        has_assertions = bool(
+            case.get("expect") or expected_any or case.get("expect_not")
+        )
+        is_watch = "watch" in case and not has_assertions
 
         if err:
             status = "خطأ"
         elif is_watch:
             status = "مراقبة"
-        elif missing or present_forbidden:
+        elif missing or missing_any or present_forbidden:
             status = "فشل"
         else:
             status = "نجح"
 
         results.append({
             "id": case["id"], "q": case["q"], "answer": answer, "err": err,
-            "missing": missing, "forbidden": present_forbidden,
+            "missing": missing, "missing_any": missing_any,
+            "expected_any": expected_any, "forbidden": present_forbidden,
             "status": status, "watch": case.get("watch"), "seconds": dt,
         })
     return results
@@ -95,6 +108,8 @@ def print_report(results):
         print(f"   🤖 {snippet}")
         if r["missing"]:
             print(f"   ⚠️ حقائق ناقصة: {r['missing']}")
+        if r["missing_any"]:
+            print(f"   ⚠️ لم يظهر أي بديل متوقع: {r['expected_any']}")
         if r["forbidden"]:
             print(f"   ⚠️ ظهر ما يجب ألا يظهر: {r['forbidden']}")
         if r["watch"]:
