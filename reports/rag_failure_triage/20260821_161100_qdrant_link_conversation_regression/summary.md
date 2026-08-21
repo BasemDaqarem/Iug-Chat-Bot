@@ -8,7 +8,7 @@
 - رابط بكالوريوس هندسة الحاسوب صحيح في corpus: `https://tinyurl.com/22m6pg2j`.
 - أول طبقة خاطئة في «رابط خطتها؟» و«رابط ح» هي `conversation_frame`: الكيان الأكاديمي الحديث لا يُربط بالمطالبة `link` بثبات، فيتحول البحث إلى مجموعة واسعة أو كيان سطحي غير صالح.
 - توجد مشكلة تشغيلية جديدة مساهمة: منذ نشر اليوم فشل 9 من 12 نداء semantic planner (75%)، ومتوسط النداء 7411ms. في عينة 14 أغسطس نجحت 32 من 32 بمتوسط 1354ms على نفس الموديل والوضع.
-- أثبت trace ما بعد النشر أن فشل `openai/gpt-oss-120b:nitro` هو `reasoning_budget_exhausted`، بلا timeout أو HTTP status. بعد إزالة `:nitro` نجح planner (`status=applied`, صفر أخطاء)، ثم ضُبط وضعه إلى `adaptive` لتجنب استدعائه في الأدوار المحسومة.
+- أثبت trace ما بعد النشر أن الفشل هو `reasoning_budget_exhausted` بلا timeout أو HTTP status. ظهر على `openai/gpt-oss-120b:nitro`، ثم نجح النموذج الأساسي مرة وفشل لاحقاً بالفئة نفسها؛ لذلك ليست Qdrant ولا الشبكة ولا suffix وحده السبب. أُبقي `SEMANTIC_PLANNER_MODE=assist` بطلب مالك المشروع.
 - لا تسجل Render أخطاء مستوى error/warning لأن الاستثناء يُلتقط داخل planner ويظهر فقط كـ`llm.components.semantic_planner.status=error` في `RAG_TRACE`.
 - كان نوع السبب الداخلي وHTTP status مفقودين من التجميع النهائي؛ أضيفا كحقول آمنة بلا نص الطلب أو رسالة المزود.
 - بوابة الأدلة `advisory_only`: سمحت باستدعاء Answer LLM مع `RELATIONSHIP_UNRESOLVED` أو `INCOMPLETE_EVIDENCE`. لذلك أعاد نفس سؤال «رابط خطتها؟» جواباً خاطئاً في الجلسة الأصلية ثم جواباً صحيحاً في إعادة الاختبار، بينما بقيت الأدلة غير كافية في المرتين.
@@ -41,7 +41,6 @@
 - صار `QueryPlan` يحمل `canonical_field=link`, `resource_type=study_plan`, `entity_kind=program`, والبرنامج/المرحلة canonical قبل الاسترجاع.
 - عقد المصالحة الحالي يستخدم المرجع الحتمي الموثّق، فلا تستطيع قراءة semantic مستقلة أو خالية من الكيان محوه.
 - fragment الرابط غير المكتمل لا يتحول إلى entity أو بحث واسع؛ يصير `requires_clarification=true` بلا claim قابل للاسترجاع.
-- fragment المحسوم حتمياً كطلب ناقص يضبط أيضاً `needs_semantic_planner=false`؛ لا توجد فائدة من LLM إضافي لإعادة اكتشاف ضرورة التوضيح.
 - أضيفت أنواع الخطأ والسبب وHTTP status إلى timing لكل مكوّن LLM، و`semantic_planner_error_type` إلى الملخص النهائي، دون تسجيل prompt أو رسالة مزود أو نص حساس.
 - لا توجد مكالمات LLM/embedding/retrieval إضافية، ولم تتغير بيانات JSON أو Qdrant أو RBAC.
 

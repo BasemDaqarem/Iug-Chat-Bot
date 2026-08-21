@@ -16,7 +16,6 @@
 4. **قاعدة fragments — منفذ**
    - fragment قصير مثل «رابط ح» لا يصبح entity جديداً.
    - الجزء الحالي غير المكتمل له أولوية ولا يُفسر من التاريخ؛ يصبح `requires_clarification=true` بلا استرجاع عشوائي.
-   - الخطة المحسومة كـfragment ناقص تضبط `needs_semantic_planner=false`، فيسقط نداء LLM الزائد عند تشغيل الوضع `adaptive`.
 
 5. **بوابة حقائق حساسة — غير مطلوبة لهذا السبب الجذري**
    - عند `link/contact/fee/admission_cutoff` وحالة `RELATIONSHIP_UNRESOLVED` أو `INCOMPLETE_EVIDENCE`، امنع النفي والتأكيد. اطلب توضيحاً أو قل إن التحقق تعذر تقنياً، مع إبقاء Answer LLM واحداً.
@@ -27,10 +26,10 @@
    - تتحقق الاختبارات من typed QueryPlan والكيان canonical وحالة الاستيضاح، لا من نص جواب محفوظ.
    - الحزمة الكاملة بعد التغيير: `453 passed, 1 skipped`.
 
-7. **تشغيل المزود — منفذ ومقاس**
+7. **تشغيل المزود — مقاس مع بقاء مخاطرة تشغيلية**
    - كشف trace الحي `reasoning_budget_exhausted` على مسار `:nitro` بلا HTTP status أو timeout.
-   - أزيل suffix `:nitro` من قيمة `SEMANTIC_PLANNER_MODEL` على Render مع الإبقاء على نفس اسم المتغير؛ أول قياس على النموذج الأساسي عاد `applied` بصفر أخطاء.
-   - ضُبط `SEMANTIC_PLANNER_MODE=adaptive` (كما توصي `.env.example`) كي لا يدفع كل دور تكلفة planner حتى عندما تكون الخطة الحتمية مكتملة.
+   - أزيل suffix `:nitro` من قيمة `SEMANTIC_PLANNER_MODEL` على Render مع الإبقاء على نفس اسم المتغير؛ نجح أول قياس على النموذج الأساسي ثم ظهرت فئة استهلاك ميزانية التفكير نفسها، لذا لا يُدّعى أن تغيير route وحده حل المشكلة.
+   - أُبقي `SEMANTIC_PLANNER_MODE=assist` بطلب مالك المشروع؛ هذا يستدعي planner لكل دور ويحتفظ بكلفة/زمن أعلى، بينما يحمي fallback الحتمي صحة الإجابة عند تعذره.
 
 ## ما لا يحتاج تغييراً
 
