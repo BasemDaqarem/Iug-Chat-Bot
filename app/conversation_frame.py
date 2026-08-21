@@ -720,6 +720,60 @@ def _asks_for_reasons(clause: str) -> bool:
     return not _PROCEDURE_TROUBLE_RE.search(norm)
 
 
+_ADVANTAGE_MARKERS = (
+    "مميزات", "مميزه", "مميزة", "ميزة", "مزايا",
+)
+_ADVANTAGE_CHOICE_PREFIXES = (
+    "اختار", "اسجل", "التحق", "ادرس",
+)
+_GENERIC_OTHER_INSTITUTION_MARKERS = (
+    "جامعه ثانيه", "جامعة ثانية", "جامعه اخرى", "جامعة أخرى",
+    "جامعه غيرها", "جامعة غيرها",
+)
+
+
+def _asks_for_host_university_advantages(question: str) -> bool:
+    """Resolve a broad IUG-choice question without inventing a competitor.
+
+    An unnamed «other university» does not supply facts that can be compared,
+    but it also does not make the user's request unclear: the evidence-backed
+    advantages of this university are a complete, useful answer.  A specific
+    foreign institution remains outside this shortcut and keeps the ordinary
+    comparison path.
+    """
+    norm = normalize_arabic(question)
+    tokens = set(tokenize(question))
+    explicit_advantage = any(
+        normalize_arabic(marker) in norm for marker in _ADVANTAGE_MARKERS
+    )
+    reasoned_choice = bool(
+        _asks_for_reasons(question)
+        and any(
+            token.startswith(tuple(
+                normalize_arabic(prefix)
+                for prefix in _ADVANTAGE_CHOICE_PREFIXES
+            ))
+            for token in tokens
+        )
+    )
+    if not (explicit_advantage or reasoned_choice):
+        return False
+    # A programme can have advantages too.  This contract is intentionally
+    # limited to an institution subject, not every occurrence of «مميزات».
+    if "جامع" not in norm:
+        return False
+    vocabulary = name_vocabulary.installed()
+    specific_foreign = [
+        value
+        for value in vocabulary.foreign_institutions_in(question)
+        if not any(
+            normalize_arabic(marker) in normalize_arabic(value)
+            for marker in _GENERIC_OTHER_INSTITUTION_MARKERS
+        )
+    ]
+    return not specific_foreign
+
+
 def _has_procedure_action(clause: str) -> bool:
     """Detect an actual administrative action without treating bare «كيف» as one."""
     if _asks_for_reasons(clause):
@@ -937,6 +991,63 @@ def _unique_program_in_user_text(
             if candidate and candidate not in matches:
                 matches.append(candidate)
     return matches[0] if len(matches) == 1 else None
+
+
+_ADMISSION_BUNDLE_FIELD_ORDER = (
+    "admission_cutoff", "fee", "requirements", "link",
+)
+_ADMISSION_BUNDLE_ANSWER_TYPES = {
+    "admission_cutoff": "admission_threshold",
+    "fee": "numeric_fee",
+    "requirements": "requirements",
+    "link": "exact_link",
+}
+
+
+def _program_admission_bundle(
+    question: str, *, degree_level: str | None,
+) -> tuple[str | None, list[str], bool]:
+    """Close a multi-field admission request around one corpus programme.
+
+    ``أسجل`` alone remains ambiguous.  A unique academic programme together
+    with two or more explicit admission-profile fields is different: course
+    registration has no programme cutoff/requirements bundle, so treating it
+    as a new-student programme query removes a needless clarification without
+    guessing an answer value.
+    """
+    stage = query_rewrite.registration_stage(question)
+    if stage == "course_registration":
+        return None, [], False
+    program = _unique_program_in_user_text(
+        question, degree_level=degree_level,
+    )
+    if not program:
+        return None, [], False
+    norm = normalize_arabic(question)
+    explicit = set(explicit_requested_fields(question))
+    fields: list[str] = []
+    if any(marker in norm for marker in (
+        "معدل", "مفتاح القبول", "الحد الادني", "اقل معدل",
+    )):
+        fields.append("admission_cutoff")
+    fields.extend(
+        field_name
+        for field_name in ("fee", "requirements", "link")
+        if field_name in explicit
+    )
+    fields = [
+        field_name
+        for field_name in _ADMISSION_BUNDLE_FIELD_ORDER
+        if field_name in fields
+    ]
+    admission_context = bool(
+        stage in {"new_student_application", "ambiguous_registration"}
+        or query_rewrite.has_admission_intent(question)
+    )
+    if not admission_context or len(fields) < 2:
+        return None, [], False
+    inferred_new_student = stage == "ambiguous_registration"
+    return program, fields, inferred_new_student
 
 
 def _latest_validated_program_anchor(
@@ -1356,6 +1467,8 @@ def _build_claims(
     frame: ConversationFrame,
     *,
     retrieval_context: str | None = None,
+    admission_program: str | None = None,
+    admission_fields: list[str] | None = None,
 ) -> tuple[list[ClaimRequirement], list[str], list[ConceptResolution]]:
     # تحية اجتماعية خالصة لا تحمل أي ادعاء معرفي — تحويلها لادعاء إجراءات
     # («كيف» الجزئية) كان يجعل البوت يرد على «كيفك» بـ«غير موثق».
@@ -1433,6 +1546,36 @@ def _build_claims(
         "rate": frame.rate,
         "transfer_scope": frame.transfer_scope,
     }
+    if _asks_for_host_university_advantages(question):
+        answer_type = (
+            "list"
+            if any(
+                normalize_arabic(marker) in norm_question
+                for marker in _ADVANTAGE_MARKERS
+            )
+            else "explanation"
+        )
+        canonical_query = (
+            "مميزات الجامعة الإسلامية بغزة وأسباب اختيارها للدراسة"
+        )
+        return [ClaimRequirement(
+            claim_id="claim_1",
+            surface_text=question.strip(),
+            canonical_field="general",
+            entity=None,
+            scope=dict(scope),
+            answer_type=answer_type,
+            time_state=time_state,
+            retrieval_query=canonical_query,
+            resolution_source="explicit_advantage_intent",
+            confidence=1.0,
+        )], [], [ConceptResolution(
+            surface_text=question.strip(),
+            canonical_concept="advantages",
+            source="explicit",
+            confidence=1.0,
+            context_used=question.strip(),
+        )]
     same_turn_context: list[str] = []
     for clause_index, clause in enumerate(clauses):
         norm_clause = normalize_arabic(clause)
@@ -1738,6 +1881,60 @@ def _build_claims(
                 resolution_source="facet",
                 confidence=1.0,
             ))
+    # One surface clause can request several independent admission facts
+    # without repeating an interrogative before each one.  Materialize those
+    # facets as typed claims so a failed optional semantic planner cannot erase
+    # a fee/cutoff/requirements/link request that code already understands.
+    if admission_program and admission_fields:
+        explicit_steps = any(
+            marker in norm_question
+            for marker in (
+                "خطوه", "خطوات", "اجراءات", "طريقه التسجيل",
+                "كيف اسجل", "كيف اقدم", "شو اعمل",
+            )
+        )
+        if not explicit_steps:
+            # «عشان أسجل» scopes the requested admission facts; it is not an
+            # additional request for every procedural step.  Keeping that
+            # incidental claim mixed application instructions into the exact
+            # fee/cutoff bundle.
+            claims = [
+                claim for claim in claims
+                if claim.canonical_field != "procedures"
+            ]
+            for index, claim in enumerate(claims, start=1):
+                claim.claim_id = f"claim_{index}"
+        for field_name in admission_fields:
+            entity = None if field_name == "link" else admission_program
+            existing = next((
+                claim for claim in claims
+                if claim.canonical_field == field_name
+            ), None)
+            retrieval_query = _claim_query(
+                question.strip(), entity, field_name,
+            )
+            if existing is not None:
+                existing.entity = entity
+                existing.scope["degree_level"] = frame.degree_level
+                existing.answer_type = _ADMISSION_BUNDLE_ANSWER_TYPES[
+                    field_name
+                ]
+                existing.retrieval_query = retrieval_query
+                existing.resolution_source = "corpus_program_admission"
+                existing.confidence = 1.0
+                continue
+            claims.append(ClaimRequirement(
+                claim_id=f"claim_{len(claims) + 1}",
+                surface_text=question.strip(),
+                canonical_field=field_name,
+                entity=entity,
+                scope=dict(scope),
+                answer_type=_ADMISSION_BUNDLE_ANSWER_TYPES[field_name],
+                time_state=time_state,
+                retrieval_query=retrieval_query,
+                resolution_source="corpus_program_admission",
+                confidence=1.0,
+            ))
     # استشارة اختيار بين بديلين مسمّيين («X أم Y .. أيهم أختار»): بنودها
     # المفردة كانت تبقى «غير محسومة» فيستوضح المخطط عن بديلين مذكورين
     # نصاً. ادعاء عام واحد على السؤال كله يوجّه الاسترجاع للبديلين معاً
@@ -1841,6 +2038,25 @@ def build_query_plan(
         seed,
     )
     frame = build_conversation_frame(planning_question, history)
+    advantage_request = _asks_for_host_university_advantages(
+        planning_question
+    )
+    admission_program, admission_fields, inferred_new_student = (
+        _program_admission_bundle(
+            planning_question,
+            degree_level=frame.degree_level,
+        )
+    )
+    if admission_program and frame.degree_level is None:
+        # The corpus resolver used the product's existing bachelor default.
+        # Persist it in typed scope so same-named graduate programmes cannot
+        # leak their fee or requirements into the answer.
+        frame.degree_level = "bachelor"
+    if advantage_request:
+        frame.domains = ["general"]
+        frame.requested_fields = ["general"]
+        frame.intent = "general"
+        frame.ambiguous = False
     unanchored_bare_reference = bool(
         frame.context_mode == CONTEXT_AMBIGUOUS
         and query_rewrite.is_bare_pronominal_reference(planning_question)
@@ -1862,6 +2078,8 @@ def build_query_plan(
         contextual_history,
         frame,
         retrieval_context=seed,
+        admission_program=admission_program,
+        admission_fields=admission_fields,
     )
     validated_reference_program = None
     if (
@@ -1903,10 +2121,15 @@ def build_query_plan(
     procedural_focus = not claims or any(
         claim.canonical_field in {"procedures", "general"} for claim in claims
     )
+    effective_registration_stage = query_rewrite.registration_stage(
+        standalone_base
+    )
+    if inferred_new_student:
+        effective_registration_stage = "new_student_application"
     if (
         procedural_focus
-        and query_rewrite.registration_stage(standalone_base)
-        == "ambiguous_registration"
+        and not advantage_request
+        and effective_registration_stage == "ambiguous_registration"
     ):
         claims = []
         unresolved_clauses = [question.strip()]
@@ -1988,12 +2211,12 @@ def build_query_plan(
             canonical_additions.append(expansion)
     if canonical_additions:
         standalone += " (" + "؛ ".join(canonical_additions) + ")"
-    registration_stage = query_rewrite.registration_stage(standalone_base)
+    registration_stage = effective_registration_stage
     if registration_stage == "new_student_application":
         registration_anchor = "تقديم طلب الالتحاق للطالب الجديد"
         for claim in claims:
             if (
-                claim.canonical_field == "procedures"
+                claim.canonical_field in {"procedures", "link"}
                 and normalize_arabic(registration_anchor)
                 not in normalize_arabic(claim.retrieval_query)
             ):
@@ -2100,6 +2323,13 @@ def build_query_plan(
         needs_semantic_planner=needs_semantic_planner,
         requires_clarification=requires_clarification,
         live_policy=live_policy,
+        preferred_collections=(
+            ["admissions_and_registration"]
+            if admission_program and admission_fields
+            else ["university_profile"]
+            if advantage_request
+            else []
+        ),
         # سؤال «كم تخصص في كلية الهندسة؟» يسأل عن المجموعة، وسجلّ القائمة
         # وحده يعرف حجمها: البرامج المفردة تعيد دائماً عدداً ناقصاً لأن
         # الاسترجاع يعيد شريحةً منها (14 سجلاً مفرداً مقابل قائمةٍ تذكر 15).

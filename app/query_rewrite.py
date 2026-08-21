@@ -138,6 +138,59 @@ _EXACT_PHONE_RE = re.compile(
     r"(?<!\d)(?:\+|00)?\d[\d\s().-]{7,}\d(?!\d)"
 )
 
+_ADMISSION_PROFILE_FIELD_MARKERS = {
+    "cutoff": ("معدل", "مفتاح القبول", "الحد الادني", "اقل معدل"),
+    "fee": ("رسوم", "سعر", "تكلف"),
+    "requirements": ("شروط", "شرط", "متطلبات"),
+    "link": ("رابط", "بوابه", "صفحه"),
+}
+_STUDY_PLAN_RESOURCE_KEYS = frozenset({
+    "study_plan_url", "study_plan_link", "plan_url", "plan_link",
+})
+
+
+def _is_admission_profile_registration(query: str) -> bool:
+    """Whether ``أسجل`` is scoped by a new-student fact bundle.
+
+    A cutoff/requirements bundle belongs to programme admission, not to
+    semester course registration.  The rule resolves only that lifecycle; it
+    does not select a programme or provide any of the requested values.
+    """
+    norm = normalize_arabic(query)
+    fields = {
+        field_name
+        for field_name, markers in _ADMISSION_PROFILE_FIELD_MARKERS.items()
+        if any(normalize_arabic(marker) in norm for marker in markers)
+    }
+    return bool(
+        len(fields) >= 2
+        and fields.intersection({"cutoff", "requirements"})
+    )
+
+
+def _without_study_plan_resource_lines(chunk: str) -> str:
+    """Hide plan URLs from a request whose exact resource is application."""
+    kept: list[str] = []
+    for raw_line in str(chunk).splitlines():
+        line = raw_line.strip()
+        normalized = normalize_arabic(line)
+        key = ""
+        if ":" in line:
+            key = (
+                line.split(":", 1)[0].strip().lower().replace(" ", "_")
+                .rsplit(".", 1)[-1]
+            )
+        is_plan_resource = bool(
+            key in _STUDY_PLAN_RESOURCE_KEYS
+            or (
+                ("http://" in line.lower() or "https://" in line.lower())
+                and "خطه" in normalized
+            )
+        )
+        if not is_plan_resource:
+            kept.append(raw_line)
+    return "\n".join(kept).strip()
+
 
 def registration_stage(query: str) -> str | None:
     """Resolve colloquial ``أسجل`` without assuming course registration."""
@@ -158,6 +211,8 @@ def registration_stage(query: str) -> str | None:
         for marker in _NEW_STUDENT_REGISTRATION_MARKERS
     ):
         return "new_student_application"
+    if _is_admission_profile_registration(query):
+        return "new_student_application"
     return "ambiguous_registration"
 
 
@@ -172,6 +227,10 @@ def prefer_registration_stage_chunks(
     stage = registration_stage(query)
     if stage not in {"new_student_application", "course_registration"}:
         return list(chunks), False
+    admission_profile = bool(
+        stage == "new_student_application"
+        and _is_admission_profile_registration(query)
+    )
     if stage == "new_student_application":
         asks_payment = any(
             marker in normalize_arabic(query)
@@ -217,12 +276,25 @@ def prefer_registration_stage_chunks(
         has_rejected = any(
             normalize_arabic(marker) in norm_chunk for marker in rejected
         )
-        if has_wanted and not has_rejected:
+        if admission_profile:
+            # Programme fee/cutoff records are lifecycle-neutral and must stay
+            # beside the application record.  Drop only course-only evidence,
+            # and remove study-plan URLs: «رابط التسجيل» cannot be fulfilled
+            # by a neighbouring plan resource from the same programme row.
+            if has_rejected and not has_wanted:
+                continue
+            projected = _without_study_plan_resource_lines(chunk)
+            if projected:
+                kept.append(projected)
+        elif has_wanted and not has_rejected:
             kept.append(chunk)
     # A single strong stage-specific record is preferable to several records
     # from the wrong lifecycle stage.  The markers above are procedural, not
     # generic registration words, so this remains narrower than keyword-only
     # filtering while supporting small or newly published collections.
+    if admission_profile:
+        original = list(chunks)
+        return (kept, kept != original) if kept else (original, False)
     return (kept, True) if kept else (list(chunks), False)
 
 

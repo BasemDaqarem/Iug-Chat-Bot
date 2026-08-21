@@ -1028,9 +1028,14 @@ class IUGChatbot:
         # preferences; it never replaces the online standalone query.
         semantic_query = ""
         if confident_dimension("domain"):
-            plan.preferred_collections = list(
-                semantic.get("preferred_collections") or []
-            )
+            # Collection preferences are soft ordering hints just like record
+            # types.  Preserve code-owned lifecycle/resource preferences when
+            # an assist planner returns an empty list; replacing them made
+            # registration links drift to neighbouring study-plan resources.
+            plan.preferred_collections = list(dict.fromkeys([
+                *(plan.preferred_collections or []),
+                *(semantic.get("preferred_collections") or []),
+            ]))
             # Both lists are soft ordering hints scored by membership, so the
             # union is strictly the stronger signal.  Replacing here dropped the
             # code-owned roster preference — a schema fact, not a guess — every

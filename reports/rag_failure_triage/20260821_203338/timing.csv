@@ -1,0 +1,9 @@
+phase,question_id,environment,trace_id,total_ms,retrieval_ms,semantic_planner_ms,semantic_planner_status,answer_generation_ms,answer_generation_status,embeddingprovider_calls,query_count,cache_hits,cache_misses,reranker_calls,reranker_ms,notes
+before,registration_arabic_bundle,render,e9479bef841b47219af1312870fe8beb,8685,7595,7332,error,790,applied,1,1,0,1,0,0,reasoning_budget_exhausted
+before,registration_architecture_bundle,render,55f28484ea05401e9e50ab64f92efb87,11764,,9974,error,770,applied,1,1,0,1,0,0,reasoning_budget_exhausted; partial phase totals
+before,why_choose_iug,render,1580d662583d4ca2b48bcb18447f6b8d,18691,,16920,error,800,applied,1,1,0,1,0,0,reasoning_budget_exhausted; partial phase totals
+before,explicit_iug_advantages,render,fd246b29410c47e6af42c0711d83fc8b,9223,,7992,error,415,applied,1,1,0,1,0,0,reasoning_budget_exhausted; partial phase totals
+after,registration_arabic_bundle,local,6fadcbf078f9465faaf30466fe871ebf,17330,,,,,,,,,,,HTTP total; grounded answer; detailed timing retained in server RAG_TRACE
+after,registration_architecture_bundle,local,a25dbf7ea11042439c9759b9833c389d,9290,,,,,,,,,,,HTTP total; grounded answer; detailed timing retained in server RAG_TRACE
+after,why_choose_iug,local,8531efbd61aa4d009e5f7e91372121c5,3180,,,,,,,,,,,HTTP total; direct answer without clarification
+after,explicit_iug_advantages,local,6b53a0f31ce14d54ba329f1ea2a060c2,3730,,,,,,,,,,,HTTP total; direct answer without clarification

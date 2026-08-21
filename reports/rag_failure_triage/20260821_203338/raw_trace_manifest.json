@@ -1,0 +1,19 @@
+{
+  "version": "rag-failure-triage-manifest-v1",
+  "repository_revision": "bb76ccb2dd4f4f20f13abc5b84927b1ddb075287",
+  "branch": "bot-enhancement",
+  "before": [
+    {"question_id": "registration_arabic_bundle", "environment": "render", "trace_id": "e9479bef841b47219af1312870fe8beb", "source": "authenticated Render service logs"},
+    {"question_id": "registration_architecture_bundle", "environment": "render", "trace_id": "55f28484ea05401e9e50ab64f92efb87", "source": "authenticated Render service logs"},
+    {"question_id": "why_choose_iug", "environment": "render", "trace_id": "1580d662583d4ca2b48bcb18447f6b8d", "source": "authenticated Render service logs"},
+    {"question_id": "explicit_iug_advantages", "environment": "render", "trace_id": "fd246b29410c47e6af42c0711d83fc8b", "source": "authenticated Render service logs"}
+  ],
+  "after": [
+    {"question_id": "registration_arabic_bundle", "environment": "local", "trace_id": "6fadcbf078f9465faaf30466fe871ebf", "answer_summary": "65% and 18 JOD; no clarification; no study-plan URL presented as registration"},
+    {"question_id": "registration_architecture_bundle", "environment": "local", "trace_id": "a25dbf7ea11042439c9759b9833c389d", "answer_summary": "80% and 28 JOD on first turn; no clarification"},
+    {"question_id": "why_choose_iug", "environment": "local", "trace_id": "8531efbd61aa4d009e5f7e91372121c5", "answer_summary": "evidence-backed overview; no clarification"},
+    {"question_id": "explicit_iug_advantages", "environment": "local", "trace_id": "6b53a0f31ce14d54ba329f1ea2a060c2", "answer_summary": "broad overview; no category clarification"}
+  ],
+  "public_api_note": "The guest response intentionally exposes answer/source/trace_id only. Detailed after-fix timing remains in server RAG_TRACE logs.",
+  "tests": {"full_suite": "463 passed, 1 skipped", "command": "python -m pytest -q"}
+}
