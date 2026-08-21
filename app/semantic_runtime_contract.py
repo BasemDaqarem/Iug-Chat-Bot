@@ -311,7 +311,11 @@ def _apply_general_reference(
                 "source": "current_turn",
             }
             return
-        query = "مميزات الجامعة الإسلامية بغزة وأسباب اختيارها للدراسة"
+        query = (
+            "مميزات الجامعة الإسلامية بغزة ونقاط قوتها وأسباب اختيارها: "
+            "الاعتراف والاعتماد، التصنيف الجامعي، تنوع البرامج والكليات "
+            "والمراكز البحثية، والشراكات الدولية"
+        )
         operation = (
             "list"
             if any(_norm(value) in _norm(question) for value in _ADVANTAGE_MARKERS)

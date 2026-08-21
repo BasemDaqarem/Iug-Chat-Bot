@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from app import name_vocabulary, query_rewrite
+from app.advantage_continuity_contract import (
+    _advantage_evidence_priority,
+    advantage_evidence_denial,
+)
 from app.chatbot import IUGChatbot
 from app.conversation_frame import build_query_plan
+from app.rag_retrieval import search_claims_for_plan
 
 
 @pytest.fixture(autouse=True)
@@ -111,6 +118,8 @@ def test_host_university_advantage_request_is_answerable_without_clarification(
     assert plan.claims[0].canonical_field == "general"
     assert plan.claims[0].answer_type in {"list", "explanation"}
     assert "مميزات الجامعة الإسلامية بغزة" in plan.claims[0].retrieval_query
+    assert "الاعتراف والاعتماد" in plan.claims[0].retrieval_query
+    assert "التصنيف الجامعي" in plan.claims[0].retrieval_query
     assert plan.unresolved_clauses == []
     assert plan.requires_clarification is False
     assert plan.preferred_collections == ["university_profile"]
@@ -221,3 +230,168 @@ def test_semantic_assist_cannot_erase_code_owned_source_preferences():
 
     assert IUGChatbot._apply_semantic_plan_base(plan, frame, semantic) is True
     assert plan.preferred_collections == ["admissions_and_registration"]
+
+
+def _prepared_advantage_batch(count: int = 8) -> dict:
+    return {
+        "retrieval_metadata": {
+            "concept_result_set": {
+                "version": "advantage-evidence-continuity-v1",
+                "concept": "advantages",
+                "current_batch_count": count,
+            }
+        }
+    }
+
+
+def test_nonempty_advantage_batch_rejects_bare_evidence_denial():
+    answer = (
+        "لا توجد في الأدلة المسترجعة قائمة مفصلة بمميزات الجامعة؛ "
+        "راجع الموقع الرسمي."
+    )
+
+    assert advantage_evidence_denial(answer, _prepared_advantage_batch())
+
+
+def test_advantage_evidence_prioritizes_student_decision_factors():
+    ranking = (
+        "[ملف: university_profile]\n"
+        "حلت الجامعة في تصنيف QS العربي في المرتبة 83."
+    )
+    transfer = (
+        "[ملف: admissions_and_registration]\n"
+        "يشترط في التحويل أن تكون الجامعة السابقة معترفاً بها."
+    )
+
+    assert _advantage_evidence_priority(ranking) > (
+        _advantage_evidence_priority(transfer)
+    )
+
+
+def test_soft_source_preference_reserves_a_source_specific_retrieval_wave():
+    calls = []
+    general = ["global-1", "global-2", "global-3"]
+    preferred = ["profile-ranking", "profile-accreditation"]
+
+    class Store:
+        @staticmethod
+        def candidate_metadata_for_chunks(values):
+            return [
+                {
+                    "source": (
+                        "university_profile"
+                        if value.startswith("profile-")
+                        else "other"
+                    )
+                }
+                for value in values
+            ]
+
+    class Bot:
+        _uploaded = Store()
+
+        @staticmethod
+        def _metadata_filter_for_claim(_plan, _claim):
+            return None
+
+        @staticmethod
+        def _search_all_for_question(
+            _query, _limit, allowed_collections, _metadata_filter=None,
+        ):
+            scope = (
+                None
+                if allowed_collections is None
+                else frozenset(allowed_collections)
+            )
+            calls.append(scope)
+            return preferred if scope == frozenset({"university_profile"}) else general
+
+    claim = SimpleNamespace(
+        retrieval_query="مميزات الجامعة",
+        canonical_field="general",
+    )
+    plan = SimpleNamespace(
+        claims=[claim],
+        standalone_query="مميزات الجامعة",
+        preferred_collections=["university_profile"],
+        preferred_record_types=[],
+        semantic_metadata_filters={},
+    )
+
+    values = search_claims_for_plan(Bot(), plan, 5)
+
+    assert calls == [None, frozenset({"university_profile"})]
+    assert values == [
+        "global-1", "global-2", "profile-ranking",
+        "profile-accreditation", "global-3",
+    ]
+
+
+def test_advantage_denial_guard_ignores_empty_batch_and_useful_caveated_list():
+    denial = "لا توجد معلومات عن مميزات الجامعة في الأدلة."
+    useful = (
+        "لا توجد قائمة رسمية موحدة، لكن الأدلة توثق نقاط قوة منها:\n"
+        "- الجامعة معترف بها وعضو في اتحادات جامعية.\n"
+        "- تضم 171 برنامجاً أكاديمياً و33 مركزاً بحثياً."
+    )
+
+    assert not advantage_evidence_denial(denial, _prepared_advantage_batch(0))
+    assert not advantage_evidence_denial(useful, _prepared_advantage_batch())
+
+
+def test_advantage_evidence_denial_triggers_one_llm_retry():
+    bot = IUGChatbot.__new__(IUGChatbot)
+    answers = iter([
+        "لا توجد في الأدلة معلومات مفصلة عن مميزات الجامعة.",
+        "- الجامعة معترف بها وتخضع لإشراف وزارة التعليم.\n"
+        "- تضم 171 برنامجاً أكاديمياً و33 مركزاً علمياً وبحثياً.",
+    ])
+    calls = []
+    bot._build_user_message = lambda *_args, **_kwargs: (
+        "ما مميزات الجامعة الإسلامية؟", None, []
+    )
+    bot._anchor_active_constraints = lambda message, _prepared: message
+
+    def complete(_system, user_message, **_kwargs):
+        calls.append(user_message)
+        return next(answers)
+
+    bot._complete_llm = complete
+    evidence = (
+        "الجامعة الإسلامية مؤسسة أكاديمية مستقلة معترف بها، وتقدم 171 "
+        "برنامجاً أكاديمياً وتضم 33 مركزاً علمياً وبحثياً."
+    )
+    prepared = {
+        "system": "أجب من الدليل فقط:\n" + evidence,
+        "chunks": [evidence],
+        "validation_chunks": [evidence],
+        "excluded": [],
+        "retrieval_metadata": {
+            "conversation_question": "ما مميزات الجامعة الإسلامية؟",
+            "query_plan": {
+                "context_mode": "independent",
+                "requires_clarification": False,
+            },
+            "evidence_map": {
+                "coverage_complete": True,
+                "sufficient": True,
+                "resolved_fields": ["general"],
+                "missing_fields": [],
+                "entity_terms": [],
+                "unresolved_clauses": [],
+            },
+            "semantic_planner_call_count": 0,
+            "live_policy": "indexed",
+            **_prepared_advantage_batch()["retrieval_metadata"],
+        },
+    }
+
+    answer, _vector, metadata = bot._generate_validated_answer_base(
+        prepared, "ما مميزات الجامعة الإسلامية؟", "guest-advantages-test"
+    )
+
+    assert answer.startswith("- الجامعة معترف")
+    assert len(calls) == 2
+    assert "تصحيح إلزامي" in calls[1]
+    assert metadata["answer_check_retry"] is True
+    assert metadata["llm_generation_count"] == 2

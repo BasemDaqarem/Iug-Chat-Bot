@@ -116,6 +116,28 @@ def search_claims_for_plan(
             allowed_collections,
             metadata_filter,
         )
+        reserve_preferred_wave = bool(
+            preferred_collections == {"university_profile"}
+            and len(claims) == 1
+            and getattr(claims[0], "canonical_field", None) == "general"
+        )
+        if reserve_preferred_wave:
+            # A host-university overview preference cannot help if its source
+            # never enters the global top-k window. Reserve one bounded wave
+            # only for that general profile claim. Admission/fee preferences
+            # keep their established route so neighbouring lifecycle records
+            # cannot introduce a false programme-value conflict.
+            preferred_values = self._search_all_for_question(
+                query,
+                limit,
+                set(preferred_collections),
+                metadata_filter,
+            )
+            values = list(dict.fromkeys([
+                *values[:2],
+                *preferred_values,
+                *values[2:],
+            ]))[:limit]
         has_soft_preferences = bool(
             preferred_collections
             or preferred_record_types

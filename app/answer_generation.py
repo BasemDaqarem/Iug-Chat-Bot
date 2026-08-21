@@ -195,6 +195,15 @@ def generate_validated_answer(
         "prior_entities": prior_entities,
     }
     grounding = answer_check.grounding_findings(answer, **grounding_kwargs)
+    from app.advantage_continuity_contract import (
+        advantage_evidence_denial,
+        advantage_evidence_denial_correction,
+    )
+
+    if advantage_evidence_denial(answer, prepared):
+        grounding.append(
+            "advantage_evidence_denial: أنكر وجود مميزات رغم وجود دفعة أدلة"
+        )
     from app.chatbot import last_generation_truncated
 
     answer_truncated = last_generation_truncated()
@@ -204,13 +213,20 @@ def generate_validated_answer(
     self_contradictions = [
         item for item in grounding if item.startswith("self_contradiction:")
     ]
+    advantage_denials = [
+        item
+        for item in grounding
+        if item.startswith("advantage_evidence_denial:")
+    ]
     contradiction_gating = bool(
         self_contradictions and config.SELF_CONTRADICTION_IS_GATING
     )
+    advantage_denial_gating = bool(advantage_denials)
     regeneration_allowed = (
         enforcing
         or config.ANSWER_REGENERATION_ENABLED
         or contradiction_gating
+        or advantage_denial_gating
     )
     generation_count = 1
     regenerated = False
@@ -238,6 +254,10 @@ def generate_validated_answer(
                 )
                 + " — لا تقل إنه غير موثّق. اقرأ سطره في الأدلة وأجب منه، "
                 "وإن كان الناقص حقلاً بعينه فسمِّ الحقل الناقص وحده."
+            ]
+        if advantage_denials:
+            corrections = list(corrections) + [
+                advantage_evidence_denial_correction()
             ]
         if corrections:
             if reset_callback is not None:
@@ -269,15 +289,28 @@ def generate_validated_answer(
                 grounding = answer_check.grounding_findings(
                     answer, **grounding_kwargs
                 )
+                if advantage_evidence_denial(answer, prepared):
+                    grounding.append(
+                        "advantage_evidence_denial: أنكر وجود مميزات رغم "
+                        "وجود دفعة أدلة"
+                    )
                 # أُعيد التوليد: التناقضات الباقية هي وحدها ما يُبوَّب.
                 self_contradictions = [
                     item for item in grounding
                     if item.startswith("self_contradiction:")
                 ]
+                advantage_denials = [
+                    item
+                    for item in grounding
+                    if item.startswith("advantage_evidence_denial:")
+                ]
     resolved_fields = list(evidence_map.get("resolved_fields", []))
     missing_fields = list(evidence_map.get("missing_fields", []))
     plan_metadata = retrieval_metadata.get("query_plan", {})
-    if self_contradictions and contradiction_gating:
+    if (
+        (self_contradictions and contradiction_gating)
+        or advantage_denials
+    ):
         turn_status = sessions_mod.TurnStatus.VALIDATION_FAILURE
     elif answer_truncated:
         # إجابة مبتورة ليست إجابة موثقة: كانت تُسلَّم بحالة VERIFIED.
