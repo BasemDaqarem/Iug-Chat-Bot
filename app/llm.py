@@ -519,7 +519,11 @@ def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = Non
                 raise UpstreamServiceError(
                     f"❌ {provider} رفض الطلب (HTTP {resp.status_code}): "
                     f"{error_detail(resp)}{status_hint(resp.status_code)}",
-                    details={"provider": provider, "status": resp.status_code},
+                    details={
+                        "provider": provider,
+                        "status": resp.status_code,
+                        "category": "http_status",
+                    },
                 )
 
             response_payload = resp.json()
@@ -564,12 +568,20 @@ def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = Non
                 return content.strip()
             raise UpstreamServiceError(
                 f"❌ {provider} لم يُرجع نصاً للإجابة (استُهلكت ميزانية التوليد على التفكير) "
-                "— جرّب صياغة أبسط أو أقصر للسؤال."
+                "— جرّب صياغة أبسط أو أقصر للسؤال.",
+                details={
+                    "provider": provider,
+                    "category": "reasoning_budget_exhausted",
+                },
             )
 
         except requests.exceptions.ConnectionError:
             raise UpstreamServiceError(
-                f"❌ تعذّر الاتصال بـ {provider} — تحقّق من الاتصال بالإنترنت ومن CHAT_API_URL في .env."
+                f"❌ تعذّر الاتصال بـ {provider} — تحقّق من الاتصال بالإنترنت ومن CHAT_API_URL في .env.",
+                details={
+                    "provider": provider,
+                    "category": "connection_error",
+                },
             )
         except requests.exceptions.Timeout:
             if attempt < max_retries:
@@ -578,19 +590,34 @@ def _post_with_retry(headers: dict, payload: dict, max_retries: int | None = Non
                             provider, attempt, max_retries, wait)
                 _sleep(wait)
                 continue
-            raise UpstreamServiceError(f"❌ {provider} استغرق وقتاً طويلاً ولم يستجب — حاول مرة أخرى.")
+            raise UpstreamServiceError(
+                f"❌ {provider} استغرق وقتاً طويلاً ولم يستجب — حاول مرة أخرى.",
+                details={"provider": provider, "category": "timeout"},
+            )
         except _HardRequestDeadlineExceeded:
             # A DNS/total-wall-clock hang is unlikely to heal through another
             # immediate attempt and would leave another worker behind.
             raise UpstreamServiceError(
-                f"❌ {provider} تجاوز المهلة الكلية للاتصال — حاول مرة أخرى."
+                f"❌ {provider} تجاوز المهلة الكلية للاتصال — حاول مرة أخرى.",
+                details={"provider": provider, "category": "hard_deadline"},
             )
         except ChatbotError:
             raise  # our own already-clean domain errors — don't re-wrap
         except Exception as exc:
-            raise UpstreamServiceError(f"❌ خطأ غير متوقّع أثناء مخاطبة {provider}: {exc}")
+            raise UpstreamServiceError(
+                f"❌ خطأ غير متوقّع أثناء مخاطبة {provider}: {exc}",
+                details={
+                    "provider": provider,
+                    "category": "unexpected_exception",
+                },
+            )
 
     raise UpstreamServiceError(
         f"❌ {provider}: تجاوزنا حدّ الطلبات المسموح (429) بعد {max_retries} محاولات. "
-        "انتظر لحظات أو تحقّق من خطة/رصيد مزوّد المحادثة."
+        "انتظر لحظات أو تحقّق من خطة/رصيد مزوّد المحادثة.",
+        details={
+            "provider": provider,
+            "status": 429,
+            "category": "rate_limit_exhausted",
+        },
     )

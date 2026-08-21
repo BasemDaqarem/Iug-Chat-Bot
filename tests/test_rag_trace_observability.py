@@ -15,6 +15,7 @@ def test_llm_timing_preserves_safe_error_type_for_each_component():
             "error_type": "UpstreamServiceError",
             "error_cause_type": "ReadTimeout",
             "upstream_status": 504,
+            "upstream_error_category": "timeout",
         }],
         retrieval_latency_ms=8000,
         total_latency_ms=9000,
@@ -28,6 +29,8 @@ def test_llm_timing_preserves_safe_error_type_for_each_component():
     assert component["error_cause_types"] == ["ReadTimeout"]
     assert component["upstream_status"] == 504
     assert component["upstream_statuses"] == [504]
+    assert component["upstream_error_category"] == "timeout"
+    assert component["upstream_error_categories"] == ["timeout"]
 
 
 def test_trace_summary_exposes_planner_error_type_without_prompt_text():

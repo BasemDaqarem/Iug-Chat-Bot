@@ -571,6 +571,22 @@ class IUGChatbot:
             )
             if not isinstance(upstream_status, int):
                 upstream_status = None
+            upstream_error_category = (
+                error_details.get("category")
+                if isinstance(error_details, dict)
+                else None
+            )
+            allowed_error_categories = {
+                "connection_error",
+                "hard_deadline",
+                "http_status",
+                "rate_limit_exhausted",
+                "reasoning_budget_exhausted",
+                "timeout",
+                "unexpected_exception",
+            }
+            if upstream_error_category not in allowed_error_categories:
+                upstream_error_category = None
             error_cause = exc.__cause__ or exc.__context__
             retrieval.record_trace({
                 "scope": "llm_completion",
@@ -584,6 +600,7 @@ class IUGChatbot:
                     type(error_cause).__name__ if error_cause else None
                 ),
                 "upstream_status": upstream_status,
+                "upstream_error_category": upstream_error_category,
                 "max_tokens": max_tokens or config.LLM_MAX_TOKENS,
                 "model": model or config.CHAT_API_MODEL,
                 "reasoning_effort": (
