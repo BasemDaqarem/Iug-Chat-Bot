@@ -1,9 +1,12 @@
 import json
 from pathlib import Path
+import time
 
 import pytest
 
+from app import chatbot as chatbot_module
 from app import name_vocabulary, query_rewrite
+from app.api import deps as _production_installers  # noqa: F401
 from app.rag_context import pack_claim_context
 
 _pack_claim_context = pack_claim_context
@@ -301,3 +304,143 @@ def test_exact_lookup_keeps_missing_ai_link_separate_from_smart_systems(
     assert len(evidence) == 1
     assert "هندسة الذكاء الاصطناعي" in evidence[0]
     assert "https://tinyurl.com/28frfpoa" not in evidence[0]
+
+
+def _fresh_turn(user, *, planning=None):
+    turn = {
+        "user": user,
+        "assistant": "جواب سابق غير موثوق كدليل",
+        "at": time.time(),
+        "status": "grounded",
+    }
+    if planning:
+        turn["planning"] = planning
+    return turn
+
+
+def _independent_entityless_link_reading(question):
+    return {
+        "status": "applied",
+        "decision": "planned",
+        "scope": "university",
+        "answer_mode": "rag",
+        "context_mode": "independent",
+        "operation": "lookup",
+        "reference_target": "none",
+        "reference_confidence": 0.0,
+        "program_granularity": "unspecified",
+        "domains": ["contacts"],
+        "requested_fields": ["link"],
+        "entities": {},
+        "claims": [{
+            "surface_text": question,
+            "canonical_field": "link",
+            "entity": None,
+            "answer_type": "exact_link",
+            "refined_query": question,
+            "confidence": 0.99,
+        }],
+        "standalone_query": question,
+        "metadata_filters": {},
+        "preferred_collections": [],
+        "preferred_record_types": [],
+        "expected_answer_type": "exact_link",
+        "needs_clarification": False,
+        "unresolved_clauses": [],
+        "clarification_question": "",
+        "confidence": 0.99,
+    }
+
+
+def test_plan_reference_binds_corpus_program_even_without_definite_articles(
+    academic_records,
+):
+    name_vocabulary.install(name_vocabulary.build(academic_records))
+    history = [_fresh_turn("بكالوريوس لغة عربية")]
+
+    frame, plan = build_query_plan("رابط خطتها؟", history)
+
+    assert frame.reference == "اللغة العربية"
+    assert plan.context_mode == "followup"
+    assert plan.entities["program"] == "اللغة العربية"
+    assert [(claim.canonical_field, claim.entity) for claim in plan.claims] == [
+        ("link", "اللغة العربية"),
+    ]
+    assert plan.claims[0].resource_type == "study_plan"
+    assert plan.claims[0].entity_kind == "program"
+    assert plan.requires_clarification is False
+
+
+def test_semantic_independent_reading_cannot_erase_validated_plan_reference(
+    academic_records,
+):
+    name_vocabulary.install(name_vocabulary.build(academic_records))
+    question = "رابط خطتها؟"
+    planning = {
+        "context_mode": "independent",
+        "domains": ["programs"],
+        "requested_fields": ["programs"],
+        "entity_candidates": ["اللغة العربية"],
+        "claims": [{
+            "canonical_field": "programs",
+            "entity": "اللغة العربية",
+        }],
+        "source": "semantic",
+    }
+    history = [_fresh_turn("بكالوريوس لغة عربية", planning=planning)]
+    frame, plan = build_query_plan(question, history)
+    recent_dialogue = [{
+        "role": "user",
+        "text": "بكالوريوس لغة عربية",
+        "planning_summary": planning,
+    }]
+
+    semantic = chatbot_module.run_semantic_planner(
+        question=question,
+        deterministic_plan=plan.as_metadata(),
+        recent_user_turns=["بكالوريوس لغة عربية"],
+        recent_dialogue=recent_dialogue,
+        completion=lambda *_args, **_kwargs: json.dumps(
+            _independent_entityless_link_reading(question),
+            ensure_ascii=False,
+        ),
+    )
+    chatbot_module.IUGChatbot._apply_semantic_plan(plan, frame, semantic)
+
+    assert semantic["context_mode"] == "followup"
+    assert semantic["entities"]["program"] == "اللغة العربية"
+    assert semantic["semantic_slot_contract"]["study_plan_link"][
+        "reference_source"
+    ] == "validated_deterministic_plan"
+    assert plan.context_mode == "followup"
+    assert plan.entities["program"] == "اللغة العربية"
+    assert plan.claims[0].entity == "اللغة العربية"
+    assert plan.claims[0].resource_type == "study_plan"
+
+
+@pytest.mark.parametrize("question", ["رابط ح", "رابط خ"])
+def test_incomplete_link_subject_requires_clarification_instead_of_retrieval(
+    academic_records, question,
+):
+    name_vocabulary.install(name_vocabulary.build(academic_records))
+    history = [_fresh_turn("رابط خطة هندسة الحاسوب؟")]
+
+    frame, plan = build_query_plan(question, history)
+
+    assert frame.ambiguous is True
+    assert plan.requires_clarification is True
+    assert plan.claims == []
+    assert plan.unresolved_clauses == [question]
+    assert "program" not in plan.entities
+
+
+def test_short_but_canonical_link_subject_is_not_treated_as_incomplete(
+    academic_records,
+):
+    name_vocabulary.install(name_vocabulary.build(academic_records))
+
+    _frame, plan = build_query_plan("رابط IT", [])
+
+    assert plan.requires_clarification is False
+    assert len(plan.claims) == 1
+    assert plan.claims[0].canonical_field == "link"

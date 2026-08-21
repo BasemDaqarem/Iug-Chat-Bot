@@ -1,0 +1,28 @@
+{
+  "timestamp_utc": "2026-08-21T16:11:00Z",
+  "repository_revision": "5e6857fa8486bc2ecafb1772585b047ea7e62674",
+  "service_id": "srv-d9r21g710e5c73ah1irg",
+  "index_version": "df202d5024f53346747419b1dfc901567199e2693af127a1c8b9833f147363e4",
+  "vector_backend": "qdrant",
+  "corpus_sources": [
+    "exports/academic_programs.json",
+    "data/الدرجات والدراسات العليا والمنح - القوائم الكاملة.json"
+  ],
+  "traces": [
+    {"trace_id":"2214888ad22e493ba4626b96d4a70f4d","question_hash":"94ab1d13bf3e2087d6af5fefbc609501f05fa7b496d4d49ae532c7bc38951959","role":"original_language_plan_pronoun"},
+    {"trace_id":"219943fff1a34a61af721d809f14e153","question_hash":"94ab1d13bf3e2087d6af5fefbc609501f05fa7b496d4d49ae532c7bc38951959","role":"reproduction_language_plan_pronoun"},
+    {"trace_id":"1aafb86fb924400d914e82e81092830f","question_hash":"9e344cbc7a93802d66c5697bcdd31bace689ff8743a5901d3d5cd10341326820","role":"original_computer_plan_fragment"},
+    {"trace_id":"a89e084e87d84078a22167a770aa6772","question_hash":"9e344cbc7a93802d66c5697bcdd31bace689ff8743a5901d3d5cd10341326820","role":"reproduction_computer_plan_fragment"},
+    {"trace_id":"b57244b94b174105823e9b8b7a77a24f","role":"explicit_computer_plan_success"},
+    {"trace_id":"4b55afa0a016452695498c0da689adbf","role":"explicit_language_plan_success"}
+  ],
+  "aggregate_windows": [
+    {"window":"2026-08-21T15:51:20Z/current","trace_count":12,"planner_calls":12,"planner_errors":9,"avg_planner_ms":7411},
+    {"window":"2026-08-14","trace_count":32,"planner_calls":32,"planner_errors":0,"avg_planner_ms":1354}
+  ],
+  "missing_evidence": [
+    "semantic planner component error_type is not emitted in aggregate RAG_TRACE",
+    "OpenRouter selected provider endpoint is not emitted",
+    "no repository-wide latency SLO baseline"
+  ]
+}

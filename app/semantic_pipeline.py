@@ -169,6 +169,7 @@ def _run_stages(
             question=question,
             raw_model=raw_model,
             recent_dialogue=recent_dialogue,
+            deterministic_plan=deterministic_plan,
         )
 
     if "comparison" in components:

@@ -120,6 +120,7 @@ def timing_breakdown(
             "error_count": 0,
             "statuses": [],
             "models": [],
+            "error_types": [],
         })
         item["calls"] += 1
         item["total_ms"] += event_ms(event)
@@ -128,12 +129,22 @@ def timing_breakdown(
             item["statuses"].append(event.get("status"))
         if event.get("model") not in item["models"]:
             item["models"].append(event.get("model"))
+        if (
+            event.get("error_type")
+            and event.get("error_type") not in item["error_types"]
+        ):
+            item["error_types"].append(event.get("error_type"))
     for item in llm_components.values():
         item["status"] = (
             item["statuses"][0] if len(item["statuses"]) == 1 else "mixed"
         )
         item["model"] = (
             item["models"][0] if len(item["models"]) == 1 else "mixed"
+        )
+        item["error_type"] = (
+            item["error_types"][0]
+            if len(item["error_types"]) == 1
+            else "mixed" if item["error_types"] else None
         )
 
     phase_external = by_phase(external_events)
@@ -407,6 +418,9 @@ def build_trace_summary(
         "semantic_planner_model": prepared_metadata.get(
             "semantic_planner", {}
         ).get("model"),
+        "semantic_planner_error_type": prepared_metadata.get(
+            "semantic_planner", {}
+        ).get("error_type"),
         "semantic_planner_mode": prepared_metadata.get(
             "semantic_planner_mode"
         ),

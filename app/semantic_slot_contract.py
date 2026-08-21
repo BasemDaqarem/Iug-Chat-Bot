@@ -370,6 +370,7 @@ def _record_semantic_override(
 
 def _enforce_study_plan_link_semantics(
     semantic: dict[str, Any], *, question: str,
+    deterministic_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Keep an academic plan resource as a link claim, not an entity field.
 
@@ -381,9 +382,32 @@ def _enforce_study_plan_link_semantics(
     """
     entities = _semantic_entities(semantic)
     semantic_program = _bounded(entities.get("program"), 240) or None
+    deterministic = (
+        dict(deterministic_plan)
+        if isinstance(deterministic_plan, dict) else {}
+    )
+    deterministic_entities = (
+        dict(deterministic.get("entities") or {})
+        if isinstance(deterministic.get("entities"), dict) else {}
+    )
+    deterministic_program = _bounded(
+        deterministic_entities.get("program"), 240,
+    ) or next((
+        _bounded(item.get("entity"), 240)
+        for item in (deterministic.get("claims") or [])
+        if isinstance(item, dict)
+        and item.get("canonical_field") == "link"
+        and item.get("resource_type") == "study_plan"
+        and item.get("entity_kind") == "program"
+        and item.get("entity")
+    ), None)
+    if deterministic_program:
+        deterministic_program = name_vocabulary.installed().official_name_as(
+            deterministic_program, "program",
+        )
     resource_reference = bool(
         query_rewrite.is_study_plan_reference(question)
-        and semantic_program
+        and (semantic_program or deterministic_program)
     )
     if not (
         query_rewrite.is_academic_study_plan_request(question)
@@ -447,6 +471,7 @@ def _enforce_study_plan_link_semantics(
         confidence = 1.0
     bound_program = (
         program
+        or deterministic_program
         or semantic_program
         or _bounded(link_template.get("entity"), 240)
         or existing_program
@@ -514,13 +539,24 @@ def _enforce_study_plan_link_semantics(
         before = semantic.get(field)
         if before == value:
             continue
+        reference_bound = bool(
+            deterministic_program
+            and query_rewrite.is_study_plan_reference(question)
+        )
         _record_semantic_override(
             semantic,
             field=field,
             before=before,
             after=value,
-            source="corpus_validation",
-            reason="validated_academic_plan_resource_intent",
+            source=(
+                "validated_active_reference"
+                if reference_bound else "corpus_validation"
+            ),
+            reason=(
+                "validated_recent_program_plan_reference"
+                if reference_bound
+                else "validated_academic_plan_resource_intent"
+            ),
             applied=True,
         )
         semantic[field] = value
@@ -546,6 +582,10 @@ def _enforce_study_plan_link_semantics(
         "program": bound_program,
         "resource_type": "study_plan",
         "entity_kind": entity_kind,
+        "reference_source": (
+            "validated_deterministic_plan"
+            if deterministic_program else None
+        ),
     }
 
 
@@ -2034,6 +2074,7 @@ def _set_subject_role(
 def reconcile_semantic_slots(
     semantic: dict[str, Any], *, question: str,
     raw_model: dict[str, Any] | None = None, recent_dialogue: Any = None,
+    deterministic_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(semantic, dict) or semantic.get("status") != "applied":
         return semantic
@@ -2041,7 +2082,9 @@ def reconcile_semantic_slots(
         semantic, raw_model=raw_model or {}, question=question,
     )
     study_plan_link_contract = _enforce_study_plan_link_semantics(
-        semantic, question=question,
+        semantic,
+        question=question,
+        deterministic_plan=deterministic_plan,
     )
     closure_applied = bool(field_authority.get("closure_applied"))
     _strip_invalid_history_academic_anchor(semantic)

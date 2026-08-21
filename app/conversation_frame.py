@@ -894,6 +894,125 @@ def _latest_academic_anchor(history: list) -> str | None:
     return None
 
 
+def _unique_program_in_user_text(
+    text: str, *, degree_level: str | None,
+) -> str | None:
+    """Resolve exactly one corpus programme from user-authored wording.
+
+    The ordinary recogniser deliberately requires a stored spelling to occur
+    verbatim.  Conversation turns often omit Arabic definite articles
+    (``لغة عربية`` for ``اللغة العربية``), so a later resource reference used
+    to lose an otherwise explicit programme.  Enumerating bounded token spans
+    through the vocabulary's scoped *unique* resolver preserves that safety:
+    no programme is accepted unless one and only one corpus record matches.
+    """
+    value = str(text or "").strip()
+    if not value:
+        return None
+    degree = (
+        query_rewrite.detect_degree_level(value)
+        or degree_level
+        or "bachelor"
+    )
+    vocabulary = name_vocabulary.installed()
+    direct = (
+        query_rewrite.resolve_study_plan_program(
+            value, degree_level=degree,
+        )
+        or vocabulary.official_name_in_as(value, "program")
+    )
+    if direct:
+        return direct
+
+    tokens = tokenize(value)[:16]
+    matches: list[str] = []
+    for width in range(1, min(6, len(tokens)) + 1):
+        for start in range(0, len(tokens) - width + 1):
+            surface = " ".join(tokens[start:start + width])
+            candidate = vocabulary.unique_program_in_scope(
+                surface,
+                faculty=None,
+                degree=degree,
+            )
+            if candidate and candidate not in matches:
+                matches.append(candidate)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _latest_validated_program_anchor(
+    history: list, *, degree_level: str | None,
+) -> str | None:
+    """Return the latest typed programme state without reading assistant facts."""
+    vocabulary = name_vocabulary.installed()
+    for turn in reversed((history or [])[-5:]):
+        if not isinstance(turn, dict) or not is_fresh(turn):
+            continue
+        user_text = str(turn.get("user") or "").strip()
+        if not user_text:
+            continue
+
+        current = _unique_program_in_user_text(
+            user_text, degree_level=degree_level,
+        )
+        if current:
+            return current
+
+        summary = turn.get("planning")
+        if not isinstance(summary, dict) or not summary:
+            summary = turn.get("planning_summary")
+        if isinstance(summary, dict) and summary.get("source") == "semantic":
+            values = [
+                str(value).strip()
+                for value in (summary.get("entity_candidates") or [])
+                if str(value or "").strip()
+            ]
+            values.extend(
+                str(item.get("entity") or "").strip()
+                for item in (summary.get("claims") or [])
+                if isinstance(item, dict)
+                and str(item.get("entity") or "").strip()
+            )
+            canonical = list(dict.fromkeys(
+                official
+                for value in values
+                if (official := vocabulary.official_name_as(value, "program"))
+            ))
+            if len(canonical) == 1:
+                return canonical[0]
+            if len(canonical) > 1:
+                return None
+
+        # A referential bridge may carry an older typed state; a new
+        # self-contained user topic is a hard barrier against stale history.
+        if not query_rewrite.needs_history_context(user_text):
+            break
+    return None
+
+
+_LINK_FRAGMENT_NOISE = frozenset({
+    "رابط", "الرابط", "لينك", "اللينك", "لو سمحت", "ممكن",
+    "بدي", "اريد", "اعطني", "اعطيني", "هات", "وين", "اين",
+})
+
+
+def _is_incomplete_link_fragment(question: str) -> bool:
+    """Detect a visibly unfinished link subject without guessing its target."""
+    if "link" not in explicit_requested_fields(question):
+        return False
+    vocabulary = name_vocabulary.installed()
+    if vocabulary.official_name_in(question):
+        return False
+    residual: list[str] = []
+    for raw in tokenize(question):
+        token = normalize_arabic(raw)
+        if token.startswith("و") and token[1:] in _LINK_FRAGMENT_NOISE:
+            token = token[1:]
+        if token in _LINK_FRAGMENT_NOISE or token in _INTERROGATIVE_TOKENS:
+            continue
+        residual.append(token)
+    return bool(residual) and all(len(token) <= 2 for token in residual)
+
+
 def _academic_entity_phrase(text: str | None) -> str | None:
     if not text:
         return None
@@ -1744,6 +1863,40 @@ def build_query_plan(
         frame,
         retrieval_context=seed,
     )
+    validated_reference_program = None
+    if (
+        query_rewrite.is_study_plan_reference(planning_question)
+        and any(claim.canonical_field == "link" for claim in claims)
+    ):
+        validated_reference_program = _latest_validated_program_anchor(
+            contextual_history,
+            degree_level=frame.degree_level or "bachelor",
+        )
+        if validated_reference_program:
+            frame.reference = validated_reference_program
+            frame.active_topic = validated_reference_program
+            standalone_base = f"رابط خطة {validated_reference_program}"
+            standalone = query_rewrite.add_canonical_terms(standalone_base)
+            for claim in claims:
+                if claim.canonical_field != "link":
+                    continue
+                claim.entity = validated_reference_program
+                claim.resource_type = "study_plan"
+                claim.entity_kind = "program"
+                claim.resolution_source = "validated_active_reference"
+                claim.scope["degree_level"] = frame.degree_level or "bachelor"
+        else:
+            # A possessive plan expression is a reference, never a programme
+            # name.  Without a validated user-authored anchor, retrieval must
+            # not select an arbitrary programme URL.
+            claims = []
+            unresolved_clauses = [question.strip()]
+    if _is_incomplete_link_fragment(planning_question):
+        # Current-turn text has priority over history.  A one/two-character
+        # unfinished subject is not enough to replace or confirm the previous
+        # resource, so preserve it as genuine ambiguity.
+        claims = []
+        unresolved_clauses = [question.strip()]
     # غموض «التسجيل» (فصلي أم التحاق طالب جديد؟) يهم الأسئلة الإجرائية
     # وحدها؛ سؤال «متى فتح التسجيل؟» موعدٌ يجيب عنه التقويم أياً كانت
     # المرحلة، وكان تعميم البوابة يمسح ادعاءَي تاريخ صحيحين ويستوضح عبثاً.
@@ -1916,20 +2069,23 @@ def build_query_plan(
         if any(claim.time_state == "live" for claim in claims)
         else "indexed"
     )
+    plan_entities = {
+        "degree_level": frame.degree_level,
+        "branch": frame.branch,
+        "rate": frame.rate,
+        "rate_type": frame.rate_type,
+        "transfer_scope": frame.transfer_scope,
+        "topic": frame.active_topic,
+    }
+    if validated_reference_program:
+        plan_entities["program"] = validated_reference_program
     plan = QueryPlan(
         original_question=question,
         standalone_query=standalone,
         context_mode=frame.context_mode,
         intent=frame.intent,
         domains=frame.domains,
-        entities={
-            "degree_level": frame.degree_level,
-            "branch": frame.branch,
-            "rate": frame.rate,
-            "rate_type": frame.rate_type,
-            "transfer_scope": frame.transfer_scope,
-            "topic": frame.active_topic,
-        },
+        entities=plan_entities,
         expected_answer_type=expected,
         is_followup=frame.followup,
         is_ambiguous=frame.ambiguous,

@@ -1,0 +1,5 @@
+question_id,trace_id,run_kind,total_ms,retrieval_ms,answer_pipeline_ms,external_ms,local_ms,embeddingprovider_calls,query_count,cache_hits,cache_misses,reranker_calls,reranker_ms,reranker_errors,planner_calls,planner_ms,planner_errors,answer_calls,answer_ms,answer_errors
+language_plan_pronoun,2214888ad22e493ba4626b96d4a70f4d,original,13176,11981,1195,9738,3438,3,3,0,3,0,0,0,1,8052,0,1,,0
+language_plan_pronoun,219943fff1a34a61af721d809f14e153,reproduction,14881,13486,1395,10216,4665,4,4,0,4,1,1063,0,1,7056,1,1,884,0
+computer_plan_partial_fragment,1aafb86fb924400d914e82e81092830f,original,11365,9566,1799,9009,2356,2,2,0,2,0,0,0,1,7160,1,1,1250,0
+computer_plan_partial_fragment,a89e084e87d84078a22167a770aa6772,reproduction,18115,16825,1290,13274,4841,4,4,0,4,2,2278,0,1,8861,1,1,890,0
