@@ -248,13 +248,39 @@ def _has_reference_expression(question: str) -> bool:
     )
 
 
+_RATE_UNIT_MARKERS = ("ساع", "فصل", "مساق", "مواد", "ماده", "مقرر", "شهر")
+_PERCENT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*(?:%|٪|في\s+المئة)")
+
+
 def _explicit_rate(question: str) -> float | None:
+    """النسبة المذكورة صراحةً في دور المستخدم الحالي.
+
+    الثابت: الرقم لا يصبح «معدلاً» لمجرد أن كلمة معدل وردت في مكانٍ ما من
+    السؤال (ثبت حياً 2026-08-22: «أنهيت 34 ساعة بمعدل تراكمي 85%» قُرئت
+    rate=34 لأن 34 أول رقم ضمن [0,100]). الترتيب:
+      1) رقم مُلاصق لعلامة نسبة (%/٪/في المئة) — أقوى قرينة.
+      2) رقم يجاور لفظ معدل/نسب/تراكمي في نافذته القريبة.
+      3) ويُستبعد أي رقم اتصلت به وحدة عدّ (ساعات/فصول/مساقات…).
+    وإلا None — تاركاً القراءة للطبقة الدلالية بدل تخمين حتمي خاطئ.
+    """
     text = _norm(question)
     if "%" not in str(question) and "معدل" not in text and "نسب" not in text:
         return None
-    for match in _NUMBER_RE.finditer(text):
+    for match in _PERCENT_RE.finditer(text):
         value = float(match.group(1))
         if 0 <= value <= 100:
+            return value
+    for match in _NUMBER_RE.finditer(text):
+        value = float(match.group(1))
+        if not 0 <= value <= 100:
+            continue
+        # وحدة العدّ تُفحص في ما بعد الرقم مباشرةً حصراً: «34 ساعة» وحدةٌ
+        # ملاصقة، بينما «مواد ومعدلي 80» وحدتها بعيدة عن 80 ولا تنفيه.
+        after = text[match.end():match.end() + 8]
+        if any(marker in after for marker in _RATE_UNIT_MARKERS):
+            continue
+        before = text[max(0, match.start() - 24):match.start()]
+        if "معدل" in before or "نسب" in before or "تراكمي" in before:
             return value
     return None
 

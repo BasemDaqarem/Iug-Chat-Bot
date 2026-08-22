@@ -83,14 +83,19 @@ def test_a_single_authoritative_record_still_gets_the_whole_budget():
 
 # ── B1 — الاستيضاح يمحو مرتكزات الاسترجاع ────────────────────────────────
 
-def _clarification_plan():
+def _clarification_plan(with_claim: bool = True):
+    """خطة استيضاح؛ with_claim=False يمثل التوضيحَ المشروعَ بالإحالة
+    المرجعية وحدها (لا ادعاء ملموس) وفق سياسة كفّ الاستيضاح غير المبرر
+    (قرار مالك النظام 2026-08-22)."""
     claim = SimpleNamespace(canonical_field="fee", entity="الطب البشري")
     plan = SimpleNamespace(
         requires_clarification=False,
         is_ambiguous=False,
-        claims=[claim],
-        entities={"program": "الطب البشري"},
-        semantic_metadata_filters={"program": "الطب البشري"},
+        claims=[claim] if with_claim else [],
+        entities={"program": "الطب البشري"} if with_claim else {},
+        semantic_metadata_filters=(
+            {"program": "الطب البشري"} if with_claim else {}
+        ),
         clarification_anchors={},
     )
     frame = SimpleNamespace(reference="الطب البشري", ambiguous=False)
@@ -98,9 +103,10 @@ def _clarification_plan():
 
 
 def test_clarification_keeps_a_searchable_anchor_so_retrieval_still_runs():
-    """قبل الإصلاح: مسح claims/entities/reference يجعل الاسترجاع فارغاً
-    بالبناء، فيصل سؤال الاستيضاح للموديل بصفر أدلة."""
-    plan, frame = _clarification_plan()
+    """في التوضيح المشروع (إحالة مرجعية بلا ادعاء ملموس): مسح
+    claims/entities/reference يجعل الاسترجاع فارغاً بالبناء، لذا تُحفظ
+    اللقطة للبوابة وحدها ويبقى ثمة مرتكز بحثي."""
+    plan, frame = _clarification_plan(with_claim=False)
     semantic = {
         "decision": "clarify",
         "needs_clarification": True,
@@ -110,20 +116,19 @@ def test_clarification_keeps_a_searchable_anchor_so_retrieval_still_runs():
     _propagate_clarification(plan, frame, semantic)
 
     assert plan.requires_clarification is True
-    assert plan.claims == [], "المطالبات تبقى ممسوحة: لا إثبات على حلّ الالتباس"
+    assert plan.claims == []
     assert has_searchable_anchor(plan, frame) is True
     snapshot = semantic["semantic_runtime_contract"][
         "clarification_anchor_snapshot"
     ]
     assert snapshot["preserved_for_retrieval"] is True
-    assert snapshot["claim_count"] == 1
 
 
 def test_anchor_preservation_flag_restores_the_pre_fix_empty_retrieval(
     monkeypatch,
 ):
     monkeypatch.setattr(config, "CLARIFICATION_KEEPS_RETRIEVAL_ANCHORS", False)
-    plan, frame = _clarification_plan()
+    plan, frame = _clarification_plan(with_claim=False)
     semantic = {
         "decision": "clarify",
         "needs_clarification": True,
@@ -160,7 +165,7 @@ def test_low_confidence_clarification_defers_to_the_deterministic_reading():
 
 def test_absent_confidence_is_not_treated_as_low_confidence():
     """غياب الرقم ليس ثقةً منخفضة: كل مسار لا يعلن ثقة يبقى كما كان."""
-    plan, frame = _clarification_plan()
+    plan, frame = _clarification_plan(with_claim=False)
     semantic = {
         "decision": "clarify",
         "needs_clarification": True,

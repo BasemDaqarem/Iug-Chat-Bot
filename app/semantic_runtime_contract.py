@@ -1934,6 +1934,65 @@ def _propagate_clarification(plan: Any, frame: Any, semantic: dict[str, Any]) ->
             "proof": dict(proof),
         }
         return
+    # ثابت التوضيح عالي الكلفة (قرار مالك النظام 2026-08-22): الاستيضاح
+    # يُطلق فقط عند غموض ملموس. ذراعان لكفّ الطلب هنا في المالك الحقيقي
+    # (بعد كل بوابات الثقة السابقة):
+    #   1) ادعاءات ملموسة قابلة للبحث ولا جملة غير محلولة — لا ما يُستوضح
+    #      عنه؛ يمضي الدور إلى الاسترجاع والإجابة من الأدلة.
+    #   2) نطاق خارج-الجامعة عام بلا أي ادعاء أو جملة — لا علاقة له بالجامعة
+    #      أصلاً؛ يُدار عبر المسار الطبيعي حيث يصوغ LLMُ الإجابة/التحوّط
+    #      بنفسه (ثبت حياً L3-13: «شو رأيك بالوضع السياسي؟» وُجه باستيضاحٍ
+      #      انفتح على مقال سياسي).
+    claims_now = list(getattr(plan, "claims", None) or [])
+    unresolved_now = list(getattr(plan, "unresolved_clauses", None) or [])
+    # جمل الالتباس قد تأتي من المخطِّط نفسه داخل semantic وليس في الخطة
+    # فقط — وهي قرينة الغموض الحقيقية الأولى؛ كلاهما يمنع الكفّ.
+    raw_semantic_unresolved = semantic.get("unresolved_clauses")
+    semantic_unresolved = (
+        [str(x) for x in raw_semantic_unresolved]
+        if isinstance(raw_semantic_unresolved, list) else []
+    )
+    all_unresolved = unresolved_now + [
+        x for x in semantic_unresolved if x.strip()
+    ]
+    has_concrete_claim = any(
+        str(getattr(c, "entity", "") or "").strip()
+        or str(getattr(c, "retrieval_query", "") or "").strip()
+        for c in claims_now
+    )
+    suppress_reason = None
+    if claims_now and has_concrete_claim and not all_unresolved:
+        suppress_reason = "concrete_claims_no_unresolved"
+    elif (
+        str(semantic.get("scope") or "") == "outside_university"
+        and not claims_now
+        and not unresolved_now
+        and (semantic.get("domains") or ["general"]) == ["general"]
+    ):
+        suppress_reason = "outside_scope_general_no_anchor"
+    if suppress_reason:
+        runtime["clarification_not_propagated"] = {
+            "reason": suppress_reason,
+            "claim_count": len(claims_now),
+        }
+        # التطبيق صريح هنا: المسجّل يوثّق فقط، والقرار ملك لهذا الموقع.
+        if hasattr(plan, "requires_clarification"):
+            plan.requires_clarification = False
+        if hasattr(plan, "is_ambiguous"):
+            plan.is_ambiguous = False
+        _record_semantic_override(
+            semantic,
+            field="requires_clarification",
+            before=True,
+            after=False,
+            source="clarification_requires_evidence_gap",
+            reason=(
+                "model asked clarification while the plan carries no genuine "
+                f"ambiguity anchor ({suppress_reason})"
+            ),
+            applied=True,
+        )
+        return
     anchors = _snapshot_clarification_anchors(plan, frame)
     if hasattr(plan, "requires_clarification"):
         plan.requires_clarification = True

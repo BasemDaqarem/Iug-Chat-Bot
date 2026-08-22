@@ -65,6 +65,7 @@ from app.rag_architecture import (
 )
 from app.semantic_rag import (
     direct_answer_decision as _direct_answer_decision_base,
+    out_of_scope_boundary_requested,
     ground_semantic_entities,
     merge_planning_summary as _merge_planning_summary_base,
     planner_execution_policy,
@@ -120,6 +121,24 @@ def direct_answer_decision(*args, **kwargs):
 
 
 direct_answer_decision._explicit_runtime_guard = True
+
+
+def _clarification_lacks_anchor(plan) -> bool:
+    """هل طلبُ التوضيح بلا غموض ملموس؟
+
+    الغموض الملموس = جملة/مرجع غير محلول في الخطة. إن لم توجد مثل هذه
+    الجمل وكانت كل الادعاءات قابلة للبحث (لكل ادعاء كيانٌ أو استعلام
+    استرجاع)، فلا ما يُستوضح عنه: يُكفّ الطلب ويمضي الدور إلى الاسترجاع.
+    نقيةٌ عمداً لتُختبر وحدةً دون أي بنية شبكية.
+    """
+    if getattr(plan, "unresolved_clauses", None) or []:
+        return False
+    claims = getattr(plan, "claims", None) or []
+    return bool(claims) and all(
+        str(getattr(claim, "entity", "") or "").strip()
+        or str(getattr(claim, "retrieval_query", "") or "").strip()
+        for claim in claims
+    )
 
 
 
@@ -1338,7 +1357,27 @@ class IUGChatbot:
             plan.expected_answer_type = "list"
         elif operation == "count":
             plan.expected_answer_type = "number"
+        # ثابت التوضيح عالي الكلفة (قرار مالك النظام 2026-08-22): الاستيضاح
+        # يُطلق فقط عند غموض ملموس. حين يطلب المخطِّط توضيحاً بينما الخطة
+        # تحمل ادعاءاتٍ قابلة للبحث (كلٌّ منها بكيان أو باستعلام استرجاع)
+        # ولا توجد أي جملة/مرجع غير محلول، فالغموض ليس ملموساً: يُكفّ
+        # الطلب ويُسجل سببه، ويمضي الدور إلى الاسترجاع والإجابة من الأدلة.
+        # ثبت حياً L3-01: «طالب آداب 15 ساعة كم بكلف الفصل؟» وُجه بسؤال
+        # توضيح رغم اكتمال الادعاء. تبقى الجمل غير المحلولة بلا ادعاءاتٍ
+        # ملموسة تخوض التوضيح كما هي.
         if (
+            semantic.get("needs_clarification")
+            and plan.requires_clarification
+            and _clarification_lacks_anchor(plan)
+        ):
+            plan.requires_clarification = False
+            runtime = semantic.get("semantic_runtime_contract")
+            if isinstance(runtime, dict):
+                runtime["clarification_not_propagated"] = {
+                    "reason": "concrete_claims_no_unresolved",
+                    "claim_count": len(plan.claims),
+                }
+        elif (
             not semantic.get("needs_clarification")
             and confident_dimension("context")
             and request_trusted
@@ -1464,6 +1503,20 @@ class IUGChatbot:
         private_text = ""
         if current_record and route != PromptRoute.PRIVACY_REFUSAL:
             private_text = privacy.format_sensitive_record_context(current_record)
+
+        # ثابت حدود الإجابة (قرار مالك النظام 2026-08-22) — نفس قاعدة مسار
+        # uploaded_files: السياسة/الرأي/النزاع يُحوَّط لا يُحلَّل، والصياغة
+        # من إنتاج LLM الإجابة.
+        if out_of_scope_boundary_requested(question):
+            dynamic.append(
+                "تعليمات حدود النطاق: مطلب المستخدم في هذا الدور يخص سياسة "
+                "أو رأياً أو نزاعاً عاماً خارج شؤون الجامعة الإسلامية. لا "
+                "تُقدِم على تحليل الموضوع أو سرد أي معلومات عنه؛ اختم بردٍ "
+                "موجز مهذب من جملة إلى جملتين توضّح أن هذا خارج ما تجيب عنه "
+                "الجامعة، ثم اعترض المستخدم بلطف إلى ما تقدمه الجامعة فعلاً "
+                "(القبول، التسجيل، البرامج، الخدمات الطلابية)."
+
+            )
 
         evidence = authoritative + general_chunks
         contract = build_evidence_map(

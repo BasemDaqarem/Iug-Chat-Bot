@@ -547,10 +547,13 @@ def test_semantic_clarification_is_hard_query_plan_state():
     assert semantic["semantic_runtime_contract"]["clarification_propagated"] is True
 
 
-def test_claim_without_resolution_proof_does_not_cancel_clarification():
+def test_concrete_claim_without_genuine_ambiguity_is_suppressed():
+    """سياسة كفّ الاستيضاح غير المبرر (قرار مالك النظام 2026-08-22):
+    ادعاءٌ ملموس بكيانٍ محدد ولا جمل غير محلولة (في الخطة أو في المخطط)
+    ⇒ لا توضيح؛ يُسجَّل الكفّ بمصدره ويبقى الدليل كما هو."""
     claim = SimpleNamespace(canonical_field="fee", entity="الطب البشري")
     plan = SimpleNamespace(
-        requires_clarification=False,
+        requires_clarification=True,
         is_ambiguous=False,
         claims=[claim],
         entities={"program": "الطب البشري"},
@@ -567,14 +570,17 @@ def test_claim_without_resolution_proof_does_not_cancel_clarification():
 
     _propagate_clarification(plan, frame, semantic)
 
-    assert plan.requires_clarification is True
-    assert plan.is_ambiguous is True
-    assert plan.claims == []
-    assert plan.entities == {}
-    assert frame.reference is None
-    assert semantic["semantic_runtime_contract"][
-        "clarification_propagated"
-    ] is True
+    assert plan.requires_clarification is False
+    assert plan.claims and plan.claims[0].entity == "الطب البشري"
+    runtime = semantic["semantic_runtime_contract"]
+    assert runtime["clarification_not_propagated"]["reason"] == (
+        "concrete_claims_no_unresolved"
+    )
+    assert any(
+        item.get("source") == "clarification_requires_evidence_gap"
+        and item.get("field") == "requires_clarification"
+        for item in semantic.get("semantic_overrides", [])
+    )
 
 
 def test_advantage_followup_resolves_concept_not_fake_entity():

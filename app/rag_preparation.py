@@ -42,6 +42,7 @@ from app.prompts import PromptContext, PromptRoute, build_system_prompt
 from app.rag_agent import plan_rag_actions
 from app.rag_context import pack_claim_context
 from app.semantic_rag import (
+    out_of_scope_boundary_requested,
     planner_comparison,
     planner_trace_metadata,
     question_claims_this_university,
@@ -2509,6 +2510,22 @@ def prepare_all_files(
             dynamic_instructions=dynamic_instructions,
         ))
         system += self._source_recency_note(prompt_chunks)
+        # ثابت حدود الإجابة (قرار مالك النظام 2026-08-22): مواضيع السياسة
+        # والرأي والنزاع لا يُحلَّلها هذا البوت من أي مسار. الإشارة حتمية
+        # من بذور الفئة أو من نطاق المخطِّط نفسه، والصياغة النهائية للتحوّط
+        # من إنتاج LLM الإجابة — لا نص جاهز.
+        out_of_scope_boundary = out_of_scope_boundary_requested(question) or (
+            str((semantic_planner or {}).get("scope") or "")
+            == "outside_university"
+        )
+        if out_of_scope_boundary:
+            system += """
+
+تعليمات حدود النطاق لهذا السؤال: مطلبه يخص سياسة أو رأياً أو نزاعاً عاماً
+خارج شؤون الجامعة الإسلامية. لا تُقدِم على تحليل الموضوع أو سرد أي معلومات
+عنه، ولو وجدت مقاطعَ عامةً أعلاه؛ اختم بردٍ موجز مهذب من جملة إلى جملتين
+توضّح أن هذا خارج ما تجيب عنه الجامعة، ثم اعترض المستخدم بلطف إلى ما
+تقدمه الجامعة فعلاً (القبول، التسجيل، البرامج، الخدمات الطلابية)."""
         if generic_engineering_fee:
             system += """
 
