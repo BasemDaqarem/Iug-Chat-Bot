@@ -1,34 +1,161 @@
-# IUG Chatbot — Islamic University of Gaza Assistant
+<div align="center">
 
-**العربية: [README.ar.md](README.ar.md)**
+# IUG Chatbot
 
-An Arabic university assistant built on RAG (retrieval-augmented generation): it
-reads the university's knowledge from MongoDB, searches it with hybrid retrieval
-(Jina semantic embeddings + BM25 lexical), and answers through an OpenAI-compatible
-LLM (currently OpenRouter) — with JWT authentication, roles
-(guest / student / employee / admin) that isolate data structurally *before* it
-ever reaches the model, and a full admin panel for content and permissions.
+### Secure Arabic RAG assistant for the Islamic University of Gaza
 
-**Status**: 316 automated tests ✅ · golden eval passing ✅ · 99-question live
-test · 9-point security review addressed · deployable on Render.
+**Hybrid retrieval · Role-based access · Semantic conversation memory · Structured university data · Production-minded security**
+
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![MongoDB](https://img.shields.io/badge/MongoDB-Data-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
+[![RAG](https://img.shields.io/badge/RAG-Hybrid_Retrieval-6C63FF)](#architecture)
+[![Tests](https://img.shields.io/badge/Automated_Tests-316-success)](#engineering-quality)
+[![Security](https://img.shields.io/badge/Security-RBAC_%7C_JWT_%7C_Rate_Limits-critical)](#security-by-design)
+
+[العربية](README.ar.md) · [Architecture](#architecture) · [Run locally](#run-locally) · [API](#api-surface)
+
+</div>
 
 ---
 
-## Highlights
+## What this project solves
 
-| Capability | How |
-|---|---|
-| **Answers only from university knowledge** | Hybrid retrieval (semantic + BM25 merged via RRF), generation constrained to retrieved chunks |
-| **Roles & permissions** | guest/student/employee/admin — files are filtered **before** search; an "internal staff" file never even enters a student's ranking |
-| **Student-data linking** | "My department head? My GPA? Field training?" answered from the student's own record and major automatically |
-| **Semantic conversation memory** | Last 5 turns with stored embeddings; only relevant turns injected; "and for the master's?" understands its predecessor |
-| **Guest follow-ups** | Guests have no server sessions (by design) — the browser carries the last 5 turns and sends them per request; nothing is stored |
-| **Colloquial Arabic** | "كيف اجل الفصل" matches "تأجيل الدراسة" in the data |
-| **Admission questions see the full cutoff table** | "Which majors accept my 81%?" is aggregative — the whole cutoffs file is sent, not just the nearest chunks |
-| **Newest wins** | When two files conflict, the most recently updated file's version is preferred |
-| **Hallucination control** | Procedural details come from chunks only; out-of-scope people/politics questions politely refused |
-| **Admin panel** | JSON upload with instant publish, per-file classifications and roles, delete, versions & rollback, audit log |
-| **Robustness** | Privacy-safe cache, rate limits, uniform errors, unique indexes, fail-closed secrets |
+University information is spread across admission tables, regulations, announcements, student records, and role-restricted documents. A normal chatbot can retrieve the wrong source, mix permissions, or answer confidently without enough evidence.
+
+**IUG Chatbot is designed around those failure modes.** It combines deterministic access control with hybrid retrieval and bounded LLM reasoning so that the model receives only the evidence and private context the current user is allowed to see.
+
+> The goal is not just to make an LLM answer questions — it is to build a university assistant that is **grounded, permission-aware, testable, and deployable**.
+
+---
+
+## Engineering highlights
+
+| Area | What is implemented |
+| --- | --- |
+| 🔎 **Hybrid retrieval** | Semantic embeddings + BM25 lexical search merged with RRF, with selective reranking and parent expansion |
+| 🧠 **Semantic understanding** | Schema-validated planning/reconciliation layer for follow-ups, shorthand, entity binding, and multi-claim questions |
+| 🔐 **Role isolation** | Guest / student / employee / admin access is filtered **before retrieval**, not left to prompt instructions |
+| 👤 **Private context** | Student and employee personal data is injected only for its authenticated owner and is never placed in the RAG index |
+| 💬 **Conversation memory** | Relevant recent turns are selected semantically instead of blindly replaying the full history |
+| 📚 **Structured university data** | Admission cutoffs and other fact-sensitive records can be handled as structured evidence rather than lossy nearest-chunk search |
+| 🛡️ **Hallucination control** | Evidence contracts, sufficiency checks, conflict handling, bounded repair, and conditional verification |
+| ⚙️ **Admin workflows** | Upload, classify, publish, version, roll back, delete, audit, and manage role visibility |
+| 🚦 **Production controls** | JWT auth, bcrypt, rate limits, privacy-safe caching, fail-closed secrets, uniform errors, and Render deployment |
+| ✅ **Regression discipline** | 316 automated tests plus golden/live evaluation workflows |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    U[User Question] --> A[Authentication + Role]
+    A --> P[Privacy / Context Guard]
+    P --> S[Semantic Understanding]
+    S --> Q[Query Plan]
+    Q --> R[Authorized Retrieval]
+    R --> D[Dense Search]
+    R --> B[BM25]
+    D --> F[RRF + Selective Rerank]
+    B --> F
+    F --> E[Evidence Contract]
+    E --> M[Relevant Conversation Memory]
+    M --> L[LLM Answer Generation]
+    L --> V[Conditional Verification / Repair]
+    V --> O[Grounded Answer]
+
+    A -. authenticated owner only .-> C[Private Student / Employee Context]
+    C --> E
+```
+
+### Retrieval philosophy
+
+The system separates **understanding**, **retrieval**, **evidence**, and **generation** rather than using the LLM as an unrestricted black box.
+
+1. Determine user identity and role.
+2. Resolve context and the meaning of the current turn.
+3. Retrieve only from authorized sources.
+4. Build explicit evidence for each claim.
+5. Generate the answer from that evidence.
+6. Verify or repair only when the answer shape requires it.
+
+This keeps semantic failures from being hidden by later retrieval or generation patches.
+
+---
+
+## Security by design
+
+Security is treated as architecture, not as a prompt instruction.
+
+- **JWT authentication** with bcrypt password hashing.
+- **RBAC** for guest, student, employee, and admin roles.
+- **Pre-retrieval filtering** so unauthorized files never enter ranking.
+- **Owner-only private context** for personal academic/employee data.
+- **Rate limiting** for chat and login flows.
+- **Privacy-safe caching** and no shared final-answer cache by default.
+- **Fail-closed production secrets** and consistent HTTP error handling.
+- **Audit trail** for administrative content operations.
+- Personal records are explicitly excluded from the indexed knowledge base.
+
+---
+
+## Engineering quality
+
+This project is built with regression and observability in mind rather than only manual demos.
+
+- **316 automated tests**
+- Golden evaluation workflow
+- Live question evaluation batches
+- Security review fixes incorporated into the implementation
+- Timing breakdowns for retrieval, reranking, LLM components, external services, and local processing
+- Deterministic fallbacks for semantic-planner/provider failures
+- Bounded retry / repair behavior — no open-ended agent loops
+
+---
+
+## Tech stack
+
+**Backend & API**  
+Python · FastAPI · Pydantic · REST
+
+**Data & Retrieval**  
+MongoDB · Jina Embeddings · BM25 · RRF · semantic search · structured resolvers
+
+**AI**  
+OpenAI-compatible LLM providers · OpenRouter · semantic planning · RAG · verification/repair pipeline
+
+**Security**  
+JWT · bcrypt · RBAC · privacy guards · rate limiting · audit logging
+
+**Delivery**  
+Docker-friendly architecture · Render Blueprint · automated tests · Git/GitHub
+
+---
+
+## Project structure
+
+```text
+app/
+├── api/                         # FastAPI routers, schemas, middleware, errors
+├── auth.py / tokens.py / rbac.py
+├── privacy.py / context_builder.py
+├── retrieval.py / lexical.py   # Dense + BM25 + RRF retrieval
+├── embeddings.py / index_store.py
+├── conversation_frame.py       # Context and follow-up understanding
+├── query_rewrite.py            # Deterministic query expansion
+├── sessions.py                 # Semantic conversation memory
+├── file_catalog.py             # Knowledge catalog, roles and versions
+├── admissions.py               # Structured admission handling
+├── audit.py                    # Administrative audit trail
+├── llm.py                      # OpenAI-compatible provider client
+└── config.py                   # Centralized configuration
+
+frontend/                        # RTL user/admin/employee interfaces
+eval/                            # Evaluation runner and regression assets
+docs/                            # Improvement, test and design notes
+render.yaml                      # Render Blueprint
+```
 
 ---
 
@@ -36,165 +163,76 @@ test · 9-point security review addressed · deployable on Render.
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env      # fill in the keys (see the environment table below)
-python server.py          # → http://127.0.0.1:8000/app (UI) and /docs (API docs)
+cp .env.example .env
+python server.py
 ```
 
-- Student UI: `http://127.0.0.1:8000/app/`
-- Admin panel: `http://127.0.0.1:8000/app/admin.html` (requires an admin account)
-- Employee portal: logging in with an employee ID routes to the employee UI
+Then open:
+
+```text
+User interface:  http://127.0.0.1:8000/app/
+API docs:        http://127.0.0.1:8000/docs
+Admin panel:     http://127.0.0.1:8000/app/admin.html
+```
 
 ### Evaluation
 
 ```bash
-PYTHONIOENCODING=utf-8 python eval/run_eval.py        # live golden eval (needs .env)
+PYTHONIOENCODING=utf-8 python eval/run_eval.py
 ```
 
-> `PYTHONIOENCODING` is needed on Windows because of emoji in the output.
+> Never commit `.env` or production credentials. Production mode hides API docs and enforces stricter secret requirements.
 
 ---
 
-## Environment variables (.env)
+## API surface
 
-| Key | Description | Notes |
-|---|---|---|
-| `MONGO_URI` | MongoDB Atlas connection string | **secret** |
-| `MONGO_DB_NAME` / `UPLOADED_DB_NAME` | main DB / uploaded-files DB | `iug_chatbot` / `uploaded_files` |
-| `CHAT_API_URL` / `CHAT_API_KEY` / `CHAT_API_MODEL` | chat provider (OpenAI-compatible) | OpenRouter, e.g. `openai/gpt-oss-120b` |
-| `SEMANTIC_PLANNER_MODE` | `off` / `shadow` / `adaptive` / `assist` | `assist` applies the LLM plan; `shadow` records comparison only |
-| `SEMANTIC_PLANNER_MODEL` | dedicated understanding/planning model | defaults to `openai/gpt-oss-120b` |
-| `SEMANTIC_PLANNER_API_URL` / `_API_KEY` | optional dedicated planner provider | empty values inherit the chat provider credentials |
-| `SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE` | one-call answers for stable low-risk general questions | university, private, live, and high-stakes questions always fall back |
-| `EMBED_API_URL` / `EMBED_API_KEY` / `EMBED_MODEL` | embeddings provider | Jina `jina-embeddings-v3` |
-| `JWT_SECRET` | token signing | **secret, ≥32 chars** — production refuses to boot with a weak secret |
-| `ADMIN_API_KEY` | key for legacy admin routes | **secret** |
-| `ADMIN_BOOTSTRAP_ID` / `_PASSWORD` / `_NAME` | first admin account (created at boot if missing) | remove after first login |
-| `API_ENV` | `development` / `production` | production hides `/docs` and tightens security |
-| `INDEX_BACKEND` | `disk` / `mongo` | `mongo` for deployment (Render's disk is ephemeral) |
-| `SESSION_BACKEND` | `mongo` / `memory` | `mongo` by default |
-| `ALLOW_PUBLIC_REGISTRATION` | `true` for trials | `false` once wired to the admission system |
-| `LEGACY_UNCATALOGUED_FILES_PUBLIC` | expose files predating the catalog | `true` for trials; `false` after classifying them in the panel |
-| `ADMISSION_TABLE_MAX_CHUNKS` | cap for sending the full cutoff table | 150 |
-| `RATE_LIMIT_CHAT_PER_MIN` / `RATE_LIMIT_LOGIN_PER_MIN` | rate limits | 30 / 10 |
-| `MEMORY_MIN_SIM` | conversation-memory relevance threshold | 0.45 |
-| `API_CORS_ORIGINS` | CORS origins | empty when the UI is served by the same server |
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /health` | Readiness and service statistics |
+| `POST /api/auth/login` | Authenticate and issue JWT |
+| `GET /api/auth/me` | Resolve current identity/role |
+| `POST /api/chat` | Authenticated assistant |
+| `POST /api/chat/guest` | Stateless guest assistant |
+| `POST /api/chat/student` | Student assistant with private academic context |
+| `POST /api/chat/student/stream` | Streaming authenticated responses |
+| `GET/DELETE /api/sessions/me/history` | Owner-only conversation history |
+| `/api/admin/files/*` | Knowledge management, publishing and versions |
+| `/api/admin/employees/*` | Employee account management |
+| `GET /api/admin/audit` | Administrative audit log |
+
+Errors use a consistent shape and proper HTTP status codes rather than returning `200` for failures.
 
 ---
 
-## Deploying on Render
+## Deployment
 
-[`render.yaml`](render.yaml) is a ready Blueprint. Full steps:
-
-1. **Push the repo to GitHub** (without `.env` — it is already in `.gitignore`).
-2. In [MongoDB Atlas](https://cloud.mongodb.com): **Network Access ➜ Add IP ➜ `0.0.0.0/0`**
-   (Render's free plan has no static IP — protection comes from the other layers:
-   a strong Mongo user password + TLS).
-3. In [Render](https://dashboard.render.com): **New ➜ Blueprint ➜** pick the repo —
-   it reads `render.yaml` and creates the `iug-chatbot` service.
-4. **Environment**: fill in the secrets marked `sync: false`
-   (`MONGO_URI`, chat & embedding keys, `ADMIN_BOOTSTRAP_ID/PASSWORD`).
-   `JWT_SECRET` and `ADMIN_API_KEY` are auto-generated by Render.
-5. **Deploy** and wait for the build (~2–4 min). First boot builds/loads the
-   vector index from Mongo.
-6. Verify: `https://<service>.onrender.com/health` → `status: ok`, then try `/app`.
-7. Log in with the bootstrap admin account ➜ **delete `ADMIN_BOOTSTRAP_PASSWORD`
-   from the dashboard**.
-
-**Free-plan notes**: the service sleeps after ~15 idle minutes (the first request
-after sleep takes ~30–60 s) · 750 h/month · disk is ephemeral — which is why the
-index and sessions live in Mongo. Every `git push` to `main` redeploys automatically.
+The repository includes a `render.yaml` Blueprint. For a production deployment, configure MongoDB and provider credentials through environment variables, keep secrets out of Git, and use the Mongo-backed index/session configuration for ephemeral infrastructure.
 
 ---
 
-## Main API endpoints
+## What I learned building it
 
-| Endpoint | Description |
-|---|---|
-| `GET /health` | service readiness and stats |
-| `POST /api/auth/login` · `/register` · `GET /api/auth/me` | JWT auth (bcrypt) |
-| `POST /api/chat` | authenticated chat (identity and role from the token) |
-| `POST /api/chat/guest` | guest chat (public files only, IP rate limit; accepts optional browser-side `history`) |
-| `POST /api/chat/student` | student chat with their academic record merged in |
-| `POST /api/chat/student/stream` | token-by-token streaming for any authenticated role |
-| `GET/DELETE /api/sessions/me/history` | the token owner's own history only |
-| `GET /api/admin/files` · `POST` · `PATCH …/access` · `DELETE` | file management (admin) |
-| `POST /api/admin/files/{id}/process` · `/publish` · `/rollback/{v}` | publish cycle & versions |
-| `GET/POST/PATCH /api/admin/employees` | employee accounts |
-| `GET /api/admin/audit` | audit log |
-| `GET /api/cache/stats` · `POST /api/cache/clear` | cache monitoring (admin) |
+This project evolved far beyond a basic vector-search chatbot. The hardest work was making the system reliable across:
 
-All errors share one shape:
-`{"success": false, "error": {code, message, details, timestamp, path}}`
-with correct status codes (401/403/404/409/422/429/502/503) — never 200 on failure.
+- ambiguous Arabic follow-ups,
+- permission boundaries,
+- multi-part questions,
+- conflicting or time-sensitive university sources,
+- retrieval sufficiency,
+- answer instability,
+- and performance trade-offs between deterministic logic and LLM reasoning.
+
+The result is a practical example of how **backend engineering, information retrieval, security, testing, and applied AI** intersect in one production-oriented system.
 
 ---
 
-## A question's journey through the engine
+<div align="center">
 
-```
-student question
- ├─ privacy guard (asking about another student? → instant refusal, no LLM)
- ├─ search-query building (pure string work — zero extra LLM calls):
- │    "my department/college/training" ← + the student's major
- │    vague follow-up ← inherits the previous topic (chained, freshness-gated)
- │    colloquial ← + the official term ("اجل" ← "تأجيل الدراسة")
- ├─ permission filtering: only the asker's role's files enter ranking (structural isolation)
- ├─ hybrid retrieval (semantic + BM25 via RRF) + "newest wins" note on conflicts
- │    admission intent → the full cutoffs table is included, not just top-K
- ├─ semantic memory: only relevant previous turns (stored vectors, safe fallback)
- └─ LLM: literal question + student record + chunks + memory — under anti-hallucination rules
-```
+### Built by Basem Daqarem
 
-## Project layout
+Computer Engineer · Backend & AI · Networks & Information Security
 
-```
-app/
-├── config.py            ← all settings (the only place .env is read)
-├── prompts.py           ← Arabic prompt templates (their text IS the bot's behavior)
-├── db.py                ← unified MongoDB connection (two logical DBs)
-├── chunking.py          ← documents → chunks (+ a "[ملف: name]" header)
-├── text_norm.py / lexical.py / retrieval.py ← Arabic normalization + BM25 + RRF merge
-├── embeddings.py / index_store.py ← Jina client + index persistence (disk/mongo)
-├── query_rewrite.py     ← query expansion: self-reference / context / official terms
-├── sessions.py          ← semantic conversation memory (5-turn FIFO with vectors)
-├── cache.py / ratelimit.py ← privacy-safe TTL+LRU cache + rate limits
-├── llm.py               ← chat client (retries + clear provider-named errors)
-├── auth.py / tokens.py / rbac.py ← bcrypt + JWT + roles
-├── privacy.py / context_builder.py ← privacy guard + per-role private context
-├── file_catalog.py      ← file registry: classifications/roles/owner/versions/legacy adoption
-├── admissions.py / audit.py ← structured admission answers + audit log
-├── knowledge_base.py / uploaded_files.py / chatbot.py ← overall orchestration
-└── api/                 ← FastAPI: schemas/deps/middleware/errors/routers
-frontend/                ← lightweight RTL HTML/CSS/JS UIs:
-                           index (login/register) · chat · admin · employee
-eval/run_eval.py         ← golden eval (run it after any prompt change)
-docs/                    ← improvement and test reports
-```
+[LinkedIn](https://ps.linkedin.com/in/basemdaqarem) · [GitHub](https://github.com/BasemDaqarem)
 
-## Developer rules
-
-- Only `config.py` reads `.env` — no `os.getenv` anywhere else.
-- The text of `prompts.py` is behavior, not detail: any edit ⇒ run
-  `eval/run_eval.py` and compare.
-- Editing `chunking.py` requires reindexing (the index fingerprint handles it
-  automatically).
-- Students'/employees' personal data is never indexed into RAG
-  (`_ALWAYS_EXCLUDE_FROM_RAG`) — it reaches the model only as private context
-  for its authenticated owner.
-- Test accounts on the live DB: create them, then **delete them** (auth + session).
-
-## bounded-agentic-rag-v5 — semantic understanding before RAG
-
-This version plans one claim per request clause, resolves shorthand concepts such as the Arabic “key” from safe conversation context, and retrieves reserved evidence per claim through structured lookup, Dense+BM25+RRF, selective reranking, and parent expansion. The evidence contract deduplicates facts and resolves conflicts to the newest source only when dates are comparable; otherwise an explicit administrative decision is required.
-
-A schema-validated semantic understanding layer receives the deterministic plan/frame, recent role-labelled dialogue, and a content-free catalog of only the sources and record types authorized for the caller. In `assist` mode it can repair context mode, entity binding, claims, and the standalone query, while source/type suggestions remain soft and the broad authorized retrieval path stays available. `shadow` records the same comparison without changing retrieval, `adaptive` preserves selective invocation, and `off` is the rollback path. Provider failure always falls back to the deterministic plan.
-
-For a confidently outside-university, stable, low-risk general question, the same planner call may supply the final Arabic answer, so there is no second answer-generation call. A deterministic gate rejects university context, privacy/safety requests, live/current information, and medical/legal/financial/security shapes. Planner answer text is excluded from diagnostic logs.
-
-The semantic verifier remains conditional on sensitive university answer shapes. Retrieval has one bounded retry and generation has one bounded repair, with no open loops. Live university questions are reported as the latest dated information rather than asserted as current state.
-
-No trusted-fact, admission, privacy, or final-answer-cache shortcut returns a Python-authored answer. University answers still use authorized evidence and final LLM wording; only the gated outside-domain route reuses the planner's own LLM text. Embedding caching remains enabled, while final-answer caching defaults to off (`LLM_ALWAYS_ANSWER=true`, `ANSWER_CACHE_ENABLED=false`).
-
-The deployment-focused repository snapshot excludes automated test sources.
-Run the maintained regression suite in the development or CI environment
-before deploying a new application change.
+</div>
