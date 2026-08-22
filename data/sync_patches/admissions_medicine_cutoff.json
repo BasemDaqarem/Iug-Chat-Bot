@@ -1,0 +1,101 @@
+{
+ "collection": "admissions_and_registration",
+ "records": [
+  {
+   "schema_version": "iug_kb_v2",
+   "record_id": "admission_knowledge_a88b79da71a8_v1",
+   "canonical_id": "admission_knowledge_a88b79da71a8",
+   "record_type": "admission_knowledge",
+   "domain": "admissions",
+   "subdomain": "registration_faq_website",
+   "title": "معدل قبول كلية الطب البشري",
+   "language": "ar",
+   "institution": "الجامعة الإسلامية بغزة",
+   "audience": [
+    "public"
+   ],
+   "scope": {},
+   "data": {
+    "facts": [
+     "قبول الطب تنافسي متغير سنوياً — لا رقم ثابت",
+     "2025/2026 كان 91%، وسابقاً نحو 96%",
+     "الفرع العلمي فقط، ويختلف بين العادي والموازي"
+    ]
+   },
+   "conditions": [],
+   "answer_text": "قبول كلية الطب البشري في الجامعة الإسلامية تنافسي ويتغير كل عام حسب أعداد المتقدمين ومعدلاتهم؛ يُعلَن مفتاحه رسمياً في بداية كل تسجيل ويختلف بين القبول العادي والموازي. في العام الجامعي 2025/2026 كان المفتاح 91% للفرع العلمي، وفي أعوام سابقة كان أعلى (وصل نحو 96%). الطب للفرع العلمي فقط. للرقم المعتمد لعامك راجع إعلان مفتاح التنسيق الرسمي أو عمادة القبول والتسجيل: regist@iugaza.edu.ps",
+   "notes": [
+    "قبول الطب تنافسي متغير سنوياً — لا رقم ثابت",
+    "2025/2026 كان 91%، وسابقاً نحو 96%",
+    "الفرع العلمي فقط، ويختلف بين العادي والموازي"
+   ],
+   "retrieval": {
+    "example_queries": [
+     "كم معدل قبول الطب؟",
+     "وكم للطب؟",
+     "ما هو مفتاح القبول لكلية الطب البشري؟",
+     "بدي معدل الطب الحديث مش رقم قديم",
+     "معدلي كام يكفي للطب؟"
+    ],
+    "aliases": [],
+    "keywords": [
+     "معدلات القبول"
+    ],
+    "ambiguous_queries": [],
+    "clarification_question": null,
+    "contextual_text": "قبول كلية الطب البشري في الجامعة الإسلامية تنافسي ويتغير كل عام حسب أعداد المتقدمين ومعدلاتهم؛ يُعلَن مفتاحه رسمياً في بداية كل تسجيل ويختلف بين القبول العادي والموازي. في العام الجامعي 2025/2026 كان المفتاح 91% للفرع العلمي، وفي أعوام سابقة كان أعلى (وصل نحو 96%). الطب للفرع العلمي فقط. للرقم المعتمد لعامك راجع إعلان مفتاح التنسيق الرسمي أو عمادة القبول والتسجيل: regist@iugaza.edu.ps"
+   },
+   "contact": {
+    "department": "عمادة القبول والتسجيل",
+    "email": "regist@iugaza.edu.ps"
+   },
+   "sources": [
+    {
+     "source_type": "official_url",
+     "source_title": "معدل قبول كلية الطب البشري",
+     "source_url": "https://admission.iugaza.edu.ps/e3lan/ad898/",
+     "source_section": null,
+     "document_page": null,
+     "authority": "official",
+     "publisher": null
+    },
+    {
+     "source_type": "knowledge_export_file",
+     "source_title": "معدل قبول الطب والتخصصات التنافسية.json",
+     "source_url": null,
+     "source_section": null,
+     "document_page": null,
+     "authority": "internal_export",
+     "publisher": null
+    }
+   ],
+   "validity": {
+    "status": "active",
+    "verified_at": "2026-07-18",
+    "effective_from": null,
+    "effective_to": null
+   },
+   "governance": {
+    "version": 1,
+    "supersedes_record_id": null,
+    "is_canonical": true,
+    "access_scope": "public",
+    "source_priority": 100,
+    "review_owner": "عمادة القبول والتسجيل",
+    "verification_status": "verified",
+    "source_files": [
+     "معدل قبول الطب والتخصصات التنافسية.json"
+    ],
+    "content_hash": "a71e0fef8b16b7a0e0c684e78508b3a0fce3c7f0ffe8ea4e99fe513c95e92005"
+   }
+  }
+ ],
+ "_meta": {
+  "generated_from": "معدل قبول الطب والتخصصات التنافسية.json",
+  "status": "ON_HOLD_OWNER_DECISION",
+  "hold_reason": "مالك النظام قرر 2026-08-22 عدم النشر خوفاً من التأثير على إجابات الطب للسنة الحالية: السجل التاريخي (91% لعام 2025/2026) قد ينافس سجل الحد الأدنى للتقدم 2026/2027 (90%) في الاسترجاع. لا يُنشر قبل قرار تسوية صريح (نافذة effective_to أو صدور مفتاح 2026/2027 رسمياً).",
+  "test_cases": [
+   "L1-11"
+  ]
+ }
+}

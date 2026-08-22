@@ -1,0 +1,1191 @@
+{
+ "counts": {
+  "present": 59,
+  "partial": 9,
+  "missing": 2
+ },
+ "results": [
+  {
+   "file": "التحويل والتجسير بين الجامعات والتخصصات.json",
+   "topic": "التحويل إلى الجامعة الإسلامية من جامعة أخرى",
+   "n_signature": 5,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "10%",
+    "32",
+    "80%",
+    "regist@iugaza.edu.ps",
+    "80%+"
+   ],
+   "evidence_titles": [
+    "ضوابط التحويل الداخلي التفصيلية (عدد المرات والش",
+    "كيف أسجل كطالب جديد في الجامعة الإسلامية؟ ماذا أ",
+    "التحويل إلى الجامعة الإسلامية من جامعة أخرى"
+   ]
+  },
+  {
+   "file": "التحويل والتجسير بين الجامعات والتخصصات.json",
+   "topic": "معادلة المساقات عند التحويل",
+   "n_signature": 2,
+   "verdict": "present",
+   "best_collection": "academic_programs",
+   "fact_ratio": 1.0,
+   "matched": [
+    "50%",
+    "65%"
+   ],
+   "evidence_titles": [
+    "الطب البشري — كلية الطب — بكالوريوس",
+    "إدارة الأعمال (الدراسة باللغة العربية) — كلية ال"
+   ]
+  },
+  {
+   "file": "التحويل والتجسير بين الجامعات والتخصصات.json",
+   "topic": "التحويل الداخلي بين تخصصات الجامعة",
+   "n_signature": 5,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "10%",
+    "ب3%",
+    "32",
+    "90%",
+    "90%+"
+   ],
+   "evidence_titles": [
+    "ضوابط التحويل الداخلي التفصيلية (عدد المرات والش",
+    "التحويل الداخلي بين تخصصات الجامعة"
+   ]
+  },
+  {
+   "file": "التحويل والتجسير بين الجامعات والتخصصات.json",
+   "topic": "التجسير من الدبلوم إلى البكالوريوس",
+   "n_signature": 4,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "2025/2026",
+    "12/2/2026",
+    "https://admission.iugaza.edu.ps/e3lan/",
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "التجسير من الدبلوم إلى البكالوريوس",
+    "كيف أسجل كطالب جديد في الجامعة الإسلامية؟ ماذا أ"
+   ]
+  },
+  {
+   "file": "التقويم الاكاديمي 2025-2027.json",
+   "topic": "الفصل الصيفي 2025/2026 الجاري — مواعيده وامتحاناته",
+   "n_signature": 9,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 0.78,
+   "matched": [
+    "2025/2026",
+    "4/7/2026",
+    "20/8/2026",
+    "13/8/2026",
+    "22",
+    "27/8/2026",
+    "22-27/8/2026"
+   ],
+   "evidence_titles": [
+    "هل الدراسة حضورية أم إلكترونية الآن؟",
+    "الفصل الدراسي الصيفي 2025/2026"
+   ]
+  },
+  {
+   "file": "التقويم الاكاديمي 2025-2027.json",
+   "topic": "الفصل الأول 2026/2027 — بدء الدراسة والامتحانات",
+   "n_signature": 8,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 0.88,
+   "matched": [
+    "2026/2027",
+    "19/9/2026",
+    "31/12/2026",
+    "12/11/2026،",
+    "14/1/2027",
+    "7-12/11/2026،",
+    "2-14/1/2027"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن",
+    "فتح باب الالتحاق بالبكالوريوس للعام الجامعي 2026",
+    "الفصل الدراسي الأول 2026/2027"
+   ]
+  },
+  {
+   "file": "التقويم الاكاديمي 2025-2027.json",
+   "topic": "الفصل الثاني 2026/2027 والصيفي 2027 — المواعيد",
+   "n_signature": 11,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 0.73,
+   "matched": [
+    "2026/2027",
+    "6/2/2027",
+    "20/5/2027،",
+    "3/6/2027",
+    "2027",
+    "5/8/2027",
+    "6/2",
+    "20/5/2027"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن",
+    "الفصل الدراسي الثاني 2026/2027",
+    "الفصل الدراسي الصيفي 2026/2027"
+   ]
+  },
+  {
+   "file": "التقويم الاكاديمي 2025-2027.json",
+   "topic": "قبول الدراسات العليا 2026/2027 — مفتوح الآن",
+   "n_signature": 6,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "2026/2027",
+    "20/6/2026",
+    "1/8/2026",
+    "15/8/2026",
+    "regist@iugaza.edu.ps",
+    "https://admission.iugaza.edu.ps/e3lan/"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "التقويم الاكاديمي 2025-2027.json",
+   "topic": "موعد إعلان قبول البكالوريوس للعام الجديد 2026/2027",
+   "n_signature": 8,
+   "verdict": "partial",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 0.5,
+   "matched": [
+    "2026",
+    "2026/2027",
+    "19/9/2026،",
+    "https://admission.iugaza.edu.ps/e3lan/"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن",
+    "فتح باب الالتحاق بالبكالوريوس للعام الجامعي 2026"
+   ]
+  },
+  {
+   "file": "التواصل والعناوين وقنوات الجامعة.json",
+   "topic": "عنوان الجامعة وأرقام هواتفها",
+   "n_signature": 7,
+   "verdict": "present",
+   "best_collection": "contacts_and_staff",
+   "fact_ratio": 1.0,
+   "matched": [
+    "108",
+    "+970-8-2644800",
+    "و+970-8-2644400،",
+    "+970-8-2832000،",
+    "00972594612002",
+    "+970-8-2644400",
+    "+970-8-2832000"
+   ],
+   "evidence_titles": [
+    "عنوان الجامعة وأرقام هواتفها"
+   ]
+  },
+  {
+   "file": "التواصل والعناوين وقنوات الجامعة.json",
+   "topic": "الإيميلات الرسمية لدوائر الجامعة",
+   "n_signature": 5,
+   "verdict": "present",
+   "best_collection": "contacts_and_staff",
+   "fact_ratio": 1.0,
+   "matched": [
+    "public@iugaza.edu.ps",
+    "regist@iugaza.edu.ps",
+    "staffairs@iugaza.edu.ps",
+    "alumni@iugaza.edu.ps",
+    "extr@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "الإيميلات الرسمية لدوائر الجامعة"
+   ]
+  },
+  {
+   "file": "التواصل والعناوين وقنوات الجامعة.json",
+   "topic": "قنوات الجامعة على مواقع التواصل الاجتماعي",
+   "n_signature": 6,
+   "verdict": "present",
+   "best_collection": "contacts_and_staff",
+   "fact_ratio": 1.0,
+   "matched": [
+    "https://www.facebook.com/IUGAZA",
+    "https://t.me/iugaza1",
+    "https://www.iugaza.edu.ps/e3lan/",
+    "https://admission.iugaza.edu.ps/e3lan/",
+    "t.me/iugaza1",
+    "iugaza.edu.ps/e3lan"
+   ],
+   "evidence_titles": [
+    "قنوات الجامعة على مواقع التواصل الاجتماعي"
+   ]
+  },
+  {
+   "file": "الخريجون والوثائق والتصديق.json",
+   "topic": "إجراءات التخرج من الجامعة خطوة بخطوة",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "student_services_and_documents",
+   "fact_ratio": 1.0,
+   "matched": [
+    "https://admission.iugaza.edu.ps/الخريجون/"
+   ],
+   "evidence_titles": [
+    "إجراءات التخرج من الجامعة خطوة بخطوة"
+   ]
+  },
+  {
+   "file": "الخريجون والوثائق والتصديق.json",
+   "topic": "من يستطيع استلام الشهادة الجامعية",
+   "n_signature": 0,
+   "verdict": "present",
+   "best_collection": "student_services_and_documents",
+   "fact_ratio": 0.9,
+   "matched": [],
+   "evidence_titles": []
+  },
+  {
+   "file": "الخريجون والوثائق والتصديق.json",
+   "topic": "استخراج الشهادة وكشف الدرجات إلكترونياً (لمن هم خارج غزة)",
+   "n_signature": 2,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "https://sportal.iugaza.edu.ps",
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "كيف أسجل كطالب جديد في الجامعة الإسلامية؟ ماذا أ"
+   ]
+  },
+  {
+   "file": "الخريجون والوثائق والتصديق.json",
+   "topic": "تصديق الشهادات الجامعية حكومياً",
+   "n_signature": 2,
+   "verdict": "present",
+   "best_collection": "student_services_and_documents",
+   "fact_ratio": 1.0,
+   "matched": [
+    "https://www.mohe.pna.ps",
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "تصديق الشهادات الجامعية حكومياً",
+    "استخراج الشهادة وكشف الدرجات إلكترونياً (لمن هم "
+   ]
+  },
+  {
+   "file": "الخريجون والوثائق والتصديق.json",
+   "topic": "العجز عن دفع رسوم التخرج",
+   "n_signature": 2,
+   "verdict": "present",
+   "best_collection": "centers_and_deanships",
+   "fact_ratio": 1.0,
+   "matched": [
+    "staffairs@iugaza.edu.ps",
+    "+970-8-2644400"
+   ],
+   "evidence_titles": [
+    "عمادة شؤون الطلبة — خدماتها ووحداتها"
+   ]
+  },
+  {
+   "file": "الدرجات والدراسات العليا والمنح - القوائم الكاملة.json",
+   "topic": "الدرجات العلمية التي تمنحها الجامعة — القائمة الكاملة",
+   "n_signature": 7,
+   "verdict": "present",
+   "best_collection": "academic_programs",
+   "fact_ratio": 1.0,
+   "matched": [
+    "80",
+    "11",
+    "48",
+    "10",
+    "17",
+    "13",
+    "~80"
+   ],
+   "evidence_titles": [
+    "التمريض (عام) — كلية التمريض — بكالوريوس",
+    "قائمة برامج البكالوريوس في كلية العلوم",
+    "برامج الماجستير في الجامعة — القائمة الكاملة",
+    "برامج الدكتوراه في الجامعة — القائمة الكاملة"
+   ]
+  },
+  {
+   "file": "الدرجات والدراسات العليا والمنح - القوائم الكاملة.json",
+   "topic": "برامج الماجستير في الجامعة — القائمة الكاملة",
+   "n_signature": 4,
+   "verdict": "present",
+   "best_collection": "academic_programs",
+   "fact_ratio": 1.0,
+   "matched": [
+    "48",
+    "10",
+    "50-80",
+    "1000-1500"
+   ],
+   "evidence_titles": [
+    "برامج الماجستير في الجامعة — القائمة الكاملة",
+    "برامج الدكتوراه في الجامعة — القائمة الكاملة"
+   ]
+  },
+  {
+   "file": "الدرجات والدراسات العليا والمنح - القوائم الكاملة.json",
+   "topic": "برامج الدكتوراه في الجامعة — القائمة الكاملة",
+   "n_signature": 6,
+   "verdict": "present",
+   "best_collection": "academic_programs",
+   "fact_ratio": 1.0,
+   "matched": [
+    "17",
+    "120-200",
+    "100",
+    "2026-2027",
+    "1/8/2026",
+    "15/8"
+   ],
+   "evidence_titles": [
+    "برامج الدكتوراه في الجامعة — القائمة الكاملة"
+   ]
+  },
+  {
+   "file": "الدرجات والدراسات العليا والمنح - القوائم الكاملة.json",
+   "topic": "قائمة المنح الداخلية الكاملة (23 منحة)",
+   "n_signature": 19,
+   "verdict": "missing",
+   "best_collection": "scholarships",
+   "fact_ratio": 0.21,
+   "matched": [
+    "70%",
+    "35%",
+    "30%",
+    "100%"
+   ],
+   "evidence_titles": [
+    "منحة الجامعة المقدمة لوزارة التربية والتعليم الع",
+    "المنحة الشرعية",
+    "إعفاء الفصل الأول 2026/2027 لطلبة القبول الصيفي "
+   ]
+  },
+  {
+   "file": "العمادات والمراكز وشؤون الطلبة والتعليم المستمر.json",
+   "topic": "العمادات المساندة في الجامعة",
+   "n_signature": 0,
+   "verdict": "present",
+   "best_collection": "centers_and_deanships",
+   "fact_ratio": 0.9,
+   "matched": [],
+   "evidence_titles": []
+  },
+  {
+   "file": "العمادات والمراكز وشؤون الطلبة والتعليم المستمر.json",
+   "topic": "المراكز والمعاهد العلمية في الجامعة",
+   "n_signature": 2,
+   "verdict": "present",
+   "best_collection": "centers_and_deanships",
+   "fact_ratio": 1.0,
+   "matched": [
+    "33",
+    "https://www.iugaza.edu.ps/centers/"
+   ],
+   "evidence_titles": [
+    "المراكز والمعاهد العلمية في الجامعة"
+   ]
+  },
+  {
+   "file": "العمادات والمراكز وشؤون الطلبة والتعليم المستمر.json",
+   "topic": "عمادة شؤون الطلبة — خدماتها ووحداتها",
+   "n_signature": 3,
+   "verdict": "present",
+   "best_collection": "centers_and_deanships",
+   "fact_ratio": 1.0,
+   "matched": [
+    "staffairs@iugaza.edu.ps",
+    "+970-8-2644400،",
+    "https://staffairs.iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "عمادة شؤون الطلبة — خدماتها ووحداتها"
+   ]
+  },
+  {
+   "file": "العمادات والمراكز وشؤون الطلبة والتعليم المستمر.json",
+   "topic": "التعليم المستمر والدورات والدبلومات المهنية",
+   "n_signature": 2,
+   "verdict": "present",
+   "best_collection": "centers_and_deanships",
+   "fact_ratio": 1.0,
+   "matched": [
+    "13",
+    "https://csced.iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "التعليم المستمر والدورات والدبلومات المهنية"
+   ]
+  },
+  {
+   "file": "العمادات والمراكز وشؤون الطلبة والتعليم المستمر.json",
+   "topic": "المكتبة المركزية — وضعها الحالي",
+   "n_signature": 4,
+   "verdict": "present",
+   "best_collection": "centers_and_deanships",
+   "fact_ratio": 1.0,
+   "matched": [
+    "1978",
+    "240",
+    "9/10/2023",
+    "https://library.iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "المكتبة المركزية — وضعها الحالي"
+   ]
+  },
+  {
+   "file": "الوضع الدراسي بعد الحرب والعودة الحضورية.json",
+   "topic": "هل الدراسة حضورية أم إلكترونية الآن؟",
+   "n_signature": 4,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "2025/2026",
+    "8/11/2025",
+    "7/3/2026،",
+    "2026"
+   ],
+   "evidence_titles": [
+    "هل الدراسة حضورية أم إلكترونية الآن؟",
+    "ماذا حدث للجامعة خلال الحرب وكيف استمرت الدراسة",
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "الوضع الدراسي بعد الحرب والعودة الحضورية.json",
+   "topic": "أماكن استقبال الطلبة ومراجعة الجامعة",
+   "n_signature": 0,
+   "verdict": "partial",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 0.54,
+   "matched": [],
+   "evidence_titles": []
+  },
+  {
+   "file": "الوضع الدراسي بعد الحرب والعودة الحضورية.json",
+   "topic": "ماذا حدث للجامعة خلال الحرب وكيف استمرت الدراسة",
+   "n_signature": 6,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "10/10/2023",
+    "1/7/2024",
+    "4,000",
+    "2,000",
+    "200",
+    "8/11/2025"
+   ],
+   "evidence_titles": [
+    "ماذا حدث للجامعة خلال الحرب وكيف استمرت الدراسة",
+    "فتح باب الالتحاق بالبكالوريوس للعام الجامعي 2026"
+   ]
+  },
+  {
+   "file": "الوضع الدراسي بعد الحرب والعودة الحضورية.json",
+   "topic": "تسهيلات وإعفاءات الطلبة الجدد بسبب الحرب",
+   "n_signature": 7,
+   "verdict": "present",
+   "best_collection": "scholarships",
+   "fact_ratio": 1.0,
+   "matched": [
+    "2025/2026",
+    "100%",
+    "18/11/2025،",
+    "2026",
+    "2026/2027",
+    "regist@iugaza.edu.ps",
+    "18/11/2025"
+   ],
+   "evidence_titles": [
+    "حزمة تسهيلات الطلبة الجدد 2025/2026",
+    "إعفاء الفصل الأول 2026/2027 لطلبة القبول الصيفي "
+   ]
+  },
+  {
+   "file": "الوضع الدراسي بعد الحرب والعودة الحضورية.json",
+   "topic": "هل يمكن الدراسة عن بعد من خارج غزة (انتساب)؟",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "تخصصات البكالوريوس لكل كلية.json",
+   "topic": "تخصصات البكالوريوس في كلية الهندسة — القائمة الكاملة",
+   "n_signature": 3,
+   "verdict": "present",
+   "best_collection": "academic_programs",
+   "fact_ratio": 0.67,
+   "matched": [
+    "28",
+    "80%"
+   ],
+   "evidence_titles": [
+    "التفسير وعلوم القرآن — أصول الدين — ماجستير",
+    "التمريض (عام) — كلية التمريض — بكالوريوس"
+   ]
+  },
+  {
+   "file": "تخصصات البكالوريوس لكل كلية.json",
+   "topic": "تخصصات البكالوريوس في كلية تكنولوجيا المعلومات — القائمة الكاملة",
+   "n_signature": 4,
+   "verdict": "partial",
+   "best_collection": "academic_programs",
+   "fact_ratio": 0.5,
+   "matched": [
+    "25",
+    "65%"
+   ],
+   "evidence_titles": [
+    "الحديث الشريف وعلومه — أصول الدين — ماجستير",
+    "إدارة الأعمال (الدراسة باللغة العربية) — كلية ال"
+   ]
+  },
+  {
+   "file": "تخصصات البكالوريوس لكل كلية.json",
+   "topic": "تخصصات البكالوريوس في كلية العلوم — القائمة الكاملة",
+   "n_signature": 5,
+   "verdict": "present",
+   "best_collection": "academic_programs",
+   "fact_ratio": 0.6,
+   "matched": [
+    "20",
+    "10",
+    "65%"
+   ],
+   "evidence_titles": [
+    "الأحياء وأساليب تدريسها — كلية التربية — بكالوري",
+    "برامج الدكتوراه في الجامعة — القائمة الكاملة",
+    "إدارة الأعمال (الدراسة باللغة العربية) — كلية ال"
+   ]
+  },
+  {
+   "file": "تخصصات البكالوريوس لكل كلية.json",
+   "topic": "تخصصات البكالوريوس في كلية الطب والتمريض والعلوم الصحية",
+   "n_signature": 5,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "100",
+    "22",
+    "20)،",
+    "25",
+    "70%"
+   ],
+   "evidence_titles": [
+    "تفسيرات جدول الطالب الدراسي في مواقع الدراسة الا",
+    "ما هو الحد الأعلى للساعات المسموح تسجيلها في الف",
+    "الحد الأقصى للساعات — الجدول التفصيلي الكامل",
+    "ما هو التحذير الأكاديمي؟"
+   ]
+  },
+  {
+   "file": "تخصصات البكالوريوس لكل كلية.json",
+   "topic": "تخصصات البكالوريوس في كلية الآداب — القائمة الكاملة",
+   "n_signature": 3,
+   "verdict": "present",
+   "best_collection": "academic_programs",
+   "fact_ratio": 1.0,
+   "matched": [
+    "18",
+    "16",
+    "65%"
+   ],
+   "evidence_titles": [
+    "التاريخ والآثار — كلية الآداب — بكالوريوس",
+    "قائمة برامج البكالوريوس في كلية الآداب",
+    "إدارة الأعمال (الدراسة باللغة العربية) — كلية ال"
+   ]
+  },
+  {
+   "file": "تخصصات البكالوريوس لكل كلية.json",
+   "topic": "تخصصات البكالوريوس في كلية الاقتصاد والعلوم الإدارية — القائمة الكاملة",
+   "n_signature": 5,
+   "verdict": "present",
+   "best_collection": "academic_programs",
+   "fact_ratio": 1.0,
+   "matched": [
+    "18",
+    "25",
+    "13",
+    "65%",
+    "70%"
+   ],
+   "evidence_titles": [
+    "التاريخ والآثار — كلية الآداب — بكالوريوس",
+    "الحديث الشريف وعلومه — أصول الدين — ماجستير",
+    "قائمة برامج البكالوريوس في كلية الاقتصاد والعلوم",
+    "إدارة الأعمال (الدراسة باللغة العربية) — كلية ال"
+   ]
+  },
+  {
+   "file": "تخصصات البكالوريوس لكل كلية.json",
+   "topic": "تخصصات البكالوريوس في كلية التربية — القائمة الكاملة",
+   "n_signature": 5,
+   "verdict": "present",
+   "best_collection": "academic_programs",
+   "fact_ratio": 1.0,
+   "matched": [
+    "18",
+    "20",
+    "25",
+    "14",
+    "65%"
+   ],
+   "evidence_titles": [
+    "التاريخ والآثار — كلية الآداب — بكالوريوس",
+    "الأحياء وأساليب تدريسها — كلية التربية — بكالوري",
+    "الحديث الشريف وعلومه — أصول الدين — ماجستير",
+    "قائمة برامج البكالوريوس في كلية التربية"
+   ]
+  },
+  {
+   "file": "تخصصات البكالوريوس لكل كلية.json",
+   "topic": "تخصصات البكالوريوس في كليتي الشريعة والقانون وأصول الدين",
+   "n_signature": 6,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "15",
+    "20",
+    "75%",
+    "65%",
+    "70%",
+    "80%+"
+   ],
+   "evidence_titles": [
+    "تفسيرات جدول الطالب الدراسي في مواقع الدراسة الا",
+    "دليل معادلة المساقات",
+    "ما هو التحذير الأكاديمي؟",
+    "التحويل إلى الجامعة الإسلامية من جامعة أخرى"
+   ]
+  },
+  {
+   "file": "تخصصات البكالوريوس لكل كلية.json",
+   "topic": "كم تخصص بكالوريوس في الجامعة الإسلامية إجمالاً",
+   "n_signature": 12,
+   "verdict": "partial",
+   "best_collection": "academic_regulations",
+   "fact_ratio": 0.33,
+   "matched": [
+    "80",
+    "11",
+    "6)،",
+    "10)،"
+   ],
+   "evidence_titles": [
+    "مادة (4): العبء الدراسي ومدة الدراسة",
+    "مادة (9): التحذير والفصل الأكاديمي",
+    "مادة (8): الاختبارات والعلامات والمعدلات",
+    "مادة (11): الانقطاع عن الدراسة وإعادة القيد"
+   ]
+  },
+  {
+   "file": "خطوات الالتحاق والبوابات الالكترونية والدفع.json",
+   "topic": "خطوات التسجيل في الجامعة للطالب الجديد (كاملة)",
+   "n_signature": 2,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "https://eportal.iugaza.edu.ps",
+    "00972594612002"
+   ],
+   "evidence_titles": [
+    "كيف أسجل كطالب جديد في الجامعة الإسلامية؟ ماذا أ",
+    "التواصل مع عمادة القبول والتسجيل"
+   ]
+  },
+  {
+   "file": "خطوات الالتحاق والبوابات الالكترونية والدفع.json",
+   "topic": "الرسوم الثابتة الفصلية",
+   "n_signature": 6,
+   "verdict": "partial",
+   "best_collection": "academic_programs",
+   "fact_ratio": 0.5,
+   "matched": [
+    "13",
+    "18",
+    "15"
+   ],
+   "evidence_titles": [
+    "قائمة برامج البكالوريوس في كلية الاقتصاد والعلوم",
+    "التاريخ والآثار — كلية الآداب — بكالوريوس",
+    "الدعوة والإعلام — كلية أصول الدين — بكالوريوس"
+   ]
+  },
+  {
+   "file": "خطوات الالتحاق والبوابات الالكترونية والدفع.json",
+   "topic": "بوابة الطالب — العلامات والجدول والوثائق",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "https://sportal.iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "كيف أسجل كطالب جديد في الجامعة الإسلامية؟ ماذا أ"
+   ]
+  },
+  {
+   "file": "خطوات الالتحاق والبوابات الالكترونية والدفع.json",
+   "topic": "منصة المودل والبريد الجامعي والمحاضرات المسجلة",
+   "n_signature": 3,
+   "verdict": "present",
+   "best_collection": "elearning",
+   "fact_ratio": 1.0,
+   "matched": [
+    "https://moodle.iugaza.edu.ps",
+    "https://lectures.iugaza.edu.ps",
+    "https://mail.students.iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "faq_017 — moodle_access",
+    "منصة المودل والبريد الجامعي والمحاضرات المسجلة"
+   ]
+  },
+  {
+   "file": "خطوات الالتحاق والبوابات الالكترونية والدفع.json",
+   "topic": "بوابة الطلبة الجدد والمستشار الذكي",
+   "n_signature": 4,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "https://newstd.iugaza.edu.ps",
+    "https://t.me/iug_induction_bot",
+    "00972594612002",
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "بوابة الطلبة الجدد والمستشار الذكي",
+    "التواصل مع عمادة القبول والتسجيل",
+    "كيف أسجل كطالب جديد في الجامعة الإسلامية؟ ماذا أ"
+   ]
+  },
+  {
+   "file": "خطوات الالتحاق والبوابات الالكترونية والدفع.json",
+   "topic": "طرق دفع الرسوم الجامعية إلكترونياً (E-SADAD)",
+   "n_signature": 4,
+   "verdict": "missing",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 0.25,
+   "matched": [
+    "https://www.iugaza.edu.ps/payment-methods/"
+   ],
+   "evidence_titles": [
+    "كيف أسجل كطالب جديد في الجامعة الإسلامية؟ ماذا أ"
+   ]
+  },
+  {
+   "file": "خطوات الالتحاق والبوابات الالكترونية والدفع.json",
+   "topic": "رسوم طلب الالتحاق للبكالوريوس والدراسات العليا",
+   "n_signature": 8,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 0.62,
+   "matched": [
+    "20",
+    "100%",
+    "2025/2026",
+    "40",
+    "100"
+   ],
+   "evidence_titles": [
+    "تفسيرات جدول الطالب الدراسي في مواقع الدراسة الا",
+    "خطوات دفع المستحقات بعد تقديم طلب الالتحاق للعام",
+    "التجسير من الدبلوم إلى البكالوريوس",
+    "التغيب عن الامتحان النهائي دون عذر"
+   ]
+  },
+  {
+   "file": "عن الجامعة الاسلامية - هوية وتاريخ وقيادة.json",
+   "topic": "تأسيس الجامعة الإسلامية ونشأتها",
+   "n_signature": 6,
+   "verdict": "present",
+   "best_collection": "university_profile",
+   "fact_ratio": 1.0,
+   "matched": [
+    "1978،",
+    "12/4/1977",
+    "1978",
+    "25",
+    "و5",
+    "11"
+   ],
+   "evidence_titles": [
+    "تأسيس الجامعة الإسلامية ونشأتها",
+    "تاريخ إنشاء كليات الجامعة",
+    "النظام الأكاديمي ومدة الدراسة في الجامعة",
+    "أعداد طلبة الجامعة وخريجيها وبرامجها"
+   ]
+  },
+  {
+   "file": "عن الجامعة الاسلامية - هوية وتاريخ وقيادة.json",
+   "topic": "رؤية الجامعة الإسلامية ورسالتها",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "university_profile",
+   "fact_ratio": 1.0,
+   "matched": [
+    "https://www.iugaza.edu.ps/aboutiug/"
+   ],
+   "evidence_titles": [
+    "رؤية الجامعة الإسلامية ورسالتها"
+   ]
+  },
+  {
+   "file": "عن الجامعة الاسلامية - هوية وتاريخ وقيادة.json",
+   "topic": "الإشراف على الجامعة وعضوياتها واعتمادها",
+   "n_signature": 0,
+   "verdict": "present",
+   "best_collection": "university_profile",
+   "fact_ratio": 0.9,
+   "matched": [],
+   "evidence_titles": []
+  },
+  {
+   "file": "عن الجامعة الاسلامية - هوية وتاريخ وقيادة.json",
+   "topic": "تصنيف الجامعة الإسلامية عربياً وعالمياً",
+   "n_signature": 6,
+   "verdict": "present",
+   "best_collection": "university_profile",
+   "fact_ratio": 1.0,
+   "matched": [
+    "2026",
+    "83",
+    "93)،",
+    "2025",
+    "1359",
+    "30"
+   ],
+   "evidence_titles": [
+    "تصنيف الجامعة الإسلامية عربياً وعالمياً"
+   ]
+  },
+  {
+   "file": "عن الجامعة الاسلامية - هوية وتاريخ وقيادة.json",
+   "topic": "رئيس الجامعة الإسلامية الحالي",
+   "n_signature": 2,
+   "verdict": "present",
+   "best_collection": "university_profile",
+   "fact_ratio": 1.0,
+   "matched": [
+    "2/12/2023",
+    "https://www.iugaza.edu.ps/aboutiug/كلمه-رييس-الجامعه/"
+   ],
+   "evidence_titles": [
+    "رئيس الجامعة الإسلامية الحالي"
+   ]
+  },
+  {
+   "file": "عن الجامعة الاسلامية - هوية وتاريخ وقيادة.json",
+   "topic": "أعداد طلبة الجامعة وخريجيها وبرامجها",
+   "n_signature": 11,
+   "verdict": "present",
+   "best_collection": "university_profile",
+   "fact_ratio": 1.0,
+   "matched": [
+    "10,000",
+    "17,800)،",
+    "100",
+    "171",
+    "11",
+    "33",
+    "166",
+    "2,000"
+   ],
+   "evidence_titles": [
+    "أعداد طلبة الجامعة وخريجيها وبرامجها"
+   ]
+  },
+  {
+   "file": "عن الجامعة الاسلامية - هوية وتاريخ وقيادة.json",
+   "topic": "النظام الأكاديمي ومدة الدراسة في الجامعة",
+   "n_signature": 5,
+   "verdict": "present",
+   "best_collection": "university_profile",
+   "fact_ratio": 1.0,
+   "matched": [
+    "16",
+    "128-136",
+    "ف152",
+    "258",
+    "152"
+   ],
+   "evidence_titles": [
+    "أعداد طلبة الجامعة وخريجيها وبرامجها",
+    "النظام الأكاديمي ومدة الدراسة في الجامعة"
+   ]
+  },
+  {
+   "file": "عن الجامعة الاسلامية - هوية وتاريخ وقيادة.json",
+   "topic": "تاريخ إنشاء كليات الجامعة",
+   "n_signature": 7,
+   "verdict": "present",
+   "best_collection": "university_profile",
+   "fact_ratio": 1.0,
+   "matched": [
+    "1978",
+    "1979-1980،",
+    "1980-1981،",
+    "1992-1993،",
+    "2004-2005،",
+    "2006،",
+    "2012"
+   ],
+   "evidence_titles": [
+    "تاريخ إنشاء كليات الجامعة"
+   ]
+  },
+  {
+   "file": "عن الجامعة الاسلامية - هوية وتاريخ وقيادة.json",
+   "topic": "قائمة كليات الجامعة الإسلامية الكاملة",
+   "n_signature": 3,
+   "verdict": "present",
+   "best_collection": "university_profile",
+   "fact_ratio": 1.0,
+   "matched": [
+    "11",
+    "https://www.iugaza.edu.ps/facalties/",
+    "80"
+   ],
+   "evidence_titles": [
+    "أعداد طلبة الجامعة وخريجيها وبرامجها",
+    "قائمة كليات الجامعة الإسلامية الكاملة"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "ترجمة الشهادة الصادرة بالإنجليزية وتصديق الترجمة",
+   "n_signature": 2,
+   "verdict": "partial",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 0.5,
+   "matched": [
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "تقديم أصل الشهادة: الوكالة أو النسخة الإلكترونية المؤقتة أو فقدان الأصل",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "مواعيد قبول الفصل الثاني والشهادات الخارجية",
+   "n_signature": 3,
+   "verdict": "present",
+   "best_collection": "contacts_and_staff",
+   "fact_ratio": 0.67,
+   "matched": [
+    "https://admission.iugaza.edu.ps/e3lan/",
+    "t.me/iugaza1"
+   ],
+   "evidence_titles": [
+    "قنوات الجامعة على مواقع التواصل الاجتماعي"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "المقابلات الشخصية وهل يوجد بديل أونلاين",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "العبء الدراسي الفصلي (الحد الأدنى والأقصى للساعات)",
+   "n_signature": 3,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 0.67,
+   "matched": [
+    "16",
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "كيف أسجل كطالب جديد في الجامعة الإسلامية؟ ماذا أ"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "لغة التدريس في البرامج",
+   "n_signature": 0,
+   "verdict": "partial",
+   "best_collection": "academic_programs",
+   "fact_ratio": 0.45,
+   "matched": [],
+   "evidence_titles": []
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "كتاب قبول رسمي لأغراض الفيزا أو السفر",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "متطلبات الجامعة والكلية والتخصص داخل الخطة الدراسية",
+   "n_signature": 0,
+   "verdict": "present",
+   "best_collection": "academic_regulations",
+   "fact_ratio": 0.77,
+   "matched": [],
+   "evidence_titles": []
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "جهة اعتماد الاستثناءات الأكاديمية",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "التقديم المؤقت بوثائق غير مصدقة وتصنيف فرع الشهادة غير المصنفة",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "المنح المفتوحة للتقديم الآن وتوقيت التقديم عليها",
+   "n_signature": 5,
+   "verdict": "partial",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 0.4,
+   "matched": [
+    "100%",
+    "2025-2026"
+   ],
+   "evidence_titles": [
+    "خطوات دفع المستحقات بعد تقديم طلب الالتحاق للعام",
+    "كيف أسجل كطالب جديد في الجامعة الإسلامية؟ ماذا أ"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "التحقق من حفظ وإرسال طلب الالتحاق عند غياب رسالة تأكيد واضحة",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 1.0,
+   "matched": [
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  },
+  {
+   "file": "مسائل تحتاج تأكيد الجامعة.json",
+   "topic": "تفاصيل مختبرات ومرافق الأقسام (مثل هندسة الحاسوب)",
+   "n_signature": 1,
+   "verdict": "present",
+   "best_collection": "admissions_and_registration",
+   "fact_ratio": 1.0,
+   "matched": [
+    "33"
+   ],
+   "evidence_titles": [
+    "كيف أتواصل مع القبول والتسجيل؟ ما أرقام التواصل؟"
+   ]
+  },
+  {
+   "file": "معدل قبول الطب والتخصصات التنافسية.json",
+   "topic": "معدل قبول كلية الطب البشري",
+   "n_signature": 5,
+   "verdict": "partial",
+   "best_collection": "academic_calendar_and_current_status",
+   "fact_ratio": 0.4,
+   "matched": [
+    "2025/2026",
+    "regist@iugaza.edu.ps"
+   ],
+   "evidence_titles": [
+    "هل الدراسة حضورية أم إلكترونية الآن؟",
+    "قبول الدراسات العليا 2026/2027 — مفتوح الآن"
+   ]
+  }
+ ]
+}
