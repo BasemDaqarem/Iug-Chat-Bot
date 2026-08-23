@@ -1407,9 +1407,90 @@ def has_attached_pronominal_reference(question: str) -> bool:
                         }
                         if base in earlier:
                             break  # مرجعها مقيدّ محلياً في نفس الرسالة
+                        # موضوعٌ صريح مسمّى قبل اللصيقة في الرسالة نفسها
+                        # («برنامج الطب رسومه…») يقيد إحالتها محلياً أيضاً،
+                        # فلا تفتح سجل حوارٍ لا علاقة له بالموضوع المذكور.
+                        if _same_turn_named_subject(
+                            raw_words[:position]
+                        ):
+                            break
                         return True
             normalized_seen.append(word)
     return False
+
+
+# موضوع أكاديمي صريح مذكور قبل الضمير المتصل في الرسالة نفسها يقيد
+# إحالته محلياً: «برنامج الطب رسومه…»، «علوم البحار مقرراتها…»،
+# «الهندسة المعمارية خطتها…». الحكم على ما يسبق اللفظة الحاملة للصيقة
+# مباشرةً (آخر كلمتين دالتين ضمن نافذة ضيقة) لا على السؤال كله — لا
+# اختصارٌ بسياقٍ أكاديمي عام يلتقط كل جملة فيها كلمة جامعية.
+_SAME_TURN_SUBJECT_HEADS = frozenset(
+    normalize_arabic(value) for value in (
+        "برنامج", "تخصص", "كلية", "قسم", "مسار",
+        "بكالوريوس", "ماجستير", "دكتوراه", "دبلوم",
+    )
+)
+_SAME_TURN_NON_NAMES = frozenset(
+    normalize_arabic(value) for value in (
+        "في", "من", "على", "عن", "الى", "مع", "هذا", "هذه", "هذول",
+        "كم", "شو", "وش", "ماذا", "مين", "اين", "وين", "متى",
+        "كيف", "هل", "ايش", "ليش", "بدي", "اريد", "عند", "طيب",
+        "تمام", "يعني", "اللي", "الذي", "التي", "ايضا", "كمان",
+        "وايمتى", "فايمتى", "وقديش",
+    )
+)
+
+
+def _same_turn_named_subject(prefix_words: list[str]) -> bool:
+    """هل ذُكر قبل اللصيقة موضوعٌ أكاديمي مسمّى يقيّدها في نفس الرسالة؟
+
+    القرينة موضعية ومقيدة: اسمٌ مدوَّن من المدونة، أو رأسُ طلبٍ أكاديمي
+    («برنامج/تخصص/كلية…») متبوعاً باسم، أو اسمان متتاليان أحدهما بساقِ
+    كيان أكاديمي («علوم البحار»). غيابها يعني أن الضمير قد يشير إلى دور
+    سابق فيبقى عابراً للأدوار كما هو.
+    """
+    if not prefix_words:
+        return False
+    prefix_text = " ".join(str(value) for value in prefix_words)
+    # اسم مدوَّن حقيقي قبل الضمير أقوى قرينة الإسناد المحلي.
+    if name_vocabulary.installed().names_in(prefix_text):
+        return True
+
+    def _plausible_name(token: str) -> bool:
+        return (
+            len(token) >= 3
+            and not token.isdigit()
+            and token not in _SAME_TURN_NON_NAMES
+        )
+
+    def _entity_stemmed(token: str) -> bool:
+        return any(mark in token for mark in _FACULTY_MARKS)
+
+    window = [
+        normalize_arabic(value)
+        for value in prefix_words[-4:]
+        if normalize_arabic(value) not in _SAME_TURN_NON_NAMES
+    ]
+    if len(window) >= 2:
+        head, name_token = window[-2], window[-1]
+        return bool(
+            (
+                head in _SAME_TURN_SUBJECT_HEADS
+                and _plausible_name(name_token)
+            )
+            or (
+                _plausible_name(head)
+                and _plausible_name(name_token)
+                and (
+                    _entity_stemmed(head)
+                    or head in _SAME_TURN_SUBJECT_HEADS
+                )
+            )
+        )
+    if len(window) == 1:
+        return _plausible_name(window[0]) and _entity_stemmed(window[0])
+    return False
+
 
 # ضمير منفصل مع أداة سؤال، بلا أي موضوع صريح، لا يمكن أن يُفهم وحده:
 # «ما هم؟/شو هي؟/هم؟».  لا نضيف «هم/هي/هو» إلى قائمة الإحالة العامة؛
@@ -1562,6 +1643,30 @@ def has_same_turn_reference_anchor(question: str) -> bool:
     return False
 
 
+# أسماء الإحالة المملوكة بضمير («رسومه»، «شروطها») قد يكون مرجعُها موضوعاً
+# مسمّى في الرسالة نفسه لا الدورَ السابق — تُخضع لقرينة الموضوع الصريح
+# قبلها، بخلاف أسماء الإشارة وأفعال التعداد التي لا تُقيَّد محلياً.
+_POSSESSIVE_ANAPHORA_NOUNS = frozenset({
+    "الرقم", "رقمه", "رقمها", "مكانه", "مكانها",
+    "شروطه", "شروطها", "رسومه", "رسومها", "رابطه", "رابطها",
+})
+
+
+def _anaphora_hit_locally_bound(hit: str, question: str) -> bool:
+    if hit not in _POSSESSIVE_ANAPHORA_NOUNS:
+        return False
+    raw_words = [
+        value.strip("؟،؛")
+        for value in _RAW_ARABIC_WORD_RE.findall(str(question or ""))
+        if value.strip("؟،؛")
+    ]
+    for index, value in enumerate(raw_words):
+        if normalize_arabic(value) == hit:
+            return _same_turn_named_subject(raw_words[:index])
+    # لم تُعثر لللفظة موضعاً في التقسيم الخام: لا قرينة إسنادٍ محلي.
+    return False
+
+
 def has_reference_tokens(question: str) -> bool:
     """هل في السؤال إشارة عائدة («اذكرهم»، «هذا»...)؟ إجابة سؤال كهذا تعتمد
     على سياق محادثة صاحبه، فلا يجوز تخزينها في كاش مشترك يقدّمها لغيره
@@ -1575,7 +1680,11 @@ def has_reference_tokens(question: str) -> bool:
         and not has_same_turn_reference_anchor(question)
     ):
         return True
-    if token_set & (_ANAPHORA_TOKENS | _PREFIXED_DEMONSTRATIVES):
+    anaphora_hits = token_set & (_ANAPHORA_TOKENS | _PREFIXED_DEMONSTRATIVES)
+    if anaphora_hits and not all(
+        _anaphora_hit_locally_bound(hit, question)
+        for hit in anaphora_hits
+    ):
         return True
     # Common nouns are referential only in short/elliptical questions.  A
     # self-contained query such as «أريد الخطة الدراسية لهندسة الحاسوب» must
@@ -1758,6 +1867,11 @@ def is_assistant_response_reference(question: str) -> bool:
     answer_marks = (
         "اجابتك", "جوابك", "ردك", "النقطه السابقه", "النقطة السابقة",
         "ما قصدك", "ماذا تقصد", "اشرح كلامك", "وضح كلامك",
+        # «وش قصدك؟/شو تقصد؟» تسائل معنى جواب المساعد بلفظٍ دارجٍ لا فصيح:
+        # بلاها يسقط الدور في المتابعة العامة فيورث موضوع المستخدم بدل
+        # البقاء إحالةً إلى ذلك الجواب.
+        "شو قصدك", "وش قصدك", "ايش قصدك", "وايش قصدك",
+        "شو تقصد", "وش تقصد", "ايش تقصد",
     )
     return any(normalize_arabic(mark) in norm for mark in answer_marks)
 
@@ -1858,7 +1972,17 @@ def challenges_previous_answer(question: str, history: list) -> bool:
 
     # (3) الرجوع إلى ما قبله — بأيّ من ثلاثة مسالك بنيوية.
     current_terms = content_terms(question)
-    if len(current_terms) <= _CHALLENGE_MIN_STANDALONE_TERMS and len(tokens) <= 3:
+    if (
+        len(current_terms) <= _CHALLENGE_MIN_STANDALONE_TERMS
+        and len(tokens) <= 3
+        # متابعةٌ إليبتيكية مُرساةٌ بموضوع المستخدم نفسه («شو شروطها؟» بعد
+        # «احكي لي عن منحة الامتياز»، «وش عن الهندسة؟») تحمل آليةَ إحالةٍ
+        # (ضميراً متصلاً/عطفاً استفهامياً) يعيد بوابةُ تاريخ المستخدم
+        # التعرف عليها: مرجعُها دورُ المستخدم السابق لا جوابُ المساعد،
+        # فلا يجوز لهذا الذراع الضعيفة أن تبتلعها. الاعتراض الصريح بلا
+        # أي مرتكز مستخدم («ليش؟»، «ليش 80؟») يبقى هنا كما هو.
+        and not needs_history_context(question)
+    ):
         # دورٌ لا يحمل ما يُبحث به («ليش؟») لا يمكن أن يكون سؤالاً مستقلاً
         # ما دام قبله جوابُ مساعدٍ طازج: مرجعه الوحيد هو ذلك الجواب.
         return True

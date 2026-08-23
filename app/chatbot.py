@@ -1365,9 +1365,18 @@ class IUGChatbot:
         # ثبت حياً L3-01: «طالب آداب 15 ساعة كم بكلف الفصل؟» وُجه بسؤال
         # توضيح رغم اكتمال الادعاء. تبقى الجمل غير المحلولة بلا ادعاءاتٍ
         # ملموسة تخوض التوضيح كما هي.
+        # البوابتان متفقتان: الجملة غير المحلولة تُحتسب من الخطة ومن
+        # المخطِّط معاً — كما في البوابة المرجعية أعلاه — فلا يُكفّ
+        # استيضاحٌ حقيقي لأن جملته سُجلت لدى المخطِّط وحده.
+        semantic_unresolved = [
+            str(item).strip()
+            for item in (semantic.get("unresolved_clauses") or [])
+            if str(item).strip()
+        ]
         if (
             semantic.get("needs_clarification")
             and plan.requires_clarification
+            and not semantic_unresolved
             and _clarification_lacks_anchor(plan)
         ):
             plan.requires_clarification = False

@@ -283,7 +283,15 @@ def metadata_filter_for_claim(plan, claim=None) -> dict:
         }
     field_name = getattr(claim, "canonical_field", None)
     record_types_by_field = {
-        "fee": ["fee", "academic_program", "payment_method"],
+        # مدوّنة v2 توثّق الرسوم في سجلات faq/admission_knowledge/procedure
+        # أيضاً (الرسوم الثابتة الفصلية سجلُ أسئلةٍ شائعة): حصرُ الأنواع في
+        # fee/academic_program/payment_method كان يستبعد السجل الموثّق قبل
+        # الترتيب أصلاً فيسأل السؤال العام «كم الثوابت؟» بلا أي دليل. لا
+        # يتغير top_k هنا: الترتيب هو من يختار، والقائمة تفتح الباب فقط.
+        "fee": [
+            "fee", "academic_program", "payment_method",
+            "faq", "admission_knowledge", "procedure",
+        ],
         "admission_cutoff": [
             "academic_program", "program_catalog",
             "admission_knowledge", "admission_rule",

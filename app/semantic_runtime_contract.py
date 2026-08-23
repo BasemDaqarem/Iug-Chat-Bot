@@ -1955,13 +1955,18 @@ def _propagate_clarification(plan: Any, frame: Any, semantic: dict[str, Any]) ->
     all_unresolved = unresolved_now + [
         x for x in semantic_unresolved if x.strip()
     ]
-    has_concrete_claim = any(
+    # الكفّ يشترط أن تكون كلُّ ادعاءات الخطة قابلة للبحث (لكلٍّ كيانٌ أو
+    # استعلام استرجاع). ادعاءٌ ملموسٌ واحد لا يكفي: في الطلب المركّب
+    # («سعر ساعة الطب، وما المقصود بالثوابت؟») يظل البند الثاني بلا
+    # مرتكز بحثٍ فيبقى الغموض ملموساً ويُطلق الاستيضاح — مطابقةٌ لبوابة
+    # الدفاع الثانية في chatbot._clarification_lacks_anchor.
+    claims_all_searchable = all(
         str(getattr(c, "entity", "") or "").strip()
         or str(getattr(c, "retrieval_query", "") or "").strip()
         for c in claims_now
     )
     suppress_reason = None
-    if claims_now and has_concrete_claim and not all_unresolved:
+    if claims_now and claims_all_searchable and not all_unresolved:
         suppress_reason = "concrete_claims_no_unresolved"
     elif (
         str(semantic.get("scope") or "") == "outside_university"

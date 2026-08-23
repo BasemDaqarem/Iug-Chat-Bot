@@ -13,7 +13,11 @@ import re
 from typing import Any
 
 from app import name_vocabulary
-from app.conversation_frame import ConversationFrame, QueryPlan
+from app.conversation_frame import (
+    FIXED_SEMESTER_FEE_RESOURCE,
+    ConversationFrame,
+    QueryPlan,
+)
 from app.text_norm import normalize_arabic, tokenize
 
 
@@ -438,6 +442,27 @@ def _has_exact_value(field_name: str, text: str) -> bool:
     return True
 
 
+_FIXED_FEE_IDENTITY_RE = re.compile(r"(?<!\w)(?:ال)?(?:ثوابت|ثابته)(?!\w)")
+# نفي الهوية: «رسوم غير ثابتة» تذكر الجذر لتنفيه، فلا تحقق هوية الرسم
+# الثابت ولا يصح أن تُستوفى به ادعاء النوع المكتوب.
+_FIXED_FEE_IDENTITY_NEGATION_RE = re.compile(
+    r"(?:غير|بدون|بلا|عدا|ماعدا|ما عدا)\s+(?:ال)?(?:ثوابت|ثابته)"
+)
+
+
+def _has_fixed_semester_fee_identity(text: str) -> bool:
+    """Does this evidence unit name the fixed semester fee itself?
+
+    «الثابتة» تُطبَّع إلى «الثابته»، و«الثوابت» اسمٌ آخر للرسم نفسه في
+    المدوّنة. المطابقة على حدّ الكلمة، ومستبَقٌ بنفيٌ صريح («غير ثابتة»)
+    كي لا يستوفي ادعاءً بالنوع نصٌّ ينفي الثبات.
+    """
+    norm = normalize_arabic(text)
+    if not _FIXED_FEE_IDENTITY_RE.search(norm):
+        return False
+    return not _FIXED_FEE_IDENTITY_NEGATION_RE.search(norm)
+
+
 def _structured_fee_matches_entity(
     text: str, entity_terms: list[str]
 ) -> bool | None:
@@ -775,6 +800,24 @@ def build_evidence_map(
                     ),
                 )
             relationship_unresolved = False
+            if (
+                claim.canonical_field == "fee"
+                and getattr(claim, "resource_type", None)
+                == FIXED_SEMESTER_FEE_RESOURCE
+            ):
+                # موردٌ مكتوب بالنوع: الدليل لا يكفي أن يكون رسماً — عليه
+                # أن يحمل هوية الرسم الثابت نفسها («الثوابت»). إبقاء صفوف
+                # الرسوم العامة كان يجعل تغطية الادعاء تُستوفى بأول رقم
+                # مجاور (ساعة ماجستير مثلاً) بدل القيمة الموثّقة المطلوبة.
+                typed_indexes = [
+                    index for index in indexes
+                    if _has_fixed_semester_fee_identity(all_evidence[index])
+                ]
+                if indexes and not typed_indexes:
+                    relationship_unresolved = True
+                    indexes = []
+                else:
+                    indexes = typed_indexes
             if (
                 claim.canonical_field == "link"
                 and getattr(claim, "resource_type", None) == "study_plan"

@@ -1287,6 +1287,154 @@ _DRAWING_OBJECT_RE = re.compile(
 )
 
 
+# ── نوعُ موردٍ مالي مُكتوب في الكود: الرسم الثابت الفصلي («الثوابت») ──────
+# «كم الرسوم الثابتة الفصلية في الجامعة؟» سؤالٌ عن رسمٍ جامعيٍّ واحد موثّق،
+# لا عن رسوم برنامج: إخراجُ عبارة المستخدم كياناً («الرسوم الثابته
+# الفصليه») كان يجعل عقد الأدلة يشترط العبارة نفسها ويترك السجل الصحيح
+# بلا ربط. النوع يبقى قيمةً كودية ثابتة تشاركها طبقة الأدلة.
+FIXED_SEMESTER_FEE_RESOURCE = "fixed_semester_fee"
+
+_FIXED_FEE_SURFACE_RE = re.compile(
+    r"(?<!\w)(?:ال)?ثوابت(?!\w)"
+    r"|(?:ال)?رسوم\s+(?:ال)?ثابت"
+    r"|رسم\s+(?:ال)?ثابت"
+)
+# «بدون الثوابت» استبعادٌ صريح للنوع لا طلبٌ له (ثبت حياً L3-02).
+_FIXED_FEE_EXCLUSION_RE = re.compile(
+    r"(?:بدون|بلا|عدا|ماعدا|ما عدا|غير)\s+(?:ال)?(?:ثوابت|رسوم\s+(?:ال)?ثابت)"
+)
+
+# وصف السائل نفسه طالباً («أنا طالب آداب…», «طالب هندسة مسجل…») سياقُ
+# هوية يُربط عبر قاموس الأسماء المنصَّب من المدوّنة نفسها، لا عبر حرفية
+# سؤال بعينه ولا عبر بقية الجملة كلها كياناً.
+_SELF_DESCRIPTION_CUE_RE = re.compile(
+    r"(?<!\w)(?:انا\s+)?(?:طالب(?:ه|ة)?|دارس(?:ه|ة)?|دراس[هة])\s+"
+)
+_SELF_DESCRIPTION_MAX_SPAN = 4
+_SELF_DESCRIPTION_TAIL_TOKENS = 8
+
+
+def _requests_fixed_semester_fee(clause: str) -> bool:
+    """هل البند يطلب الرسم الثابت الفصلي («الثوابت») طلباً لا استبعاداً؟"""
+    norm = normalize_arabic(clause)
+    if not _FIXED_FEE_SURFACE_RE.search(norm):
+        return False
+    return not _FIXED_FEE_EXCLUSION_RE.search(norm)
+
+
+def _self_described_academic_entity(text: str) -> tuple[str | None, str | None]:
+    """Bind a student self-description to one corpus name via the vocabulary.
+
+    Returns ``(official_spelling, kind)`` where kind is ``faculty`` or
+    ``program`` — only names the installed corpus vocabulary declares can
+    bind, so an unknown wording degrades to the previous behaviour instead of
+    inventing an entity.
+    """
+    vocabulary = name_vocabulary.installed()
+    if not vocabulary:
+        return None, None
+    norm = normalize_arabic(text or "")
+    match = _SELF_DESCRIPTION_CUE_RE.search(norm)
+    while match:
+        tokens = tokenize(norm[match.end():])[:_SELF_DESCRIPTION_TAIL_TOKENS]
+        found = _resolve_self_description_span(tokens, vocabulary)
+        if found:
+            return found
+        match = _SELF_DESCRIPTION_CUE_RE.search(norm, match.end())
+    return None, None
+
+
+def _recognized_fee_target(candidate: str | None) -> tuple[str | None, str | None]:
+    """One corpus-recognized program/faculty name inside a fee target.
+
+    The claim chain's own entity result is the authority on which words name
+    the requested fee's owner; here we only check whether the vocabulary can
+    pin an official identity inside it. Used so an explicitly named target
+    («رسوم الطب البشري») always outranks the asker's self-description.
+    """
+    vocabulary = name_vocabulary.installed()
+    value = str(candidate or "").strip()
+    if not value or not vocabulary:
+        return None, None
+    for kind in ("program", "faculty"):
+        official = vocabulary.official_name_in_as(value, kind)
+        if official:
+            return official, kind
+    return None, None
+
+
+# ذيلُ طلبِ رسمٍ مسمّى: ما يلي «رسوم/سعر/كلفة» مباشرةً هو المرشَّح لكونه
+# هدف الرسم (اسم برنامج/كلية). يُفحص عبر قاموس الأسماء لا حرفيات أسئلة،
+# ويميّز «كم رسوم هندسة الحاسوب مع الثوابت؟» (مركّب) عن «كم الثوابت
+# لطلاب الطب؟» (ثوابتٌ فقط مؤهَّلة بجمعية طلبية).
+_NAMED_FEE_TAIL_RE = re.compile(
+    r"(?:رسوم|سعر|كلفه|تكلفه)\s+((?:ال)?[ء-ي]+(?:\s+(?:ال)?[ء-ي]+)*)"
+)
+# إذا كان رأسُ الطلب نفسه هو الرسم الثابت («رسوم الثوابت»، «الرسوم
+# الثابتة») فكلُّ اسمٍ لاحق مؤهِّلٌ (جمعية طلبية/نطاق) لا هدفُ رسم
+# برنامج — وإلا صار «كم رسوم الثوابت لطلاب الطب؟» سؤالَ رسومِ طب.
+_FIXED_FEE_HEAD_TAIL_RE = re.compile(r"^(?:ال)?(?:ثوابت|ثابته)(?:\s|$)")
+
+
+def _resolved_named_program_fee(clause: str | None) -> tuple[str | None, str | None]:
+    """Recognized program/faculty fee target independently named in the clause."""
+    vocabulary = name_vocabulary.installed()
+    norm = normalize_arabic(clause or "")
+    if not vocabulary or not norm:
+        return None, None
+    best: str | None = None
+    for match in _NAMED_FEE_TAIL_RE.finditer(norm):
+        value = match.group(1)
+        if _FIXED_FEE_HEAD_TAIL_RE.match(value):
+            # رأس الطلب هو الثوابت نفسها: الاسم اللاحق مؤهِّل لا هدف.
+            continue
+        if best is None or len(value) > len(best):
+            best = value
+    if not best:
+        return None, None
+    result = _recognized_fee_target(best)
+    if result[0]:
+        return result
+    # جرّ ملتصق بالاسم («للطب البشري»، «لتخصص الهندسة»): تُجرَّب صيغتا
+    # الفك بعد فشل الصيغة الحرفية، والقاموس يمنع أي ربط غير موثّق.
+    for variant in (
+        re.sub(r"(?:^|\s)لل", " ال", best),
+        re.sub(r"(?:^|\s)ل", " ", best),
+    ):
+        variant = variant.strip()
+        if variant and variant != best:
+            result = _recognized_fee_target(variant)
+            if result[0]:
+                return result
+    return None, None
+
+
+def _resolve_self_description_span(
+    tokens: list[str],
+    vocabulary,
+) -> tuple[str | None, str | None]:
+    """Longest whitelist-resolved span after the cue; ال-restored variants.
+
+    Conversational Arabic drops the definite article («طالب آداب») while the
+    records keep it («كلية الآداب»), so each candidate is tried as written and
+    once more with the article restored on its head token.
+    """
+    for width in range(min(_SELF_DESCRIPTION_MAX_SPAN, len(tokens)), 0, -1):
+        for start in range(0, len(tokens) - width + 1):
+            span_tokens = tokens[start:start + width]
+            heads = [span_tokens[0]]
+            restored = "ال" + span_tokens[0]
+            if restored != span_tokens[0]:
+                heads.append(restored)
+            for kind in ("program", "faculty"):
+                for head in heads:
+                    surface = " ".join([head, *span_tokens[1:]])
+                    official = vocabulary.official_name_in_as(surface, kind)
+                    if official:
+                        return official, kind
+    return None, None
+
+
 def _claim_marker_matches(
     *,
     field_name: str,
@@ -1802,6 +1950,64 @@ def _build_claims(
                 claim_text, question, context
             )
         )
+        # رسوم الثوابت نوعُ رسمٍ موثّق لا كيانُ برنامج، و«طالب آداب» وصفُ
+        # هوية السائل لا بقيةُ جملة: كلاهما كان ينتهي كياناً محرفاً
+        # («بكلفني الفصل كامل الثوابت») يشترطه عقد الأدلة فيسقط الربط.
+        self_described_entity, self_described_kind = (
+            (None, None)
+            if field_name != "fee"
+            else _self_described_academic_entity(question)
+        )
+        requests_fixed_fee = (
+            field_name == "fee"
+            and not list_selection_reference
+            and _requests_fixed_semester_fee(clause)
+        )
+        named_compound_target = None
+        if field_name == "fee" and not list_selection_reference:
+            claim_scope = dict(scope)
+            if self_described_entity:
+                # الأولوية المطلوبة: هدف الرسوم المسمّى صراحةً («رسوم الطب
+                # البشري»، «الساعة في الهندسة») يتفوق دائماً على وصف السائل
+                # نفسه («طالب آداب») — الوصف fallback لغياب هدفٍ صالح
+                # (شكل L3-01) لا بديلٌ عنه. التعرف على الهدف عبر قاموس
+                # الأسماء لا عبر حرفية سؤال.
+                explicit_target, explicit_kind = _recognized_fee_target(entity)
+                if explicit_target:
+                    entity = explicit_target
+                    entity_kind_override = explicit_kind
+                else:
+                    entity = self_described_entity
+                    entity_kind_override = self_described_kind
+                # «طالب آداب ومسجل 15 ساعة هذا الفصل» يصف طالبَ بكالوريوس
+                # حالياً ما لم يسمِّ مرحلة أعلى: حصرُ رسوم الساعة بمرحلته
+                # يمنع أن تُستوفى بساعة ماجستير. يبقى التقييد على مستوى
+                # الادعاء وحده فلا يتأثر ادعاء الثوابت الجامعي الموحّد.
+                if entity_kind_override and not scope.get("degree_level"):
+                    claim_scope["degree_level"] = (
+                        query_rewrite.detect_degree_level(question)
+                        or "bachelor"
+                    )
+            elif requests_fixed_fee:
+                # مركّب صريح («سعر ساعة X مع الثوابت», «رسوم X مع الثوابت»):
+                # هدف الرسوم المسمّى يحتفظ بادعائه العادي، ويُضاف ادعاء
+                # مستقل للثوابت — لا يُمحو الهدف كي لا يتلاشى سعر الساعة.
+                named_compound_target, named_compound_kind = (
+                    _resolved_named_program_fee(clause)
+                )
+                if named_compound_target:
+                    entity = named_compound_target
+                    entity_kind_override = named_compound_kind
+                else:
+                    # ثوابتٌ خالصة (ربما مؤهَّلة بجمعية طلبية) بلا طلب رسم
+                    # برنامج/ساعة: ادعاء النوع الموحد وحده هو الصحيح.
+                    entity = None
+                    entity_kind_override = None
+            else:
+                entity_kind_override = None
+        else:
+            claim_scope = scope
+            entity_kind_override = None
         study_plan_resource = bool(
             field_name == "link"
             and query_rewrite.is_academic_study_plan_request(question)
@@ -1846,20 +2052,47 @@ def _build_claims(
             surface_text=clause,
             canonical_field=field_name,
             entity=entity,
-            scope=dict(scope),
+            scope=dict(claim_scope),
             answer_type=answer_type,
             time_state=time_state,
             retrieval_query=_claim_query(claim_text, entity, field_name),
             resolution_source=resolution_source,
             confidence=resolution.confidence if resolution else 1.0,
-            resource_type=("study_plan" if study_plan_resource else None),
+            resource_type=(
+                "study_plan" if study_plan_resource
+                else FIXED_SEMESTER_FEE_RESOURCE
+                if requests_fixed_fee
+                and not (self_described_entity or named_compound_target)
+                else None
+            ),
             entity_kind=(
                 query_rewrite.study_plan_entity_kind(
                     question, program=plan_program,
                 )
-                if study_plan_resource else None
+                if study_plan_resource else entity_kind_override
             ),
         ))
+        if requests_fixed_fee and (
+            self_described_entity or named_compound_target
+        ):
+            # طلبٌ واحد يحمل موردَين مستقلَّين: رسم الثوابت الجامعي ورسوم
+            # ساعة كلية السائل. ادعاء مخصص لكل مورد يعطي كلًّا منهما حظّ
+            # استرجاع محفوظاً بدل أن يزيحه الآخر من نافذة top-k.
+            claims.append(ClaimRequirement(
+                claim_id=f"claim_{len(claims) + 1}",
+                surface_text=clause,
+                canonical_field="fee",
+                entity=None,
+                scope=dict(scope),
+                answer_type=answer_type,
+                time_state=time_state,
+                retrieval_query=_claim_query(
+                    f"{clause} الرسوم الثابتة الفصلية", None, "fee",
+                ),
+                resolution_source="typed_fee_subtype",
+                confidence=1.0,
+                resource_type=FIXED_SEMESTER_FEE_RESOURCE,
+            ))
         # سمات الكيان المطلوبة في البند نفسه (اسم/بريد/رابط) تُصبح ادعاءات
         # مستقلة باستعلاماتها: كل فرع يسترجع لنفسه بدل أن يبتلع أحدُهما الآخر.
         for facet_field, facet_answer_type in _clause_facets(clause, field_name):
@@ -2304,6 +2537,16 @@ def build_query_plan(
     }
     if validated_reference_program:
         plan_entities["program"] = validated_reference_program
+    # ربطُ وصف السائل نفسه («طالب آداب») عبر قاموس الأسماء يصبح فتحةً
+    # مكتوبة في الخطة، فتعمل بها مطابقة الأدلة والفلاتر بنوعها (faculty/
+    # program) لا كنصٍّ حر.
+    typed_bindings: dict[str, str] = {}
+    for claim in claims:
+        kind = getattr(claim, "entity_kind", None)
+        if claim.entity and kind in {"faculty", "program"}:
+            typed_bindings.setdefault(kind, claim.entity)
+    for kind, value in typed_bindings.items():
+        plan_entities.setdefault(kind, value)
     plan = QueryPlan(
         original_question=question,
         standalone_query=standalone,
