@@ -372,6 +372,13 @@ def classify_context_mode(question: str, history: list) -> str:
         # attached pronoun such as «منها» must not open unrelated dialogue
         # history or turn a new-session compound question into a clarification.
         return CONTEXT_INDEPENDENT
+    # دورٌ يعترض على جواب المساعد أو يستفسر عن قيمةٍ منه يبقى إشارةً إلى
+    # ذلك الجواب مهما حمل من إحالات لفظية («غير متوفره وانت تقول 80؟») —
+    # أولويته أعلى من التصنيف المرجعي العام الذي يليه.
+    if has_fresh_anchor and query_rewrite.challenges_previous_answer(
+        question, history
+    ):
+        return CONTEXT_ASSISTANT_REFERENCE
     academic_constraint_followup = (
         query_rewrite.needs_academic_constraint_context(question, history)
     )
@@ -379,15 +386,8 @@ def classify_context_mode(question: str, history: list) -> str:
         not query_rewrite.needs_history_context(question)
         and not academic_constraint_followup
     ):
-        # آخر فحص قبل قطع السجل: هل هذا الدور اعتراضٌ على الجواب السابق؟
-        # الاعتراض لا يحمل ضميراً عائداً ولا اسم كيان، فكان يمرّ من هنا
-        # «مستقلاً» ثم يُجاب تحيةً لأنه بلا موضوع. الفحص بنيوي، ولا يمكنه
-        # إلا أن يحوّل «مستقلاً» إلى «إشارة إلى جواب المساعد» — فلا يمسّ
-        # أيّ متابعة تُصنَّف اليوم تصنيفاً صحيحاً.
-        if has_fresh_anchor and query_rewrite.challenges_previous_answer(
-            question, history
-        ):
-            return CONTEXT_ASSISTANT_REFERENCE
+        # آخر فحص قبل قطع السجل: لا تحدٍّ للجواب السابق ولا إحالة مرجعية
+        # ⇒ سؤال مستقل معزول كما هو.
         return CONTEXT_INDEPENDENT
     if not has_fresh_anchor:
         return CONTEXT_AMBIGUOUS

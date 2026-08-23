@@ -138,6 +138,15 @@ _EXACT_PHONE_RE = re.compile(
     r"(?<!\d)(?:\+|00)?\d[\d\s().-]{7,}\d(?!\d)"
 )
 
+# التواريخ بأصنافها (ISO وميلادي المختصر) تشبه شكل الهاتف؛ تُحمى مؤقتاً
+# كي لا يجتذبها حاجب الهواتف فيُفرغ سجلات التقويم من قيمها
+# («الدراسة: إلى ؛» — ثبت حياً L3-05/L3-01 بتاريخ 2026-08-23).
+_EXACT_DATE_GUARD_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}\b"
+    r"|\b\d{1,2}/\d{1,2}/\d{4}\b"
+    r"|\b\d{4}/\d{1,2}/\d{1,2}\b"
+)
+
 _ADMISSION_PROFILE_FIELD_MARKERS = {
     "cutoff": ("معدل", "مفتاح القبول", "الحد الادني", "اقل معدل"),
     "fee": ("رسوم", "سعر", "تكلف"),
@@ -318,6 +327,14 @@ def project_requested_exact_resources(
         lines: list[str] = []
         for raw_line in str(chunk).splitlines():
             line = raw_line
+            guards: dict[str, str] = {}
+
+            def _guard_date(match: "re.Match[str]") -> str:
+                key = f"\x00d{len(guards)}\x00"
+                guards[key] = match.group(0)
+                return key
+
+            line = _EXACT_DATE_GUARD_RE.sub(_guard_date, line)
             if not keep_links:
                 line, count = _EXACT_URL_RE.subn("", line)
                 removed += count
@@ -326,6 +343,8 @@ def project_requested_exact_resources(
                 removed += count
                 line, count = _EXACT_PHONE_RE.subn("", line)
                 removed += count
+            for key, token in guards.items():
+                line = line.replace(key, token)
             cleaned = re.sub(r"[ \t]{2,}", " ", line).strip()
             if cleaned in {"", "المصدر:", "الرابط:", "البريد:", "الهاتف:"}:
                 continue
@@ -1362,6 +1381,34 @@ def has_attached_pronominal_reference(question: str) -> bool:
         for suffix in _ATTACHED_REFERENCE_SUFFIXES:
             if raw_word.endswith(suffix) and len(raw_word) - len(suffix) >= 3:
                 return True
+    # كانت القاعدة أعلاه تُقيّد الكلمة الأخيرة وحدها، فتفوت ضمائرُ متصلةٍ
+    # في وسط السؤال («وإيمتى امتحاناتها النهائية؟» آخر كلمة مُعرّفة
+    # بالـال). التوسعة: أي كلمة غير معرّفة تحمل لصيقةً منتجية، بشرط ألا
+    # تكون قاعدتها مذكورة توكناً مستقلاً قبلها في نفس الرسالة — فحينئذ
+    # المرجع محليّ (نفس الدور) لا عابرٌ للأدوار.
+    normalized_seen = []
+    # جملة موصولة («البرامج اللي تضمها الجامعة») سياقٌ أكاديمي مكتمل
+    # ذاتياً ولو حملت لصيقة وسطية — لا تعابُر الأدوار.
+    if not any(tok in _RELATIVE_CLAUSE_TOKENS for tok in raw_words):
+        for position, candidate in enumerate(raw_words[:-1]):
+            word = normalize_arabic(candidate)
+            if word in _ATTACHED_REFERENCE_CLITICS:
+                return True
+            if len(candidate) >= 5 and not candidate.startswith("ال"):
+                for suffix in _ATTACHED_REFERENCE_SUFFIXES:
+                    if candidate.endswith(suffix):
+                        base_len = len(candidate) - len(suffix)
+                        if base_len < 3:
+                            continue
+                        base = candidate[:base_len]
+                        earlier = {
+                            normalize_arabic(value)
+                            for value in raw_words[:position]
+                        }
+                        if base in earlier:
+                            break  # مرجعها مقيدّ محلياً في نفس الرسالة
+                        return True
+            normalized_seen.append(word)
     return False
 
 # ضمير منفصل مع أداة سؤال، بلا أي موضوع صريح، لا يمكن أن يُفهم وحده:
@@ -1558,8 +1605,18 @@ def is_pure_reference(question: str) -> bool:
 _CONTINUATION_STARTS = {
     "وكم", "وما", "وشو", "وايش", "وماذا", "وهل", "ومين", "ومن", "ومتى", "ووين",
     "وأين", "واين", "وكيف", "وليش", "ولماذا", "وانا", "وأنا",
+    # صيغ استفهام لهجية شائعة كانت تسقط من القائمة فتُصنَّف متابعةُ
+    # «وإيمتى امتحاناتها النهائية؟» مستقلةً وتضيع إحالتها (ثبت حياً L3-05).
+    "وايمتى", "فايمتى", "وقديش", "وش",
 }
 _CONTINUATION_PREFIXES = ("ولل", "وبالنسبه")
+
+# tokenize يطبّع (ة→ه، إ→ا…) فلا تطابق «وايمتى» المكتوبة بالهمزة/التاء
+# المربوطة توكنَ الإدخال المطبّع («وايمته») — تُقارن المجموعة مطبَّعةً أيضاً
+# (ثبت حياً L3-05: متابعة «وايمتى…» صُنّفت مستقلة لهذا السبب تحديداً).
+_CONTINUATION_STARTS_NORMALIZED = frozenset(
+    normalize_arabic(value) for value in _CONTINUATION_STARTS
+)
 _ELLIPTICAL_COST_MARKS = ("هيكلف", "يكلفني", "تكلفني", "بكلف", "بتكلف")
 
 # تصحيحات طويلة تحمل موضوعاً جزئياً لكنها تعتمد على الدور السابق لتحديد
@@ -1980,7 +2037,7 @@ def needs_history_context(question: str) -> bool:
     if not tokens:
         return False
     norm = normalize_arabic(question)
-    if tokens[0] in _CONTINUATION_STARTS or any(
+    if tokens[0] in _CONTINUATION_STARTS_NORMALIZED or any(
         tokens[0].startswith(prefix) for prefix in _CONTINUATION_PREFIXES
     ):
         return True
