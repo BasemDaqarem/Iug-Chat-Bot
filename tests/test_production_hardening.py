@@ -71,7 +71,7 @@ def test_render_qdrant_rollout_pins_review_branch_and_embedding_profile():
     server_env = (ROOT / ".env.server.example").read_text(encoding="utf-8")
 
     assert "branch: codex/cluster2-reviewed" in blueprint
-    assert "value: shadow" in blueprint
+    assert "value: qdrant" in blueprint
     assert "value: jina-embeddings-v5-text-small" in blueprint
     assert 'value: "1024"' in blueprint
     assert "EMBED_MODEL=jina-embeddings-v5-text-small" in server_env
