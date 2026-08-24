@@ -20,7 +20,8 @@ services:
     name: iug-chatbot
     runtime: python
     plan: free                      # كافٍ للتجربة (ينام بعد 15 دقيقة خمول)
-    branch: main
+    # فرع التحقق الحالي؛ أعده إلى main بعد دمج هذا الفرع واعتماد النشر.
+    branch: codex/cluster2-reviewed
     buildCommand: pip install -r requirements.txt
     # لا نثق بـX-Forwarded-For من كل عنوان.  إن وفّرت المنصة لاحقاً CIDR ثابتاً
     # للـingress يمكن إضافته صراحة؛ السقف العام لـRAG يبقى الحماية الأساسية.
@@ -57,6 +58,10 @@ services:
         value: iug_kb_dense_d1024_v1
       - key: QDRANT_COLLECTION_ALIAS
         value: iug_kb_active
+      - key: QDRANT_TIMEOUT_SECONDS
+        value: "8"
+      - key: QDRANT_BATCH_SIZE
+        value: "128"
       - key: QDRANT_EXACT_SEARCH
         value: "true"
       - key: QDRANT_PARITY_MAX_POINTS
@@ -69,6 +74,8 @@ services:
         value: "true"
       - key: QDRANT_STORE_TEXT
         value: "false"
+      - key: QDRANT_SHADOW_SCORE_TOLERANCE
+        value: "0.0001"
 
       - key: SESSION_BACKEND
         value: mongo                # سجل المحادثات يبقى بعد إعادة النشر
@@ -144,11 +151,19 @@ services:
 
       # مزوّد التضمين (Jina)
       - key: EMBED_API_URL
-        sync: false
+        value: https://api.jina.ai/v1/embeddings
       - key: EMBED_API_KEY
         sync: false
       - key: EMBED_MODEL
-        sync: false                 # jina-embeddings-v3
+        value: jina-embeddings-v5-text-small
+      - key: EMBED_DIMENSIONS
+        value: "1024"
+      - key: EMBED_QUERY_TASK
+        value: retrieval.query
+      - key: EMBED_PASSAGE_TASK
+        value: retrieval.passage
+      - key: EMBED_PREFIX_FALLBACK_FATAL
+        value: "true"
 
       # ── واتساب (اختياري) — الدليل: docs/دليل_ربط_البوت_برقم_واتساب.md ─
       # التكامل خامل ما لم تُضبط الحقول الأربعة؛ Callback URL في Meta هو:

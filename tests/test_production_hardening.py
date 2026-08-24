@@ -66,6 +66,22 @@ def test_render_blueprint_waits_for_ci_and_checks_readiness():
     assert "--forwarded-allow-ips '*'" not in blueprint
 
 
+def test_render_qdrant_rollout_pins_review_branch_and_embedding_profile():
+    blueprint = (ROOT / "render.yaml").read_text(encoding="utf-8")
+    server_env = (ROOT / ".env.server.example").read_text(encoding="utf-8")
+
+    assert "branch: codex/cluster2-reviewed" in blueprint
+    assert "value: shadow" in blueprint
+    assert "value: jina-embeddings-v5-text-small" in blueprint
+    assert 'value: "1024"' in blueprint
+    assert "EMBED_MODEL=jina-embeddings-v5-text-small" in server_env
+    assert "EMBED_DIMENSIONS=1024" in server_env
+    assert "EMBED_QUERY_TASK=retrieval.query" in server_env
+    assert "EMBED_PASSAGE_TASK=retrieval.passage" in server_env
+    assert "jina-embeddings-v3" not in blueprint
+    assert "jina-embeddings-v3" not in server_env
+
+
 def test_secure_production_configuration_passes(monkeypatch):
     _secure_production_config(monkeypatch)
     config.assert_secure_for_production()
@@ -648,6 +664,13 @@ def test_nonactive_v2_rows_are_absent_from_every_derived_structure(monkeypatch):
 
     monkeypatch.setattr(
         uploaded_files.index_store, "build_or_load", _fake_index
+    )
+    # This test owns publication filtering, not vector-store integration. Keep
+    # it hermetic when a developer's local .env selects the strict Qdrant mode.
+    monkeypatch.setattr(
+        uploaded_files,
+        "get_vector_store",
+        lambda: SimpleNamespace(enabled=False),
     )
     generation = uploaded_files.UploadedFilesStore()._build_generation(
         "security-test", docs

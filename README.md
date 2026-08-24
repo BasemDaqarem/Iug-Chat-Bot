@@ -72,7 +72,7 @@ then `VECTOR_BACKEND=qdrant` activates them with NumPy failover. See the
 | `SEMANTIC_PLANNER_MODEL` | dedicated understanding/planning model | defaults to `openai/gpt-oss-120b` |
 | `SEMANTIC_PLANNER_API_URL` / `_API_KEY` | optional dedicated planner provider | empty values inherit the chat provider credentials |
 | `SEMANTIC_DIRECT_ANSWER_OUT_OF_SCOPE` | one-call answers for stable low-risk general questions | university, private, live, and high-stakes questions always fall back |
-| `EMBED_API_URL` / `EMBED_API_KEY` / `EMBED_MODEL` | embeddings provider | Jina `jina-embeddings-v3` |
+| `EMBED_API_URL` / `EMBED_API_KEY` / `EMBED_MODEL` | embeddings provider | Jina `jina-embeddings-v5-text-small`، 1024 بُعداً، بملفَي `retrieval.query` و`retrieval.passage` |
 | `JWT_SECRET` | token signing | **secret, ≥32 chars** — production refuses to boot with a weak secret |
 | `ADMIN_BOOTSTRAP_ID` / `_PASSWORD` / `_NAME` | first admin account (created at boot if missing) | remove after first login |
 | `API_ENV` | `development` / `production` | production hides `/docs` and tightens security |
