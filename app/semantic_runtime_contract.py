@@ -21,7 +21,7 @@ import hashlib
 import json
 from typing import Any
 
-from app import config, name_vocabulary, retrieval
+from app import config, name_vocabulary, query_rewrite, retrieval
 from app.admissions import (
     ELIGIBILITY_EVALUATOR_VERSION,
     EligibilityResultSet,
@@ -39,6 +39,12 @@ _FILTERED_HEADER = "[مجموعة أهلية مهيكلة|eligible_programs]"
 _LEGACY_FILTERED_HEADER = "[مجموعة قبول مهيكلة كاملة|eligible_programs]"
 _EXISTING_COMPLETE_HEADER = "[مجموعة مهيكلة كاملة|programs]"
 _STRUCTURED_RESULT_SET_OPERATIONS = {"count", "list", "exhaustiveness"}
+# موضوعُ «قائمة تخصصات/برامج» بصيغة الجمع — دليلٌ حتمي ضيق على نية عضوية،
+# لا يشمل السؤال عن تخصصٍ واحد ولا المفاتيح العددية المجردة.
+_PROGRAM_LIST_TOPICS = {
+    normalize_arabic("تخصصات"),
+    normalize_arabic("برامج"),
+}
 _STRUCTURED_ANSWER_MARKER = "[عقد جواب مهيكل سلطوي|result_set]"
 _FACT_SENSITIVE_FIELDS = {
     "admission_cutoff", "branch", "requirements", "documents", "fee",
@@ -865,8 +871,9 @@ def _render_eligibility_result_set(state: dict[str, Any]) -> str:
             "اكتمال المجموعة: مكتملة ومتحقق منها؛ لا توجد نتائج مطابقة "
             "للقيود خارجها."
             if completeness
-            else "اكتمال المجموعة: غير مكتملة؛ توجد برامج ذات قيود "
-            "غير كافية للحكم، فلا تنفِ وجود نتائج أخرى."
+            else "اكتمال المجموعة: غير مكتملة؛ أجب بالأعضاء المؤكدة أعلاه "
+            "ولا تُلحق تحذيراتِ اكتمال أو أقساماً عن غير المحسوم ما لم "
+            "يُسأل السائل صراحةً."
         ),
         f"عدد البرامج المؤهلة المؤكدة: {len(members)}",
         f"عدد البرامج الفريدة: {len(members)}",
@@ -889,13 +896,17 @@ def _render_eligibility_result_set(state: dict[str, Any]) -> str:
         )
     if indeterminate:
         lines.append(
-            "برامج غير محسومة بسبب نقص/تعارض قاعدة مهيكلة: "
-            + "، ".join(str(value) for value in indeterminate)
+            f"برامج غير محسومة بسبب نقص/تعارض قاعدة مهيكلة: {len(indeterminate)}"
         )
     if unevaluated:
         lines.append(
             "برامج في الكتالوج بلا قاعدة قبول مهيكلة كافية للتقييم: "
-            + "، ".join(str(value) for value in unevaluated)
+            f"{len(unevaluated)}"
+        )
+    if indeterminate or unevaluated:
+        lines.append(
+            "هذه أعدادٌ للسياق لا أسماء: لا تسردها ولا تُلحق بها قسماً "
+            "إلا إذا سأل السائل صراحةً عن اكتمال المجموعة أو عن برنامجٍ بعينه."
         )
     sources = sorted({
         str(source)
@@ -946,11 +957,36 @@ def _filtered_eligible_program_set(
     domains = {
         str(value) for value in (getattr(plan, "domains", []) or [])
     }
+    # نيةُ قائمة تخصصاتٍ حتمية من الدور نفسه: موضوع «تخصصات/برامج» مع
+    # إجابة متوقعة قائمة/أهلية. تجعل اكتشافَ المجموعة مستقلاً عن أن يضيف
+    # المخططُ الدلالي نطاقَ programs — وهو بالضبط مصدر تذبذب الإعادة.
+    program_list_topic = (
+        normalize_arabic(str(entities.get("topic") or ""))
+        in _PROGRAM_LIST_TOPICS
+    )
+    list_expected = str(
+        getattr(plan, "expected_answer_type", "") or ""
+    ) in {"eligibility_or_list", "list"}
+    current_turn_list_intent = _current_turn_program_list_intent(
+        str(getattr(plan, "original_question", "") or "")
+    )
     cutoff_program_discovery = bool(
         "admission_cutoff" in claim_fields
-        and "programs" in domains
-        and bool(getattr(plan, "is_list_question", False))
         and entities.get("rate") not in (None, "")
+        and (
+            (
+                bool(getattr(plan, "is_list_question", False))
+                and (
+                    "programs" in domains
+                    or (program_list_topic and list_expected)
+                )
+            )
+            # The semantic planner and inherited topic may never downgrade a
+            # complete current-turn eligibility-list request.  This signal is
+            # deterministic and deliberately narrow: programme-list noun +
+            # admission intent + complete-list wording in this turn alone.
+            or current_turn_list_intent
+        )
     )
     if "programs" not in claim_fields and not cutoff_program_discovery:
         return None
@@ -1055,17 +1091,42 @@ def _filtered_eligible_program_set(
 def _execute_bound_result_set_operation(
     bot: Any, plan: Any, allowed_collections: set[str] | None,
 ) -> dict[str, Any] | None:
-    """Execute a bound collection operation without ordinary retrieval.
+    """Execute an explicit collection operation without ordinary retrieval.
 
-    Binding is language-independent at this point: Semantic already selected
-    the operation and the slot contract supplied the candidate state.  This
-    dispatcher validates/reuses or recomputes that state.  An unavailable
-    structured executor produces a safe clarification envelope; Top-K is never
-    allowed to impersonate the missing collection.
+    A referenced operation validates/reuses or recomputes its candidate state.
+    A self-contained current-turn programme eligibility list has no reference,
+    but must execute here too: otherwise a stale/hallucinated faculty entity can
+    let the later scalar admission resolver answer with one programme before
+    the canonical set-search hook runs.  The standalone gate remains the same
+    narrow deterministic gate in ``_filtered_eligible_program_set``.
+
+    An unavailable referenced executor produces a safe clarification envelope;
+    Top-K is never allowed to impersonate the missing collection.
     """
     referenced = getattr(plan, "referenced_result_set", None)
     if not isinstance(referenced, dict) or not referenced:
-        return None
+        current_list_intent = _current_turn_program_list_intent(
+            str(getattr(plan, "original_question", "") or "")
+        )
+        planned_list_intent = bool(
+            getattr(plan, "is_list_question", False)
+            and str(getattr(plan, "expected_answer_type", "") or "")
+            in {"eligibility_or_list", "list"}
+        )
+        if not current_list_intent and not planned_list_intent:
+            return None
+        evidence = _filtered_eligible_program_set(
+            bot, plan, allowed_collections,
+        )
+        if evidence is None:
+            return None
+        return {
+            "satisfied": True,
+            "evidence": evidence,
+            "source": "structured_standalone_eligibility_llm",
+            "operation": "list",
+            "clarification_required": False,
+        }
     operation = str(referenced.get("operation") or "")
     if operation not in _STRUCTURED_RESULT_SET_OPERATIONS:
         return None
@@ -1326,6 +1387,68 @@ def _verified_set(prepared: Any) -> dict[str, Any] | None:
     return None
 
 
+def _current_turn_program_list_intent(question: str) -> bool:
+    """Return a narrow deterministic intent for a programme eligibility list.
+
+    The current turn is the authority here.  History may identify an omitted
+    entity in a genuine follow-up, but it must not turn a self-contained
+    programme-list request into the previous topic.  Likewise an LLM planner
+    may enrich the plan, but cannot demote this explicit intent to a scalar.
+    """
+    if not str(question or "").strip():
+        return False
+    normalized_question = normalize_arabic(str(question))
+    return bool(
+        any(topic in normalized_question for topic in _PROGRAM_LIST_TOPICS)
+        and query_rewrite.has_admission_intent(str(question))
+        and query_rewrite.wants_complete_list(str(question))
+    )
+
+
+def _standalone_list_operation(prepared: Any) -> bool:
+    """قائمةُ أهليةٍ مكتملةٍ مكتفيّةٌ بذاتها — بلا أي إحالةٍ إلى مجموعةٍ سابقة.
+
+    البوابة الحتمية الضيقة نفسها لاكتشاف المجموعة (سؤالُ مفاتيح/أهلية +
+    نية قائمة + موضوع جمع «تخصصات/برامج» + معدل صريح في قيود الحالة
+    المُعاد حسابها). لا تنطبق على سؤال مفتاحٍ عدديٍّ واحد ولا على النوايا
+    المركّبة، فلا يُلحق عقدُ القائمة بجوابٍ غير قائمة.
+    """
+    metadata = (
+        prepared.get("retrieval_metadata")
+        if isinstance(prepared, dict) else None
+    ) or {}
+    plan_metadata = metadata.get("query_plan") or {}
+    semantic_list_intent = bool(
+        str(plan_metadata.get("expected_answer_type") or "") in {
+            "eligibility_or_list", "list",
+        }
+        and bool(plan_metadata.get("is_list_question"))
+    )
+    entities = (
+        plan_metadata.get("entities")
+        if isinstance(plan_metadata.get("entities"), dict) else {}
+    )
+    semantic_list_intent = bool(
+        semantic_list_intent
+        and normalize_arabic(str(entities.get("topic") or ""))
+        in _PROGRAM_LIST_TOPICS
+    )
+    current_turn_list_intent = _current_turn_program_list_intent(
+        str(
+            plan_metadata.get("original_question")
+            or metadata.get("conversation_question")
+            or ""
+        )
+    )
+    if not semantic_list_intent and not current_turn_list_intent:
+        return False
+    state = prepared.get("verified_result_set") or {}
+    if state.get("kind") != "eligible_programs":
+        return False
+    filters = state.get("filters") or {}
+    return filters.get("rate") not in (None, "")
+
+
 def _structured_answer_contract(prepared: Any) -> dict[str, Any] | None:
     """Build an authoritative mechanical answer over structured state only."""
     if not isinstance(prepared, dict):
@@ -1338,9 +1461,14 @@ def _structured_answer_contract(prepared: Any) -> dict[str, Any] | None:
         return None
     plan = _query_plan(prepared)
     referenced = plan.get("referenced_result_set")
-    if not isinstance(referenced, dict) or not referenced:
-        return None
-    operation = str(referenced.get("operation") or "")
+    binding = "referenced"
+    if isinstance(referenced, dict) and referenced:
+        operation = str(referenced.get("operation") or "")
+    else:
+        # قائمةُ أهليةٍ أعيد حسابها استقلالاً في الدور نفسه: العقد السلطوي
+        # لها مثل المربوطة، دون خلق أي referenced_result_set.
+        binding = "standalone"
+        operation = "list" if _standalone_list_operation(prepared) else ""
     if operation not in _STRUCTURED_RESULT_SET_OPERATIONS:
         return None
     members = [
@@ -1370,10 +1498,15 @@ def _structured_answer_contract(prepared: Any) -> dict[str, Any] | None:
     }
     contract = {
         "version": "structured-result-answer-v1",
+        "binding": binding,
         "source": (
             "recomputed_result_set"
             if diagnostics.get("result_set_recomputed")
-            else "active_result_set"
+            else (
+                "standalone_recomputed_result_set"
+                if binding == "standalone"
+                else "active_result_set"
+            )
         ),
         "operation": operation,
         "expected_answer_type": (
@@ -1385,8 +1518,13 @@ def _structured_answer_contract(prepared: Any) -> dict[str, Any] | None:
         "field": field,
         "unique_count": int(exact["count"]),
         "completeness_verified": bool(exact.get("completeness_verified")),
-        "collection_semantics": referenced.get("collection_semantics"),
-        "source_turn": referenced.get("source_turn"),
+        "collection_semantics": (
+            referenced.get("collection_semantics") if binding == "referenced"
+            else exact.get("collection_semantics")
+        ),
+        "source_turn": (
+            referenced.get("source_turn") if binding == "referenced" else None
+        ),
         "filters": dict(exact.get("filters") or {}),
         "values": values,
         "member_records": member_records,
@@ -1404,8 +1542,71 @@ def _structured_answer_contract(prepared: Any) -> dict[str, Any] | None:
     }
     if operation == "count":
         contract["value"] = int(exact["count"])
+    contract["repair_policy"] = _answer_repair_policy(prepared, operation)
     prepared["structured_answer"] = contract
     return contract
+
+
+_EXCLUSION_REQUEST_CUES = tuple(
+    normalize_arabic(cue) for cue in (
+        "غير متاح", "غير المتاح", "غير متوفر", "غير مقبول",
+        "غير المقبول", "مستبعد", "المستبعدة", "المستبعد",
+        "الاستبعاد", "استبعد", "ليش ما", "ليه ما", "لماذا لا",
+    )
+)
+
+
+def _explicit_exclusion_request(question: str) -> bool:
+    """سأل السائل صراحةً عن غير المتاح أو عن سبب استبعاد برنامج؟"""
+    normalized = normalize_arabic(str(question or ""))
+    return any(cue in normalized for cue in _EXCLUSION_REQUEST_CUES)
+
+
+def _answer_repair_policy(prepared: Any, operation: str) -> dict[str, Any]:
+    """حدودُ التنظيف المحدود بعد التوليد — حتمية من السؤال والادعاءات.
+
+    ``member_only``: قائمة عضويةٍ نقية يجوز فيها طرح ذيل الاستبعاد
+    والأرقام غير الموثقة. ينعطل حين سأل السائل صراحةً عن غير المتاح/سبب
+    الاستبعاد، أو حين كان السؤال مركّباً أو يحمل حقولاً خارج نواة
+    الأهلية (رسوم/روابط/تواريخ…) — فيبقى التنقيح للرؤوس القديمة والتكرار
+    وحده، والتحقق الإسنادي العادي هو المسؤول عن بقية النص.
+    """
+    metadata = (
+        prepared.get("retrieval_metadata")
+        if isinstance(prepared, dict) else None
+    ) or {}
+    question = str(metadata.get("conversation_question") or "")
+    plan_metadata = metadata.get("query_plan") or {}
+    fields = {
+        str(claim.get("canonical_field") or "")
+        for claim in (plan_metadata.get("claims") or [])
+        if isinstance(claim, dict)
+    }
+    extra_fields = fields - {
+        "programs", "faculties", "admission_cutoff", "branch",
+        "degree_level",
+    }
+    explicit_exclusion = bool(
+        operation == "list" and _explicit_exclusion_request(question)
+    )
+    try:
+        from app import query_rewrite
+
+        multi_part = bool(query_rewrite.is_multi_part_question(question))
+    except Exception:
+        multi_part = False
+    member_only = bool(
+        operation == "list"
+        and not explicit_exclusion
+        and not multi_part
+        and not extra_fields
+    )
+    return {
+        "member_only": member_only,
+        "explicit_exclusion_requested": explicit_exclusion,
+        "multi_part": bool(multi_part or extra_fields),
+        "extra_fields": sorted(extra_fields),
+    }
 
 
 def _structured_answer_trace(
@@ -1417,6 +1618,7 @@ def _structured_answer_trace(
     result = {
         "version": contract.get("version"),
         "source": contract.get("source"),
+        "binding": contract.get("binding"),
         "operation": operation,
         "expected_answer_type": contract.get("expected_answer_type"),
         "authoritative": bool(contract.get("authoritative")),
@@ -1453,7 +1655,7 @@ def _structured_answer_instruction(contract: dict[str, Any]) -> str:
     else:
         payload["indeterminate_count"] = contract.get("indeterminate_count", 0)
         payload["unevaluated_count"] = contract.get("unevaluated_count", 0)
-    return (
+    instruction = (
         f"{_STRUCTURED_ANSWER_MARKER}\n"
         + json.dumps(payload, ensure_ascii=False, sort_keys=True)
         + "\nهذا العقد ناتج من حالة مجموعة مهيكلة متحققة، وهو السلطة الوحيدة "
@@ -1461,23 +1663,45 @@ def _structured_answer_instruction(contract: dict[str, Any]) -> str:
         "المجموعة من المقاطع أو من نص إجابة سابقة، ولا تغيّر العدد أو الأعضاء "
         "أو حالة الاكتمال."
     )
+    if operation == "list":
+        instruction += (
+            "\nقيودُ الدور الحالي الصريحة (المعدل/الفرع/المرحلة) وهذا العقد "
+            "أعلى من أي ذكرٍ سابق في المحادثة. أجب مباشرةً وبأسلوب مهني "
+            "بالأعضاء الموثقين فقط: لا تُلحق أقساماً أخرى أو متطلبات قبول "
+            "عامة أو تحذيرات اكتمال إلا إذا طلبها السائل صراحةً، ولا تكرّر "
+            "عضواً مرتين."
+        )
+    return instruction
 
 
 def _attach_structured_answer_contract(
-    prepared: Any,
+    prepared: Any, *, question: str | None = None,
 ) -> dict[str, Any] | None:
-    contract = _structured_answer_contract(prepared)
-    if not contract or not isinstance(prepared, dict):
+    if not isinstance(prepared, dict):
         return None
-    instruction = _structured_answer_instruction(contract)
-    system = str(prepared.get("system") or "")
-    if _STRUCTURED_ANSWER_MARKER not in system:
-        prepared["system"] = system + "\n\n" + instruction
     metadata = prepared.get("retrieval_metadata")
     if not isinstance(metadata, dict):
         metadata = {}
         prepared["retrieval_metadata"] = metadata
-    metadata["structured_answer"] = _structured_answer_trace(contract)
+    if question and not str(metadata.get("conversation_question") or ""):
+        # Store the literal current turn before contract selection.  Standalone
+        # intent and repair policy must never be inferred from an LLM rewrite
+        # or an inherited topic when the user supplied a complete question.
+        metadata["conversation_question"] = str(question)
+    contract = _structured_answer_contract(prepared)
+    if not contract:
+        return None
+    if question:
+        contract["repair_policy"] = _answer_repair_policy(
+            prepared, str(contract.get("operation") or ""),
+        )
+    instruction = _structured_answer_instruction(contract)
+    system = str(prepared.get("system") or "")
+    if _STRUCTURED_ANSWER_MARKER not in system:
+        prepared["system"] = system + "\n\n" + instruction
+    trace = _structured_answer_trace(contract) or {}
+    trace["repair_policy"] = dict(contract.get("repair_policy") or {})
+    metadata["structured_answer"] = trace
     return contract
 
 
@@ -2066,7 +2290,7 @@ def postprocess_prepared(
         index_version=str(getattr(chatbot, "index_version", "")),
         allowed_collections=allowed_collections,
     )
-    _attach_structured_answer_contract(prepared)
+    _attach_structured_answer_contract(prepared, question=str(question or ""))
     # State persistence is owned by app.conversation_state and occurs only
     # after Answer LLM completion.  Keeping it here used to depend on symbols
     # reflected from app.chatbot and silently stopped working after refactor.

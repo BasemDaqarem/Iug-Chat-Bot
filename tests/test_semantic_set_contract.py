@@ -158,7 +158,11 @@ def test_requested_program_field_survives_a_cutoff_retrieval_claim():
     evidence = _filtered_eligible_program_set(bot, plan, None)
 
     assert evidence is not None
-    assert "اللغة العربية" in evidence
+    # هذا البرنامج غير محسوم في هذه المدونة (لا فرعَ في السؤال)، وسياسة
+    # العرض لا تسرّد أسماء غير المحسوم: يظهر عدده للسياق فقط.
+    assert "برامج غير محسومة" in evidence
+    assert ": 1" in evidence
+    assert "لا تسردها" in evidence
     assert plan.verified_result_set["kind"] == "eligible_programs"
     assert plan.verified_result_set["filters"]["rate"] == 65.0
 

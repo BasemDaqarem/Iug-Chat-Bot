@@ -1,0 +1,52 @@
+{
+  "captured_trace": {
+    "availability": "partial",
+    "question_shape": "explicit literary branch and rate eligibility list",
+    "facts": {
+      "branch": "أدبي",
+      "rate": 75,
+      "structured_unique_count": 44,
+      "indeterminate_count": 4,
+      "unevaluated_count": 2,
+      "integrity_mismatch_observed": true,
+      "bounded_repair_observed": true,
+      "query_embedding_cache": "miss",
+      "reranker_enabled": false,
+      "llm_calls": 2,
+      "immutable_qdrant_generation_loaded": true,
+      "index_rebuild_observed": false,
+      "generation_publication_observed": false
+    }
+  },
+  "limitations": [
+    "The original failing production turn did not contain complete per-stage trace payloads.",
+    "No reliable end-to-end latency was captured, so timing.csv does not invent one.",
+    "The restart diagnosis combines the captured immutable-generation evidence with deterministic seam reproductions."
+  ],
+  "live_read_only_verification": {
+    "result_set_sha256_for_comparison_only": "8ee05d35e576e7af943283bd88df0f04fa46baf2c5206c6a478ddbe3c7d94a1f",
+    "do_not_pin_hash_in_ci": true,
+    "unique_count": 44,
+    "filters": {
+      "rate": 75,
+      "branch": "أدبي",
+      "degree_level": "bachelor"
+    },
+    "equal_across": [
+      "fresh sessions",
+      "conflicting scientific and fees history",
+      "fresh server process",
+      "guest text-only constraint-change follow-up"
+    ],
+    "scalar_cutoff_guard_passed": true,
+    "comparison_smoke_passed": true,
+    "medicine_smoke_passed": true,
+    "server_stopped_after_test": true
+  },
+  "artifacts": [
+    "tests/test_cluster2_admission_followup.py",
+    "app/semantic_runtime_contract.py",
+    "app/semantic_slot_contract.py",
+    "app/structured_answer_integrity.py"
+  ]
+}

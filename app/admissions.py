@@ -1025,6 +1025,29 @@ def evaluate_eligibility(
     )
 
 
+def _dedupe_eligibility_members(
+    evaluations: Sequence[ProgramEligibilityEvaluation],
+) -> tuple[Tuple[ProgramEligibilityEvaluation, ...], int]:
+    """عضوية (الكلية، البرنامج) المتطابقة تُسقط مرةً عن أحدث سنة مفعول.
+
+    حدودُ المخرجات لا تتغير حقائقها: التكرار المطابق حرفياً بعد التطبيع
+    وحده يُكوى، ولا يُدمج اسمان متشابهان ولا متغيران مختلفان فعلاً،
+    والترتيب الأصلي للإدراج يبقى مرجع التعادل.
+    """
+    deduped: Dict[Tuple[str, str], ProgramEligibilityEvaluation] = {}
+    dropped = 0
+    for item in evaluations:
+        key = (normalize_arabic(item.faculty), normalize_arabic(item.program))
+        existing = deduped.get(key)
+        if existing is None:
+            deduped[key] = item
+            continue
+        dropped += 1
+        if _year_key(item.effective_year) > _year_key(existing.effective_year):
+            deduped[key] = item
+    return tuple(deduped.values()), dropped
+
+
 def evaluate_eligible_programs(
     facts: Sequence[AdmissionFact], *, rate: Optional[float],
     branch: Optional[str], degree: Optional[str], question: str = "",
@@ -1077,9 +1100,11 @@ def evaluate_eligible_programs(
     )
     if not evaluations:
         return None
-    members = tuple(
+    # حدود المخرجات: تكرار (الكلية، البرنامج) المطابق يُسقط هنا ولا يصل
+    # إلى الحالة المهيكلة أو الجواب؛ التفاصيل في `_dedupe_eligibility_members`.
+    members, duplicate_member_count = _dedupe_eligibility_members([
         item for item in evaluations if item.final_eligible is True
-    )
+    ])
     known_programs: List[str] = []
 
     def remember_known(program: Any) -> None:
@@ -1149,6 +1174,7 @@ def evaluate_eligible_programs(
                 else len(allowed_collections)
             ),
             "authorized_roster_supplied": program_roster is not None,
+            "deduplicated_duplicate_count": duplicate_member_count,
         },
     )
 

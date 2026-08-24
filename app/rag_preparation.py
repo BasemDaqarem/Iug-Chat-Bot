@@ -1086,6 +1086,31 @@ def prepare_all_files(
             and not safety_directive
             and not conversation_only
         ):
+            from app.semantic_slot_contract import bind_fallback_result_set
+
+            # الحتمية قبل المُنفّذ: حين تُخلف قراءةُ المخطط الدلالي، تبقى
+            # قيودُ الدور الحالي الصريحة + إحالةُ القيد عالية الدقة كافيةً
+            # لإعادة الحساب إن وُجدت مجموعةٌ متحققة، أو إن كان آخر سؤال
+            # مستخدمٍ نصّي يثبت وحده نية قائمة أهلية (مسار الزائر الذي لا
+            # ينقل planning summaries). الفرع النصي يستعيد العملية فقط ولا
+            # يعيد استعمال أعضاء جواب سابق. النافذة والنضارة واستبعاد
+            # الأدوار الفاشلة تبقى هي نفسها.
+            fallback_dialogue = [
+                {
+                    "role": "user",
+                    "text": str(turn.get("user") or "")[:800],
+                    "planning_summary": dict(turn.get("planning") or {}),
+                }
+                for turn in history[-config.MAX_HISTORY:]
+                if isinstance(turn, dict)
+                and sessions_mod.is_fresh(turn)
+                and _turn_seeds_state(turn)
+            ]
+            bind_fallback_result_set(
+                plan,
+                question=question,
+                recent_dialogue=fallback_dialogue,
+            )
             resolution = result_set_resolver(plan, allowed_collections)
             if isinstance(resolution, dict) and resolution.get("satisfied"):
                 evidence = str(resolution.get("evidence") or "").strip()
@@ -2661,9 +2686,9 @@ def prepare_all_files(
   في الأدلة والمعدل دونه، فالجواب: لا يحقق الشرط حالياً — مع ذكر الرقم
   المطلوب ورقم السائل معاً. لا تقل «غير متوفرة» عن رقمٍ هو أمامك.
 - «غير متوفر» تُقال فقط حين لا يوجد سطرٌ في الأدلة يحمل القيمة أصلاً.
-- بعد سرد ما يقبله معدله، أضف قسماً منفصلاً بعنوان «غير متاحة» يسمّي
-  الكليات/البرامج التي استُبعدت ومفتاح كلٍّ منها، ليعرف السائل ما فاته
-  ولماذا. الاستبعاد الصامت يخفي عنه نصف الجواب.
+- إن سأل السائل عن برنامجٍ بعينه أو عمّا هو غير متاح، فأجبه عنه من الأدلة
+  بمفتاحه وسببه؛ ولا تُلحق بقائمة الأهلية أقسامَ استبعادٍ أو تحذيرات
+  اكتمال من تلقاء نفسك.
 """
         if query_rewrite.is_multi_part_question(question):
             system += """

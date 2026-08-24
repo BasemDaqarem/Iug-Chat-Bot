@@ -19,12 +19,13 @@ slot only through an explicit dependency or a persisted active_result_set.
 
 from __future__ import annotations
 
+import copy
 from functools import wraps
 import json
 import re
 from typing import Any
 
-from app import config, name_vocabulary, query_rewrite
+from app import config, name_vocabulary, query_rewrite, retrieval
 from app.admissions import ELIGIBILITY_EVALUATOR_VERSION
 from app.conversation_frame import (
     CANONICAL_DOMAINS,
@@ -2803,9 +2804,242 @@ def install_semantic_slot_contract(chatbot_module: Any) -> None:
     chatbot_module._semantic_slot_contract_installed = True
 
 
+_FALLBACK_BOUNDARY_KEYS = (
+    "members",
+    "unique_count",
+    "count",
+    "completeness_verified",
+    "strategy",
+    "index_version",
+    "access_scope_hash",
+    "authorized_program_count",
+    "evaluated_program_count",
+    "conclusive_program_count",
+    "unevaluated_program_count",
+    "unevaluated_programs",
+    "indeterminate_program_count",
+    "indeterminate_programs",
+    "provenance",
+    "invalidated_by_current_constraints",
+    "requires_recompute",
+)
+
+
+def bind_fallback_result_set(
+    plan: Any, *, question: str, recent_dialogue: Any,
+) -> bool:
+    """اربط مجموعة الأهلية النشطة حتماً حين يُخلف المخططُ القراءةَ الدلالية.
+
+    البوابة الحتمية الضيقة قبل مُنفّذ عمليات المجموعة: تشترط أنماطَ الإحالة
+    عالية الدقة نفسها التي يباركها عقد السلوتس (تغيّر قيدٍ: «ولو فرعي/معدلي»،
+    أو «نفس المعدل») مع قيدٍ صريح واحد على الأقل في الدور الحالي. إن وُجدت
+    مجموعة أهلية نشطة **متحقق منها** تربطها وتفرض إعادة الحساب. وفي سجل
+    الزائر النصي فقط، تستعيد عملية القائمة لا أعضاءها حين يثبت آخر سؤال
+    مستخدمٍ نيةَ قائمة الأهلية بذاته. كلا الفرعين يعيدان الحساب الكانوني؛
+    لا تمتد حياة المرجع ولا يُوثق نص جواب المساعد كحقيقة.
+    """
+    if plan is None:
+        return False
+    referenced = getattr(plan, "referenced_result_set", None)
+    if isinstance(referenced, dict) and referenced:
+        # قراءةٌ مطبَّقة سابقاً (عقد سلوتس أو ربطٌ مبكر): لا تجوز محوها.
+        return False
+    text = _norm(question)
+    if not (
+        _RATE_REFERENCE_RE.search(text)
+        or _CONSTRAINT_CHANGE_REFERENCE_RE.search(text)
+    ):
+        return False
+    explicit_slots = {
+        key: value
+        for key, value in _current_explicit_slots(question).items()
+        if key in {"rate", "branch"} and value not in (None, "")
+    }
+    if not explicit_slots:
+        return False
+    active = _latest_active_result_set(recent_dialogue)
+    if not active:
+        # Guest/browser history intentionally carries text only, never trusted
+        # server planning state.  A high-precision constraint-change follow-up
+        # can still recompute safely when the immediately preceding user turn
+        # explicitly asked for a complete admission-programme list: no members
+        # are reused, only the operation is recovered from that literal turn.
+        latest_user_text = ""
+        for turn in reversed(list(recent_dialogue or [])):
+            if not isinstance(turn, dict) or turn.get("role") != "user":
+                continue
+            latest_user_text = str(turn.get("text") or "").strip()
+            if latest_user_text:
+                break
+        normalized_prior = normalize_arabic(latest_user_text)
+        prior_was_eligibility_list = bool(
+            latest_user_text
+            and any(noun in normalized_prior for noun in ("تخصصات", "برامج"))
+            and query_rewrite.has_admission_intent(latest_user_text)
+            and query_rewrite.wants_complete_list(latest_user_text)
+        )
+        if not prior_was_eligibility_list:
+            return False
+
+        entities = dict(getattr(plan, "entities", {}) or {})
+        for key, value in explicit_slots.items():
+            entities[key] = value
+        for key in ("faculty", "program", "department"):
+            entities.pop(key, None)
+        entities.setdefault("degree_level", "bachelor")
+        entities["topic"] = "تخصصات"
+        plan.entities = entities
+        domains = list(getattr(plan, "domains", []) or [])
+        if "programs" not in {str(value) for value in domains}:
+            domains.append("programs")
+        plan.domains = domains
+        claim_fields = {
+            str(getattr(claim, "canonical_field", "") or "")
+            for claim in (getattr(plan, "claims", []) or [])
+        }
+        if "programs" not in claim_fields:
+            plan.claims = list(getattr(plan, "claims", []) or [])
+            plan.claims.append(ClaimRequirement(
+                claim_id=f"claim_{len(plan.claims) + 1}",
+                surface_text=question,
+                canonical_field="programs",
+                entity=None,
+                scope={},
+                answer_type="list",
+                time_state="indexed",
+                retrieval_query=question,
+                resolution_source="deterministic_dialogue_intent_fallback",
+                confidence=1.0,
+                entity_kind=None,
+            ))
+        plan.is_list_question = True
+        plan.expected_answer_type = "list"
+        diagnostics = getattr(plan, "result_set_diagnostics", None)
+        diagnostics = dict(diagnostics) if isinstance(diagnostics, dict) else {}
+        diagnostics.update({
+            "reference_binding_applied": False,
+            "reference_binding_reason": (
+                "deterministic_dialogue_intent_fallback"
+            ),
+            "reference_binding_rejected_reason": None,
+            "requires_recompute": True,
+            "operation_on_result_set": "list",
+            "result_set_invalidated_dimensions": sorted(explicit_slots),
+        })
+        plan.result_set_diagnostics = diagnostics
+        retrieval.record_trace({
+            "scope": "fallback_result_set_binding",
+            "reason": "deterministic_dialogue_intent_fallback",
+            "changed_constraints": sorted(explicit_slots),
+            "operation": "list",
+            "source_turn": "previous_user_text",
+        })
+        return True
+    validation_ok, validation_reason = _active_result_set_validation(active)
+    if (
+        not validation_ok
+        or str(active.get("kind") or "") != "eligible_programs"
+        or str(active.get("field") or "") != "programs"
+    ):
+        retrieval.record_trace({
+            "scope": "fallback_result_set_binding_skipped",
+            "reason": validation_reason or "unsupported_active_kind",
+            "active_result_set_present": True,
+        })
+        return False
+
+    filters = dict(active.get("filters") or {})
+    changed_constraints = []
+    for key, value in explicit_slots.items():
+        before = filters.get(key)
+        try:
+            changed = (
+                before in (None, "")
+                or float(before) != float(value)
+                if key == "rate"
+                else before in (None, "")
+                or normalize_arabic(str(before)) != normalize_arabic(str(value))
+            )
+        except (TypeError, ValueError):
+            changed = True
+        if changed:
+            changed_constraints.append(key)
+        filters[key] = value
+
+    fallback = {
+        key: copy.deepcopy(value)
+        for key, value in active.items()
+        if key not in _FALLBACK_BOUNDARY_KEYS
+    }
+    fallback.update({
+        "filters": filters,
+        "requires_recompute": True,
+        "invalidated_by_current_constraints": list(
+            dict.fromkeys(changed_constraints)
+        ),
+        "source_turn": active.get("source_turn") or "previous_user_turn",
+    })
+    fallback.pop("carried_across_turns", None)
+    fallback["source"] = "deterministic_constraint_fallback"
+    fallback["operation"] = _result_set_operation(
+        question, "list", validated_active_set=True,
+    )
+    plan.referenced_result_set = fallback
+
+    entities = dict(getattr(plan, "entities", {}) or {})
+    for key, value in filters.items():
+        if key in {"rate", "branch", "degree_level"} and value not in (None, ""):
+            entities[key] = value
+    plan.entities = entities
+    if "programs" not in {str(v) for v in (plan.domains or [])}:
+        plan.domains = [*list(plan.domains or []), "programs"]
+    claim_fields = {
+        str(getattr(claim, "canonical_field", "") or "")
+        for claim in (getattr(plan, "claims", []) or [])
+    }
+    if "programs" not in claim_fields:
+        plan.claims = list(getattr(plan, "claims", []) or [])
+        plan.claims.append(ClaimRequirement(
+            claim_id=f"claim_{len(plan.claims) + 1}",
+            surface_text=question,
+            canonical_field="programs",
+            entity=None,
+            scope={},
+            answer_type=(
+                "count" if fallback["operation"] == "count" else "list"
+            ),
+            time_state="indexed",
+            retrieval_query=_result_set_query(active, fallback["operation"]),
+            resolution_source="deterministic_constraint_fallback",
+            confidence=1.0,
+            entity_kind=None,
+        ))
+    diagnostics = getattr(plan, "result_set_diagnostics", None)
+    diagnostics = dict(diagnostics) if isinstance(diagnostics, dict) else {}
+    diagnostics.update({
+        "reference_binding_applied": True,
+        "reference_binding_reason": "deterministic_constraint_fallback",
+        "reference_binding_rejected_reason": None,
+        "requires_recompute": True,
+        "operation_on_result_set": fallback["operation"],
+        "result_set_invalidated_dimensions": list(
+            dict.fromkeys(changed_constraints)
+        ),
+    })
+    plan.result_set_diagnostics = diagnostics
+    retrieval.record_trace({
+        "scope": "fallback_result_set_binding",
+        "changed_constraints": list(dict.fromkeys(changed_constraints)),
+        "operation": fallback["operation"],
+        "source_turn": fallback["source_turn"],
+    })
+    return True
+
+
 __all__ = [
     "install_semantic_slot_contract",
     "reconcile_semantic_slots",
+    "bind_fallback_result_set",
     "_clear_stale_plan_slots",
     "_role_hint",
     "_active_result_set_from_summary",
