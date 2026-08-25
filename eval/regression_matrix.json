@@ -147,9 +147,11 @@
       "checks": {
         "no_absence": true,
         "min_lines": 4,
-        "has_excluded_section": true,
         "no_run_on_list": true,
-        "cutoffs_at_most": 77
+        "cutoffs_at_most": 77,
+        "expect_not": [
+          "غير متاحة"
+        ]
       }
     },
     {

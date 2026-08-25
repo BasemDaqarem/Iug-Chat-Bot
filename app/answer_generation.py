@@ -227,17 +227,38 @@ def generate_validated_answer(
         self_contradictions and config.SELF_CONTRADICTION_IS_GATING
     )
     advantage_denial_gating = bool(advantage_denials)
+    # المبلغ المالي غير المسند فئةٌ بوّابة بذاتها (بصيغة تناقض الذاتي): رقم
+    # لا تسنده الأدلة قد يدفع طالباً قراراً مالياً. يُطلق محاولة تصحيح واحدة
+    # حتى في الوضع الاستشاري، ويُوسم الدور إن بقي الرقم بعد التصحيح.
+    first_pass_money_findings = [
+        item for item in integrity if item.startswith("unsupported_money")
+    ]
+    money_gating = bool(
+        first_pass_money_findings and config.UNSUPPORTED_MONEY_IS_GATING
+    )
+    # إنكارُ حاضرٍ في الأدلة (false_absence مع تغطية كاملة) بوّابةٌ كالمبالغ:
+    # ثبت حياً أن وضع assistant_reference قد يقلب التوليد للنفي رغم أن
+    # المقاطع المختارة تحوي المعلومة المنكَرة.
+    first_pass_absence_findings = [
+        item for item in grounding if item.startswith("false_absence")
+    ]
+    absence_gating = bool(
+        first_pass_absence_findings and config.FALSE_ABSENCE_IS_GATING
+    )
     regeneration_allowed = (
         enforcing
         or config.ANSWER_REGENERATION_ENABLED
         or contradiction_gating
         or advantage_denial_gating
         or bool(unknown_branch_rejections)
+        or money_gating
+        or absence_gating
     )
     generation_count = 1
     regenerated = False
     grounding_before = list(grounding)
-    if grounding and regeneration_allowed:
+    integrity_before = list(integrity)
+    if (grounding or money_gating) and regeneration_allowed:
         # لا يُصاغ أي جواب نهائي من بايثون (LLM_ALWAYS_ANSWER)، فالإلزام
         # يعني إعادة توليد واحدة بتعليمات تصحيحية — لا استبدال نص.
         corrections = answer_check.problems(
@@ -315,6 +336,12 @@ def generate_validated_answer(
                     for item in grounding
                     if item.startswith("unknown_branch_rejection:")
                 ]
+    persisted_money_findings = [
+        item for item in integrity if item.startswith("unsupported_money")
+    ]
+    persisted_absence_findings = [
+        item for item in grounding if item.startswith("false_absence")
+    ]
     resolved_fields = list(evidence_map.get("resolved_fields", []))
     missing_fields = list(evidence_map.get("missing_fields", []))
     plan_metadata = retrieval_metadata.get("query_plan", {})
@@ -330,6 +357,12 @@ def generate_validated_answer(
     elif enforcing and grounding:
         # الوضع المُلزِم: ادعاء واقعي غير مسند بقي بعد محاولة التصحيح.
         # الجواب يُسلَّم (لا نص من بايثون) لكنه موسوم صراحةً ولا يُعدّ موثقاً.
+        turn_status = sessions_mod.TurnStatus.VALIDATION_FAILURE
+    elif (persisted_money_findings and money_gating) or (
+        persisted_absence_findings and absence_gating
+    ):
+        # مبلغٌ أو إنكارٌ بقي غير مسند حتى بعد محاولة التصحيح: يُسلَّم الجواب
+        # لكنه موسوم بفشل التحقق ولا يزرع حالةً في الدور التالي.
         turn_status = sessions_mod.TurnStatus.VALIDATION_FAILURE
     elif (
         plan_metadata.get("requires_clarification")
@@ -393,10 +426,13 @@ def generate_validated_answer(
     )
     return answer, q_vec, {
         "answer_check_retry": regenerated,
+        # اكتشافات المرور الأول قبل أي تصحيح — «initial» الصادقة.
+        "answer_check_initial_issues": [*grounding_before, *integrity_before],
         "answer_check_issues": list(all_findings),
         "answer_check_post_retry_issues": (
             list(grounding) if regenerated else []
         ),
+        "answer_unsupported_money_findings": list(persisted_money_findings),
         "answer_check_safety_fallback": False,
         "answer_integrity_findings": list(integrity),
         "answer_grounding_findings": list(grounding),

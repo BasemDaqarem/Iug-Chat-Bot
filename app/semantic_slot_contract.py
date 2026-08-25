@@ -157,6 +157,16 @@ _DOMAIN_BY_FIELD = {
     "institution_type": "general",
     "source": "general",
 }
+# حارس بقاء الحقول الصريحة (أولوية الدور الحالي): قرارُ النموذج المغلق يملك
+# معنى اللغة، لكنه لا يجوز أن يمحو طلباً مكتوباً حرفياً في نص الدور الحالي.
+# التفعيل يشترط دليلين معاً — مؤشراً سطحياً في نص السؤال نفسه وادعاءً حتمياً
+# حلّله المحلل من هذا الدور — فلا يُسترجع شيء من التاريخ ولا يُخمَّن لغوياً.
+_EXPLICIT_CURRENT_TURN_FIELD_MARKERS = {
+    "fee": ("رسوم", "سعر", "تكلف", "ادفع"),
+    "admission_cutoff": ("معدل", "نسبه القبول", "ادنى"),
+    "requirements": ("شرط", "شروط", "متطلبات"),
+    "documents": ("وثائق", "اوراق", "مستندات"),
+}
 
 
 def _bounded(value: Any, limit: int = 1200) -> str:
@@ -939,8 +949,145 @@ def _closed_reading_reason(
     return None
 
 
+def _restore_explicit_current_turn_fields(
+    *, question: str, fields: list[str], domains: list[str],
+    claims: list[dict[str, Any]], deterministic_claims: list[dict[str, Any]],
+) -> tuple[list[str], list[str], list[dict[str, Any]], list[str]]:
+    """Keep literal current-turn requests that a closed semantic decision dropped.
+
+    The provider decision owns language meaning (assist mode), but current-turn
+    priority forbids erasing a field the user's own wording states explicitly.
+    Restoration therefore requires BOTH proofs — surface markers inside the
+    current question text AND a deterministic claim parsed from this same turn
+    — so history alone can never trigger it and nothing is ever invented here.
+    Restored fields stay a strict addition: operation, standalone query, and
+    entities of the accepted semantic decision remain untouched.
+    """
+    if not question or not deterministic_claims:
+        return fields, domains, claims, []
+    norm_question = _norm(question)
+    if not norm_question:
+        return fields, domains, claims, []
+    deterministic_by_field: dict[str, dict[str, Any]] = {}
+    for item in deterministic_claims:
+        field_name = str(item.get("canonical_field") or "")
+        if (
+            field_name in _EXPLICIT_CURRENT_TURN_FIELD_MARKERS
+            and field_name not in deterministic_by_field
+        ):
+            deterministic_by_field[field_name] = item
+    merged_fields = list(fields)
+    merged_domains = list(domains)
+    merged_claims = list(claims)
+    claim_fields = {
+        str(item.get("canonical_field") or "") for item in merged_claims
+    }
+    restored: list[str] = []
+    for field_name, markers in _EXPLICIT_CURRENT_TURN_FIELD_MARKERS.items():
+        if field_name in set(merged_fields):
+            continue
+        deterministic_claim = deterministic_by_field.get(field_name)
+        if deterministic_claim is None:
+            continue
+        if not any(
+            _norm(marker) in norm_question for marker in markers
+        ):
+            continue
+        merged_fields.append(field_name)
+        domain = _DOMAIN_BY_FIELD.get(field_name)
+        if domain and domain not in merged_domains:
+            merged_domains.append(domain)
+        if field_name not in claim_fields:
+            merged_claims.append(dict(deterministic_claim))
+            claim_fields.add(field_name)
+        restored.append(field_name)
+    return merged_fields, merged_domains, merged_claims, restored
+
+
+def _deterministic_explicit_claims(
+    deterministic_plan: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Claims the deterministic parser produced for THIS turn, verbatim.
+
+    By the time slot reconciliation runs, ``semantic`` may already carry the
+    planner's own claims, so the QueryPlan metadata is the only trustworthy
+    source for “what the current-turn wording explicitly asked”.
+    """
+    plan = deterministic_plan if isinstance(deterministic_plan, dict) else {}
+    pool: list[dict[str, Any]] = []
+    for item in plan.get("claims") or []:
+        if not isinstance(item, dict):
+            continue
+        field_name = str(item.get("canonical_field") or "")
+        if field_name in _EXPLICIT_CURRENT_TURN_FIELD_MARKERS:
+            pool.append(dict(item))
+    return pool
+
+
+def _dedupe_provider_claims(
+    claims: Any,
+) -> list[dict[str, Any]]:
+    """Drop exact-duplicate provider claims (same field/entity/content).
+
+    Provider variance occasionally emits the same claim twice; a duplicated
+    matrix then satisfied the compare-coherence count and poisoned closure.
+    """
+    seen: set[tuple[str, str, str, str, str]] = set()
+    unique: list[dict[str, Any]] = []
+    for item in claims or []:
+        if not isinstance(item, dict):
+            continue
+        key = (
+            str(item.get("canonical_field") or ""),
+            _norm(item.get("entity")),
+            str(item.get("answer_type") or ""),
+            _norm(item.get("refined_query"))[:120],
+            _norm(item.get("surface_text"))[:120],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
+def _sanitize_degenerate_provider_reading(
+    raw_model: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Neutralize provider-variance readings that cannot mean what they say.
+
+    A ``compare`` decision whose deduplicated claims share one field AND one
+    entity has no comparison material at all — it once passed coherence purely
+    because a duplicated claim counted twice, then drove retrieval/evidence
+    into a hybrid state.  Per §33 architecture must absorb provider variance:
+    such a reading is degraded to ``lookup``/``explain`` and its phantom
+    comparison targets are dropped.  Genuine comparisons (two distinct
+    entities or two distinct fields) pass untouched.
+    """
+    sanitized = dict(raw_model)
+    sanitized["claims"] = _dedupe_provider_claims(raw_model.get("claims"))
+    if str(raw_model.get("operation")) != "compare":
+        return sanitized, False
+    claims = sanitized["claims"]
+    distinct_fields = {
+        str(item.get("canonical_field") or "") for item in claims
+    }
+    distinct_entities = {
+        _norm(item.get("entity"))
+        for item in claims
+        if item.get("entity")
+    }
+    if len(distinct_fields) >= 2 or len(distinct_entities) >= 2:
+        return sanitized, False
+    fallback = "lookup" if distinct_fields - {"general"} else "explain"
+    sanitized["operation"] = fallback
+    sanitized["comparison_entities"] = []
+    return sanitized, True
+
+
 def _apply_field_authority(
     semantic: dict[str, Any], *, raw_model: dict[str, Any], question: str = "",
+    deterministic_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not raw_model:
         return {"source": "effective", "applied": False}
@@ -962,6 +1109,24 @@ def _apply_field_authority(
     validated_entities = _validated_model_academic_entities(
         raw_model, semantic, question=question,
     )
+    # حارس تباين المزوّد (§33): قراءةٌ منحلة (مقارنة بلا مادّة/ادعاءات
+    # مكررة) تُطبَّع هنا قبل أن تراها أي مسار، مع provenance واحد واضح.
+    raw_model, degenerate_sanitized = _sanitize_degenerate_provider_reading(
+        raw_model
+    )
+    if degenerate_sanitized:
+        _record_semantic_override(
+            semantic,
+            field="operation",
+            before="compare",
+            after=str(raw_model.get("operation")),
+            source="corpus_validation",
+            reason=(
+                "degenerate_provider_compare_reading_sanitized:"
+                " duplicated/single-material claims"
+            ),
+            applied=True,
+        )
     raw_fields = [
         str(value)
         for value in (raw_model.get("requested_fields") or [])
@@ -986,6 +1151,11 @@ def _apply_field_authority(
     ]
     effective_claims = _valid_effective_claims(
         semantic, validated_entities=validated_entities,
+    )
+    # مصدر «الطلب الصريح لهذا الدور»: ادعاءات الخطة الحتمية أولاً لأن قاموس
+    # semantic قد يكون حمل بالفعل قيم النموذج عند الوصول إلى هنا.
+    explicit_deterministic_claims = (
+        _deterministic_explicit_claims(deterministic_plan) or effective_claims
     )
     raw_claim_fields = {
         str(item.get("canonical_field") or "") for item in raw_claims
@@ -1104,23 +1274,42 @@ def _apply_field_authority(
     raw_decision_explicitly_complete = bool(
         raw_reason is None and "unresolved_clauses" in raw_model
     )
+    closure_restored_fields: list[str] = []
     if raw_decision_explicitly_complete:
         # The provider decision owns language meaning when it is complete and
         # coherent.  Entities and queries have already passed corpus/current-
         # turn validation above, so choosing it as one unit is safer than a
         # hybrid of raw fields and a downstream deterministic interpretation.
         candidate = raw_candidate
-        candidate_fields = raw_fields
-        candidate_domains = raw_domains
-        candidate_claims = raw_claims
+        (
+            candidate_fields,
+            candidate_domains,
+            candidate_claims,
+            closure_restored_fields,
+        ) = _restore_explicit_current_turn_fields(
+            question=question,
+            fields=raw_fields,
+            domains=raw_domains,
+            claims=raw_claims,
+            deterministic_claims=explicit_deterministic_claims,
+        )
         authority_basis = "validated_raw_semantic_decision"
     elif normalized_reason is None:
         # A normalized result is the compatibility path for provider output
         # that omitted a defaultable component or needed safe canonicalization.
         candidate = normalized_candidate
-        candidate_fields = normalized_fields
-        candidate_domains = normalized_domains
-        candidate_claims = normalized_claims
+        (
+            candidate_fields,
+            candidate_domains,
+            candidate_claims,
+            closure_restored_fields,
+        ) = _restore_explicit_current_turn_fields(
+            question=question,
+            fields=normalized_fields,
+            domains=normalized_domains,
+            claims=normalized_claims,
+            deterministic_claims=explicit_deterministic_claims,
+        )
         authority_basis = "normalized_validated_semantic_result"
     else:
         candidate = None
@@ -1170,6 +1359,16 @@ def _apply_field_authority(
                 )
         semantic.update(model_values)
         semantic["claims"] = candidate_claims
+        for field_name in closure_restored_fields:
+            _record_semantic_override(
+                semantic,
+                field=f"requested_fields.{field_name}",
+                before=None,
+                after=field_name,
+                source="current_explicit",
+                reason="explicit_current_turn_field_survives_semantic_closure",
+                applied=True,
+            )
         semantic["entities"] = validated_entities
         semantic["comparison_entities"] = [
             _bounded(value, 240)
@@ -1236,12 +1435,33 @@ def _apply_field_authority(
     before_operation = str(semantic.get("operation") or "")
     salvage_fields = raw_fields or normalized_fields
     salvage_claims = raw_claims or normalized_claims
+    (
+        salvage_fields,
+        salvage_domains,
+        salvage_claims,
+        salvage_restored_fields,
+    ) = _restore_explicit_current_turn_fields(
+        question=question,
+        fields=salvage_fields,
+        domains=raw_domains or normalized_domains,
+        claims=salvage_claims,
+        deterministic_claims=explicit_deterministic_claims,
+    )
+    for field_name in salvage_restored_fields:
+        _record_semantic_override(
+            semantic,
+            field=f"requested_fields.{field_name}",
+            before=None,
+            after=field_name,
+            source="current_explicit",
+            reason="explicit_current_turn_field_survives_semantic_authority",
+            applied=True,
+        )
     salvage_operation = (
         raw_operation
         if raw_operation in _ALLOWED_OPERATIONS
         else normalized_operation
     )
-    salvage_domains = raw_domains or normalized_domains
     if salvage_fields:
         semantic["requested_fields"] = list(dict.fromkeys(salvage_fields))
     if salvage_claims:
@@ -2233,6 +2453,7 @@ def reconcile_semantic_slots(
         return semantic
     field_authority = _apply_field_authority(
         semantic, raw_model=raw_model or {}, question=question,
+        deterministic_plan=deterministic_plan,
     )
     study_plan_link_contract = _enforce_study_plan_link_semantics(
         semantic,

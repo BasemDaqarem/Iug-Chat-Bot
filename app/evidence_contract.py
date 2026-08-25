@@ -213,6 +213,19 @@ _STRUCTURED_LINE_RE = re.compile(
 _STRUCTURED_FEE_LEAVES = {
     "amount", "fee", "credit_hour_fee", "hour_fee", "tuition",
 }
+_DIGIT_TRANSLATION = str.maketrans(
+    "٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"
+)
+
+
+def _canonical_amount_value(value: str) -> str | None:
+    """Canonical comparable form of a structured numeric amount (8.0 ≡ 8)."""
+    translated = str(value).translate(_DIGIT_TRANSLATION)
+    translated = translated.replace(",", ".").strip()
+    try:
+        return f"{float(translated):g}"
+    except (TypeError, ValueError):
+        return None
 _DATE_RE = re.compile(
     r"(?:19|20)[0-9]{2}(?:\s*[-/]\s*[0-9]{1,2}(?:\s*[-/]\s*[0-9]{1,2})?)?"
 )
@@ -464,12 +477,19 @@ def _has_fixed_semester_fee_identity(text: str) -> bool:
 
 
 def _structured_fee_matches_entity(
-    text: str, entity_terms: list[str]
+    text: str,
+    entity_terms: list[str],
+    *,
+    wanted_amount: str | None = None,
 ) -> bool | None:
     """Bind a fee to its indexed record instead of a neighboring record.
 
-    ``None`` means the evidence is not an indexed structured fee block and
-    should continue through the ordinary natural-language check.
+    ``wanted_amount`` (canonical form, e.g. ``"8"``) additionally requires the
+    bound record's fee leaf to equal that amount — the amount-aware variant the
+    money validator uses so ``SUPPORTED`` and "no unsupported-money finding"
+    mean the same thing.  ``None`` means the evidence is not an indexed
+    structured fee block and should continue through the ordinary
+    natural-language check.
     """
     records: dict[str, list[tuple[str, str]]] = {}
     found_indexed_fee = False
@@ -482,6 +502,16 @@ def _structured_fee_matches_entity(
             found_indexed_fee = True
     if not found_indexed_fee:
         return None
+
+    def _record_has_wanted_amount(fields: list[tuple[str, str]]) -> bool:
+        if wanted_amount is None:
+            return True
+        return any(
+            leaf in _STRUCTURED_FEE_LEAVES
+            and _canonical_amount_value(value) == wanted_amount
+            for leaf, value in fields
+        )
+
     fee_records = [
         fields for fields in records.values()
         if any(leaf in _STRUCTURED_FEE_LEAVES for leaf, _ in fields)
@@ -490,8 +520,11 @@ def _structured_fee_matches_entity(
         record_text = normalize_arabic(
             "\n".join(value for _, value in fields)
         ).lower()
-        if not entity_terms or all(term in record_text for term in entity_terms):
-            return True
+        if entity_terms and not all(term in record_text for term in entity_terms):
+            continue
+        if not _record_has_wanted_amount(fields):
+            continue
+        return True
     if len(fee_records) == 1 and entity_terms:
         # kb_v2 omits an identity leaf already present in the chunk title/body.
         # In that single-record shape only, an identity-free fee leaf belongs
@@ -510,7 +543,10 @@ def _structured_fee_matches_entity(
             parent_text = normalize_arabic(
                 _STRUCTURED_LINE_RE.sub("", text)
             ).lower()
-            if all(term in parent_text for term in entity_terms):
+            if (
+                all(term in parent_text for term in entity_terms)
+                and _record_has_wanted_amount(fee_records[0])
+            ):
                 return True
     return False
 
