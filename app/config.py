@@ -564,6 +564,14 @@ SELF_CONSISTENCY_GUARD_ENABLED = os.getenv(
 SELF_CONTRADICTION_IS_GATING = os.getenv(
     "SELF_CONTRADICTION_IS_GATING", "true"
 ).lower() == "true"
+# المبالغُ المالية غير المسندة فئةٌ عالية المخاطر بذاتها: رقمٌ لا تسنده
+# الأدلة قد يدفع طالباً قراراً مالياً على أساسه. تُعامل بوابةً حتى في الوضع
+# الاستشاري: محاولة توليد مصححة واحدة، وإن بقي الرقم غير مسند يُوسم الدور
+# VALIDATION_FAILURE (بلا أي جواب جاهز من بايثون — إعادة توليد من الأدلة فقط).
+# false = تبقى تشخيصاً فقط ما لم يكن EVIDENCE_GATE_MODE=enforcing.
+UNSUPPORTED_MONEY_IS_GATING = os.getenv(
+    "UNSUPPORTED_MONEY_IS_GATING", "true"
+).lower() == "true"
 PARENT_EXPANSION_MAX_CHUNKS = int(
     os.getenv("PARENT_EXPANSION_MAX_CHUNKS", "4")
 )

@@ -477,10 +477,14 @@ def build_trace_summary(
             "direct_answer", {}
         ),
         "answer_validation": {
-            "initial_issues": validation.get("answer_check_issues", []),
-            "final_issues": validation.get(
-                "answer_check_post_retry_issues", []
+            # «initial» = اكتشافات المرور الأول قبل التصحيح، و«final» =
+            # اكتشافات الجواب المُسلَّم فعلاً (فارغة = نظيف حقاً، لا فارغة
+            # لأن إعادة التوليد لم تجري).
+            "initial_issues": validation.get(
+                "answer_check_initial_issues",
+                validation.get("answer_check_issues", []),
             ),
+            "final_issues": validation.get("answer_check_issues", []),
             "turn_status": validation.get("turn_status"),
             "generation_outcome": validation.get("generation_outcome"),
             "generation_count": validation.get("llm_generation_count", 0),

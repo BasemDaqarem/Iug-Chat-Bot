@@ -19,6 +19,9 @@ import re
 from typing import Iterable, List
 
 from app import prompts, query_rewrite
+# دلالة «سجل رسوم مرتبط بالكيان» مالكها الوحيد عقد الأدلة؛ المدقق المالي
+# يعيد استخدام نفس الدالة كي لا يناقض قرار SUPPORTED الخاص بالعقد أبداً.
+from app.evidence_contract import _structured_fee_matches_entity
 from app.text_norm import normalize_arabic, tokenize
 
 _PERCENT_RE = re.compile(r"(\d+(?:[.,]\d+)?)\s*[%٪]")
@@ -35,6 +38,14 @@ _STRUCTURED_AMOUNT_RE = re.compile(
 _STRUCTURED_KEY_RE = re.compile(
     r"^\s*(?P<key>[A-Za-z_][A-Za-z0-9_\[\].]*)\s*:",
     re.IGNORECASE,
+)
+# كل أسطر مبالغ الرسوم المهيكلة (أي قيمة) — لتمييز «المبلغ المميز الوحيد»
+# في مقاطع kb_v2 السياقية ذات الأوراق غير المنقّطة.
+_STRUCTURED_FEE_LINE_RE = re.compile(
+    r"^\s*(?:[A-Za-z_][A-Za-z0-9_\[\].]*\.)?"
+    r"(?:amount|fee|credit_hour_fee|hour_fee|tuition)\s*:\s*"
+    r"([0-9٠-٩۰-۹]+(?:[.,][0-9٠-٩۰-۹]+)?)",
+    re.IGNORECASE | re.MULTILINE,
 )
 _STRUCTURED_ENTITY_LEAVES = (
     "program_name", "program", "specialization", "major", "department",
@@ -189,6 +200,12 @@ def unsupported_money_amounts(
         for variant in variants:
             if len(variant) >= 3 and variant not in normalized_entities:
                 normalized_entities.append(variant)
+    # الصيغة الأساسية للكيان كما يمرّها عقد الأدلة إلى فاحص ربط السجلات.
+    primary_entities: List[str] = []
+    for term in entity_terms:
+        normalized_primary = normalize_arabic(str(term)).strip().lower()
+        if normalized_primary and normalized_primary not in primary_entities:
+            primary_entities.append(normalized_primary)
     source_list = list(sources)
     unsupported: List[str] = []
     for match in _MONEY_RE.finditer(answer):
@@ -203,6 +220,7 @@ def unsupported_money_amounts(
         wanted_currency = _canonical_currency(match.group(2))
         supported = False
         for source in source_list:
+            norm_source = normalize_arabic(source)
             source_matches = list(_MONEY_RE.finditer(source))
             candidates = [
                 item for item in source_matches
@@ -260,6 +278,40 @@ def unsupported_money_amounts(
                 ):
                     supported = True
                     break
+            if (
+                not supported
+                and not candidates
+                and wanted_currency == "دينار"
+                and _structured_fee_matches_entity(
+                    source, primary_entities, wanted_amount=wanted_amount
+                )
+            ):
+                # سجل رسوم مفهرس مرتبطٌ بالكيان المطلوب وقيمته تطابق المبلغ:
+                # هذه هي ذاتها دلالة SUPPORTED في عقد الأدلة — مالك واحد
+                # لدلالة «رسوم مرتبطة بالكيان» فلا يناقض المدققان بعضهما.
+                supported = True
+                break
+            if (
+                not supported
+                and not candidates
+                and wanted_currency == "دينار"
+                and set(
+                    _canonical_amount(item.group(1))
+                    for item in _STRUCTURED_FEE_LINE_RE.finditer(source)
+                ) == {wanted_amount}
+                and (
+                    not normalized_entities
+                    or any(
+                        entity in norm_source
+                        for entity in normalized_entities
+                    )
+                )
+            ):
+                # مقاطع kb_v2 السياقية بأوراقٍ غير منقّطة («credit_hour_fee: 8»
+                # بلا سابقة نقطة): يُقبل فقط إن كان هذا هو المبلغ الوحيد المميز
+                # في المصدر كله — تعددُ القيم بلا ربط مفهرس يبقى غير مسند.
+                supported = True
+                break
             if not candidates:
                 continue
             norm_source = normalize_arabic(source)
