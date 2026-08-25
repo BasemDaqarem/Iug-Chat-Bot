@@ -572,6 +572,14 @@ SELF_CONTRADICTION_IS_GATING = os.getenv(
 UNSUPPORTED_MONEY_IS_GATING = os.getenv(
     "UNSUPPORTED_MONEY_IS_GATING", "true"
 ).lower() == "true"
+# إنكارُ معلومةٍ حاضرةً في الأدلة (false_absence مع تغطية كاملة) يهدم الثقة
+# كإنكار المبالغ: ثبت حياً أن وضع assistant_reference قد يقلب التوليد
+# للنفي رغم حضور الخطوات في المقاطع المختارة. يُطلق محاولة تصحيح واحدة حتى
+# في الوضع الاستشاري، وإن بقي الإنكار يوسم الدور VALIDATION_FAILURE.
+# false = يبقى تشخيصاً فقط ما لم يكن EVIDENCE_GATE_MODE=enforcing.
+FALSE_ABSENCE_IS_GATING = os.getenv(
+    "FALSE_ABSENCE_IS_GATING", "true"
+).lower() == "true"
 PARENT_EXPANSION_MAX_CHUNKS = int(
     os.getenv("PARENT_EXPANSION_MAX_CHUNKS", "4")
 )

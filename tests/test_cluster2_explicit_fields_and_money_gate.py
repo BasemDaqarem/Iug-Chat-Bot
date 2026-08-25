@@ -503,3 +503,98 @@ def test_money_gate_disabled_restores_advisory_only_behaviour(monkeypatch):
         issue.startswith("unsupported_money")
         for issue in metadata["answer_check_initial_issues"]
     )
+
+
+# ── ٣.ب) بوابة إنكار الحاضر (false_absence) — نمط assistant_reference الحي ──
+
+_REVIEW_EVIDENCE = [
+    "طلبات الطلبة: طلب مراجعة مقرر يُقدَّم عبر بوابة خدمات الطالب قبل "
+    "انتهاء الأسبوع الثاني من ظهور نتيجة المساق، ثم يُراجع مدرسُ المساق "
+    "العلامة.",
+]
+
+
+def _prepared_for_review_question():
+    return {
+        "system": "system-prompt",
+        "chunks": list(_REVIEW_EVIDENCE),
+        "validation_chunks": list(_REVIEW_EVIDENCE),
+        "excluded": [],
+        "generation_max_tokens": 400,
+        "asked_level": None,
+        "retrieval_metadata": {
+            "evidence_map": {
+                "coverage_complete": True,
+                "resolved_fields": ["procedures"],
+                "missing_fields": [],
+                "entity_terms": [],
+            },
+            "query_plan": {"context_mode": "assistant_reference"},
+        },
+    }
+
+
+_REVIEW_QUESTION = "كيف اعمل طلب مراجعة؟"
+
+
+def test_false_absence_despite_present_evidence_triggers_regeneration():
+    """الدور الحي الفاشل: الأدلة تحوي خطوات المراجعة والنموذج أنكرها."""
+    bot = _FakeBot([
+        "لا توجد إشارة إلى إجراء محدد لتقديم طلب مراجعة في نظام الجامعة.",
+        "قدِّم طلب مراجعة المقرر من بوابة خدمات الطالب: طلبات الطلبة، "
+        "قبل انتهاء الأسبوع الثاني من ظهور النتيجة.",
+    ])
+    answer, _, metadata = generate_validated_answer(
+        bot,
+        _prepared_for_review_question(),
+        _REVIEW_QUESTION,
+        "session-absence-retry",
+    )
+    assert bot.llm_calls == 2
+    assert metadata["answer_check_retry"] is True
+    assert any(
+        issue.startswith("false_absence")
+        for issue in metadata["answer_check_initial_issues"]
+    )
+    assert not [
+        x for x in metadata["answer_unsupported_money_findings"]
+    ]
+    assert metadata["turn_status"] is TurnStatus.GROUNDED
+
+
+def test_persistent_false_absence_marks_validation_failure():
+    bot = _FakeBot([
+        "لا توجد إشارة إلى إجراء محدد لتقديم طلب مراجعة في نظام الجامعة.",
+        "ما زال لا توجد إشارة إلى إجراء لتقديم طلب مراجعة.",
+    ])
+    _, _, metadata = generate_validated_answer(
+        bot,
+        _prepared_for_review_question(),
+        _REVIEW_QUESTION,
+        "session-absence-stuck",
+    )
+    assert bot.llm_calls == 2
+    assert metadata["turn_status"] is TurnStatus.VALIDATION_FAILURE
+    assert any(
+        issue.startswith("false_absence")
+        for issue in metadata["answer_check_issues"]
+    )
+
+
+def test_absence_gate_disabled_restores_advisory_only(monkeypatch):
+    monkeypatch.setattr(config, "FALSE_ABSENCE_IS_GATING", False)
+    bot = _FakeBot([
+        "لا توجد إشارة إلى إجراء محدد لتقديم طلب مراجعة في نظام الجامعة."
+    ])
+    _, _, metadata = generate_validated_answer(
+        bot,
+        _prepared_for_review_question(),
+        _REVIEW_QUESTION,
+        "session-absence-advisory",
+    )
+    assert bot.llm_calls == 1
+    assert metadata["answer_check_retry"] is False
+    assert any(
+        issue.startswith("false_absence")
+        for issue in metadata["answer_check_initial_issues"]
+    )

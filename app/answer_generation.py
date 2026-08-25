@@ -236,6 +236,15 @@ def generate_validated_answer(
     money_gating = bool(
         first_pass_money_findings and config.UNSUPPORTED_MONEY_IS_GATING
     )
+    # إنكارُ حاضرٍ في الأدلة (false_absence مع تغطية كاملة) بوّابةٌ كالمبالغ:
+    # ثبت حياً أن وضع assistant_reference قد يقلب التوليد للنفي رغم أن
+    # المقاطع المختارة تحوي المعلومة المنكَرة.
+    first_pass_absence_findings = [
+        item for item in grounding if item.startswith("false_absence")
+    ]
+    absence_gating = bool(
+        first_pass_absence_findings and config.FALSE_ABSENCE_IS_GATING
+    )
     regeneration_allowed = (
         enforcing
         or config.ANSWER_REGENERATION_ENABLED
@@ -243,6 +252,7 @@ def generate_validated_answer(
         or advantage_denial_gating
         or bool(unknown_branch_rejections)
         or money_gating
+        or absence_gating
     )
     generation_count = 1
     regenerated = False
@@ -329,6 +339,9 @@ def generate_validated_answer(
     persisted_money_findings = [
         item for item in integrity if item.startswith("unsupported_money")
     ]
+    persisted_absence_findings = [
+        item for item in grounding if item.startswith("false_absence")
+    ]
     resolved_fields = list(evidence_map.get("resolved_fields", []))
     missing_fields = list(evidence_map.get("missing_fields", []))
     plan_metadata = retrieval_metadata.get("query_plan", {})
@@ -345,8 +358,10 @@ def generate_validated_answer(
         # الوضع المُلزِم: ادعاء واقعي غير مسند بقي بعد محاولة التصحيح.
         # الجواب يُسلَّم (لا نص من بايثون) لكنه موسوم صراحةً ولا يُعدّ موثقاً.
         turn_status = sessions_mod.TurnStatus.VALIDATION_FAILURE
-    elif persisted_money_findings and money_gating:
-        # مبلغٌ مالي بقي غير مسند حتى بعد محاولة التصحيح: يُسلَّم الجواب
+    elif (persisted_money_findings and money_gating) or (
+        persisted_absence_findings and absence_gating
+    ):
+        # مبلغٌ أو إنكارٌ بقي غير مسند حتى بعد محاولة التصحيح: يُسلَّم الجواب
         # لكنه موسوم بفشل التحقق ولا يزرع حالةً في الدور التالي.
         turn_status = sessions_mod.TurnStatus.VALIDATION_FAILURE
     elif (
