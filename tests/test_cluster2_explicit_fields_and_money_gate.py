@@ -72,7 +72,6 @@ def _semantic(**overrides):
 def _raw_model(**overrides):
     raw = _semantic()
     raw["confidence"] = 0.99
-    overrides.pop("claims", None)
     raw.update(overrides)
     return raw
 
@@ -220,6 +219,81 @@ def test_reconcile_threads_deterministic_plan_to_field_authority():
     )
     assert "fee" in semantic["requested_fields"]
     assert "admission_cutoff" in semantic["requested_fields"]
+
+
+# ── ١.ب) تباين المزوّد: قراءة compare منحلة لا تعبر الحدود ─────────────────
+
+def test_degenerate_compare_reading_is_degraded_and_deduped():
+    """نفس السؤال أعاد للنموذج مرةً «compare» بادعاءين مكررين لـ general —
+    التكرار خدع شرط تماسك المقارنة فسُمِّمت الإغلاق والاسترجاع."""
+    question = "ايش بلزمني عشان اسجل لغة عربية من معدل وسعر وغيره؟"
+    duplicated = {
+        "surface_text": "عام", "canonical_field": "general",
+        "entity": "اللغة العربية", "answer_type": "explanation",
+        "refined_query": "عن اللغة العربية", "confidence": 1.0,
+    }
+    raw = _raw_model(
+        operation="compare",
+        requested_fields=["general"],
+        domains=["general"],
+        claims=[dict(duplicated), dict(duplicated)],
+        comparison_entities=["اللغة العربية وآدابها", "تعليم اللغة العربية"],
+    )
+    semantic = _semantic()
+    result = _close(semantic, question, [
+        _det_claim("fee"), _det_claim("admission_cutoff"),
+    ], raw_overrides=raw)
+
+    assert result["closure_applied"] is True
+    # انحلال المقارنة عولج: لا compare بلا مادّة.
+    assert semantic["operation"] in {"lookup", "explain"}
+    assert semantic.get("comparison_entities") in (None, [],)
+    # الادعاءات بلا تكرار: نسخة general واحدة + الحقول الصريحة المسترجعة.
+    pairs = [
+        (c.get("canonical_field"), c.get("entity"))
+        for c in semantic["claims"]
+    ]
+    assert len(pairs) == len(set(pairs))
+    # الطلب الصريح نجا رغم الانحلال.
+    assert "fee" in semantic["requested_fields"]
+    assert "admission_cutoff" in semantic["requested_fields"]
+    provenance = [
+        o for o in semantic.get("semantic_overrides", [])
+        if o.get("reason", "").startswith("degenerate_provider_compare")
+    ]
+    assert provenance and provenance[0]["applied"] is True
+    # دلالات الجواب متماسكة مع القراءة بعد التطهير.
+    assert semantic["expected_answer_type"] == "multipart"
+
+
+def test_genuine_two_entity_compare_passes_untouched():
+    """مقارنة حقيقية (حقل واحد وكيانان مختلفان) لا يُمسّها التطهير."""
+    claim_a = {
+        "surface_text": "رسوم الطب", "canonical_field": "fee",
+        "entity": "الطب البشري", "answer_type": "numeric_fee",
+        "refined_query": "رسوم الطب البشري", "confidence": 0.95,
+    }
+    claim_b = {
+        "surface_text": "رسوم الهندسة", "canonical_field": "fee",
+        "entity": "هندسة المعلومات", "answer_type": "numeric_fee",
+        "refined_query": "رسوم هندسة المعلومات", "confidence": 0.95,
+    }
+    raw = _raw_model(
+        operation="compare",
+        requested_fields=["fee"],
+        domains=["fees"],
+        claims=[claim_a, claim_b],
+        comparison_entities=["الطب البشري", "هندسة المعلومات"],
+    )
+    semantic = _semantic(
+        operation="compare",
+        requested_fields=["fee"],
+        domains=["fees"],
+        claims=[dict(claim_a), dict(claim_b)],
+    )
+    _close(semantic, "قارن رسوم الطب وهندسة المعلومات", [], raw_overrides=raw)
+    assert semantic["operation"] == "compare"
+    assert len(semantic.get("comparison_entities") or []) == 2
 
 
 # ── ٢) مواءمة مدقق المبالغ مع دلالة SUPPORTED في عقد الأدلة ─────────────────

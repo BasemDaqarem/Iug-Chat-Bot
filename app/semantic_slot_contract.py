@@ -997,6 +997,67 @@ def _deterministic_explicit_claims(
     return pool
 
 
+def _dedupe_provider_claims(
+    claims: Any,
+) -> list[dict[str, Any]]:
+    """Drop exact-duplicate provider claims (same field/entity/content).
+
+    Provider variance occasionally emits the same claim twice; a duplicated
+    matrix then satisfied the compare-coherence count and poisoned closure.
+    """
+    seen: set[tuple[str, str, str, str, str]] = set()
+    unique: list[dict[str, Any]] = []
+    for item in claims or []:
+        if not isinstance(item, dict):
+            continue
+        key = (
+            str(item.get("canonical_field") or ""),
+            _norm(item.get("entity")),
+            str(item.get("answer_type") or ""),
+            _norm(item.get("refined_query"))[:120],
+            _norm(item.get("surface_text"))[:120],
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
+def _sanitize_degenerate_provider_reading(
+    raw_model: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Neutralize provider-variance readings that cannot mean what they say.
+
+    A ``compare`` decision whose deduplicated claims share one field AND one
+    entity has no comparison material at all — it once passed coherence purely
+    because a duplicated claim counted twice, then drove retrieval/evidence
+    into a hybrid state.  Per §33 architecture must absorb provider variance:
+    such a reading is degraded to ``lookup``/``explain`` and its phantom
+    comparison targets are dropped.  Genuine comparisons (two distinct
+    entities or two distinct fields) pass untouched.
+    """
+    sanitized = dict(raw_model)
+    sanitized["claims"] = _dedupe_provider_claims(raw_model.get("claims"))
+    if str(raw_model.get("operation")) != "compare":
+        return sanitized, False
+    claims = sanitized["claims"]
+    distinct_fields = {
+        str(item.get("canonical_field") or "") for item in claims
+    }
+    distinct_entities = {
+        _norm(item.get("entity"))
+        for item in claims
+        if item.get("entity")
+    }
+    if len(distinct_fields) >= 2 or len(distinct_entities) >= 2:
+        return sanitized, False
+    fallback = "lookup" if distinct_fields - {"general"} else "explain"
+    sanitized["operation"] = fallback
+    sanitized["comparison_entities"] = []
+    return sanitized, True
+
+
 def _apply_field_authority(
     semantic: dict[str, Any], *, raw_model: dict[str, Any], question: str = "",
     deterministic_plan: dict[str, Any] | None = None,
@@ -1021,6 +1082,24 @@ def _apply_field_authority(
     validated_entities = _validated_model_academic_entities(
         raw_model, semantic, question=question,
     )
+    # حارس تباين المزوّد (§33): قراءةٌ منحلة (مقارنة بلا مادّة/ادعاءات
+    # مكررة) تُطبَّع هنا قبل أن تراها أي مسار، مع provenance واحد واضح.
+    raw_model, degenerate_sanitized = _sanitize_degenerate_provider_reading(
+        raw_model
+    )
+    if degenerate_sanitized:
+        _record_semantic_override(
+            semantic,
+            field="operation",
+            before="compare",
+            after=str(raw_model.get("operation")),
+            source="corpus_validation",
+            reason=(
+                "degenerate_provider_compare_reading_sanitized:"
+                " duplicated/single-material claims"
+            ),
+            applied=True,
+        )
     raw_fields = [
         str(value)
         for value in (raw_model.get("requested_fields") or [])
