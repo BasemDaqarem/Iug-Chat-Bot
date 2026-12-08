@@ -213,7 +213,7 @@ The repository includes a `render.yaml` Blueprint. For a production deployment, 
 
 ## Contributing and licensing status
 
-This public repository is preparing for an open-source release. A license has not yet been adopted. See [release readiness](docs/OPEN_SOURCE_RELEASE.md) for the remaining checks and proposed license.
+The project-owned software is available under the [MIT License](LICENSE). See [licensing scope](LICENSING.md) for third-party materials and data rights, and [release readiness](docs/OPEN_SOURCE_RELEASE.md) for outstanding release checks.
 
 - [Contribution guidelines](CONTRIBUTING.md)
 - [Security policy](SECURITY.md)

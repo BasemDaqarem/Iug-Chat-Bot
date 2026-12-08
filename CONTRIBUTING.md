@@ -1,6 +1,6 @@
 # Contributing to IUG Chatbot
 
-Thank you for your interest in the project. This repository is preparing for an open-source release; see [release readiness](docs/OPEN_SOURCE_RELEASE.md) for licensing status. Until licensing and contribution terms are confirmed, please limit external contributions to non-sensitive issue reports and discussion.
+Thank you for your interest in the project. Project-owned software is licensed under [MIT](LICENSE); see [licensing scope](LICENSING.md) and [release readiness](docs/OPEN_SOURCE_RELEASE.md). Please limit external contributions to non-sensitive issue reports and discussion until maintainers confirm readiness to accept external code.
 
 ## Before you start
 
@@ -39,4 +39,4 @@ The local interface is at http://127.0.0.1:8000/app/. See [README.md](README.md)
 
 When contributions are opened, submit a focused pull request against the default branch with a summary, rationale, tests actually run, remaining limitations, and any migration or compatibility risks. Maintainers review correctness, security, maintainability and evidence before merging. Respect the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-Do not submit code or data you are not authorized to share. Licensing terms for external code contributions must be published before code is accepted.
+Do not submit code or data you are not authorized to share. By submitting a code contribution once contributions are opened, you agree that you have the right to submit it and that it may be distributed under the project's MIT License, unless separately agreed in writing.
