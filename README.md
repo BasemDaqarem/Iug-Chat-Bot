@@ -211,6 +211,18 @@ The repository includes a `render.yaml` Blueprint. For a production deployment, 
 
 ---
 
+## Contributing and licensing status
+
+This public repository is preparing for an open-source release. A license has not yet been adopted. See [release readiness](docs/OPEN_SOURCE_RELEASE.md) for the remaining checks and proposed license.
+
+- [Contribution guidelines](CONTRIBUTING.md)
+- [Security policy](SECURITY.md)
+- [Code of conduct](CODE_OF_CONDUCT.md)
+
+Please use synthetic data in development and report security concerns privately.
+
+---
+
 ## What I learned building it
 
 This project evolved far beyond a basic vector-search chatbot. The hardest work was making the system reliable across:
